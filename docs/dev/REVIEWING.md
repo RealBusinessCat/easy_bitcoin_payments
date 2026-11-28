@@ -3,7 +3,8 @@
 What the code already guards, so a review spends its time on what is left. Every statement
 below names where it lives; if the code and this page ever disagree, the code wins, and please
 tell us (that is a finding too). Report anything serious privately: see
-[SECURITY.md](../../SECURITY.md).
+[SECURITY.md](../../SECURITY.md). For who we think might attack, what stops them and where we
+would look first, read [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Who can do what
 

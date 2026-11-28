@@ -41,7 +41,7 @@ Rules that shape every stage:
 
 *The goal: you do not have to take our word for it.*
 
-1. **An independent security review** of the code that handles money, keys and sign-in, plus a current threat model. Every finding is fixed or written in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+1. **An independent security review** of the code that handles money, keys and sign-in, plus a current threat model ([first version](dev/THREAT_MODEL.md)). Every finding is fixed or written in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 2. **Someone else rebuilds a release** and gets the same files, and releases are also signed with a key the maintainer holds. (Releases already rebuild byte for byte on two machines inside GitHub; this adds a person outside it.)
 3. Smaller: invoice polish (duplicate an invoice, print or save as PDF) and a signed "paid" event for people who connect their own tools.
 
