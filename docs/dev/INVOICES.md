@@ -157,7 +157,7 @@ matching and payment rules would be unchanged; only a front door would be added.
    the stored numbers, not kept separately, so a restore from a backup cannot reuse a number.
 3. API and the Invoices tab with copy and share, the picture to paste and the warning; browser
    tests at phone width (the picture holds only the listed facts, the warning is always shown).
-4. A real-money drill: one small Lightning invoice (check the expiry time in the message
+4. A real-money drill (the step-by-step sheet is [INVOICE_DRILL.md](INVOICE_DRILL.md)): one small Lightning invoice (check the expiry time in the message
    against the invoice itself, in the owner's time zone and UTC), one small Ark invoice
    paid from Noah or Arké after the Lightning one expired, a Lightning
    invoice paid after it expired (within the late window), a fresh invoice after expiry, one

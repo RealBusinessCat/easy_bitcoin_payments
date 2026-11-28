@@ -29,7 +29,7 @@ Rules that shape every stage:
 *The goal: a shop owner or an invoice sender can rely on it every day.*
 
 1. **Invoices at a high level of stability.**
-   - Every invoice path tried on real money in small amounts: Lightning, Ark, paid late, part paid, cancelled then paid, expired then fresh.
+   - Every invoice path tried on real money in small amounts: Lightning, Ark, paid late, part paid, cancelled then paid, expired then fresh. The step-by-step sheet is [docs/dev/INVOICE_DRILL.md](dev/INVOICE_DRILL.md) (the fresh Lightning invoice can only appear on a server whose Lightning window is shorter than 24 hours, so that one step is done on play money).
    - Invoices come out of "in testing". They stay off until the owner turns them on.
 2. **WooCommerce at a high level of stability.**
    - The plugin tested on current WordPress and WooCommerce, in both the block checkout and the classic checkout (classic is not separately tested today), with a real WordPress in the automatic checks.
