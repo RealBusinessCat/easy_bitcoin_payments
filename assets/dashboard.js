@@ -2054,6 +2054,21 @@ function invAmountLabel(r) {
   var sats = Number(r.amount_sats).toLocaleString("en-US") + " sats";
   return r.fiat_amount ? r.fiat_currency + " " + r.fiat_amount + " (" + sats + ")" : sats;
 }
+// The money a customer reads: the sats first, then the currency, the way the rest of EBP shows
+// an amount. An invoice made in a currency says exactly that amount ("EUR 1.00"). One made in
+// sats says roughly what it is in dollars ("about $0.66") at today's price: the invoice itself
+// stays fixed in sats. Empty when no price is known.
+function invFiat(r) {
+  if (r.fiat_amount) return r.fiat_currency + " " + r.fiat_amount;
+  var n = Number(r.amount_sats), usdPer = (INV.s && INV.s.usd_per_btc > 0) ? Number(INV.s.usd_per_btc) : (USD > 0 ? USD : null);
+  if (!(usdPer > 0) || !isFinite(n) || n <= 0) return "";
+  var usd = n / 1e8 * usdPer;
+  return "about " + (usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+}
+function invCustomerAmount(r) {
+  var f = invFiat(r), sats = Number(r.amount_sats).toLocaleString("en-US") + " sats";
+  return f ? sats + " (" + f + ")" : sats;
+}
 // "Tuesday, 24 November 2026 at 6:42 PM EST (11:42 PM UTC)", in this phone's time zone.
 // The UTC time is added unless this phone already uses UTC.
 function invInUtc() { try { return /^(Etc\/)?(UTC|GMT|Universal|Zulu)$/.test(Intl.DateTimeFormat().resolvedOptions().timeZone || ""); } catch (e) { return false; } }
@@ -2074,7 +2089,7 @@ function invLightningLive(r) {
 function invText(r) {
   var lines = [];
   if (r.test_mode) lines.push("TEST INVOICE: play money (signet), not real Bitcoin.", "");
-  lines.push("Please pay " + invAmountLabel(r) + " to " + r.store_name + (r.note ? " for “" + r.note + "”" : "") + " (invoice " + (r.invoice_number || "") + ").");
+  lines.push("Please pay " + invCustomerAmount(r) + " to " + r.store_name + (r.note ? " for “" + r.note + "”" : "") + " (invoice " + (r.invoice_number || "") + ").");
   if (invLightningLive(r)) {
     lines.push("", "Pay with Lightning (any Lightning wallet): paste this invoice into your wallet. It works until " + invWhen(r.lightning_expires_at) + ". After that time it will not work; ask me for a fresh one." +
       (r.lightning_fee_estimate_sat > 0 ? " It includes the Ark server's fee of " + Number(r.lightning_fee_estimate_sat).toLocaleString("en-US") + " sats." : ""));
@@ -2105,7 +2120,8 @@ function invFit(ctx, text, max, weight, size) {
 }
 function invPicture(r) {
   var ln = invLightningLive(r), W = 1200, pad = 56, qr = ln ? 500 : 620, boxH = qr + 280;
-  var top = pad + (r.test_mode ? 60 : 0), headH = 250 + (r.fiat_amount ? 50 : 0);
+  var fiatTxt = invFiat(r);
+  var top = pad + (r.test_mode ? 60 : 0), headH = 250 + (fiatTxt ? 50 : 0);
   var H = top + headH + boxH + pad;
   var cv = document.createElement("canvas"); cv.width = W; cv.height = H;
   var ctx = cv.getContext("2d"), ink = "#1d1530", muted = "#5c5470";
@@ -2117,7 +2133,7 @@ function invPicture(r) {
   invFit(ctx, r.store_name, W - 2 * pad, "700", 44); ctx.fillText(r.store_name, pad, y);
   y += 120; var amt = Number(r.amount_sats).toLocaleString("en-US") + " sats";
   invFit(ctx, amt, W - 2 * pad, "800", 104); ctx.fillText(amt, pad, y);
-  if (r.fiat_amount) { y += 50; ctx.fillStyle = muted; invFit(ctx, r.fiat_currency + " " + r.fiat_amount, W - 2 * pad, "400", 38); ctx.fillText(r.fiat_currency + " " + r.fiat_amount, pad, y); ctx.fillStyle = ink; }
+  if (fiatTxt) { y += 50; ctx.fillStyle = muted; invFit(ctx, fiatTxt, W - 2 * pad, "400", 38); ctx.fillText(fiatTxt, pad, y); ctx.fillStyle = ink; }
   y += 60; invFit(ctx, "Invoice " + (r.invoice_number || ""), W - 2 * pad, "400", 38); ctx.fillText("Invoice " + (r.invoice_number || ""), pad, y);
   var by = top + headH, cols = ln ? 2 : 1, gap = 40, bw = ln ? (W - 2 * pad - gap) / 2 : W - 2 * pad;
   function box(i, text, title, sub, sub2, big) {
