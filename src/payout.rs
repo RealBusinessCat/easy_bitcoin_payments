@@ -18,25 +18,21 @@ use crate::util::now_unix;
 pub(crate) const KEY_ACTIVE: &str = "payout_destination";
 pub(crate) const KEY_PENDING: &str = "payout_destination_pending";
 const KEY_EFFECTIVE_AT: &str = "payout_destination_effective_at";
-pub const DEFAULT_DELAY_SECS: i64 = 86_400;
+pub use crate::payout_rule::DEFAULT_DELAY_SECS;
 
 /// The waiting period the server really applies to a CHANGED payout address.
 /// `configured` is the server setting (`EBP_PAYOUT_CHANGE_DELAY_SECS`). On a real-money
 /// (`"live"`) server it is never shorter than [`DEFAULT_DELAY_SECS`] (24 hours): the setting can
 /// make the wait longer but not shorter. A test server uses the setting as it is (`0` = at
-/// once; the signet drills switch addresses mid-run).
+/// once; the signet drills switch addresses mid-run). The rule is `payout_rule::effective_delay`,
+/// which the Kani proofs check.
 pub fn effective_delay(configured: i64, mode: &str) -> i64 {
-    if mode == "live" {
-        configured.max(DEFAULT_DELAY_SECS)
-    } else {
-        configured
-    }
+    crate::payout_rule::effective_delay(configured, mode == "live")
 }
 
-/// The largest smallest-withdrawal the owner may set: the largest single coin the
-/// Ark server accepts (10,000,000 sats). Holding more than that on the server
-/// defeats the point of sweeping.
-pub const MAX_MIN_SATS: i64 = 10_000_000;
+// The largest smallest-withdrawal the owner may set (10,000,000 sats, the largest single coin
+// the Ark server accepts) lives in `payout_rule`, the file the Kani proofs read.
+pub use crate::payout_rule::MAX_MIN_SATS;
 
 /// The smallest amount an automatic withdrawal sends, when the owner chose one
 /// in Settings (one for an Ark payout address, one for an on-chain one). When it
@@ -46,10 +42,10 @@ const KEY_ONCHAIN_MIN: &str = "onchain_sweep_min_sats";
 /// The lowest value allowed for an Ark payout address (and the default). Coins
 /// under about 1,300 sats can fail to send for a while once the Ark server
 /// updates (Bark 0.9), so a send waits until this much has built up.
-pub const ARK_MIN_FLOOR_SATS: i64 = crate::wallet::settlement::MIN_SWEEP_EXCESS_SATS;
+pub const ARK_MIN_FLOOR_SATS: i64 = crate::payout_rule::MIN_SWEEP_EXCESS_SATS;
 /// The lowest value allowed for an on-chain payout address (and the default).
 /// Every on-chain withdrawal pays a network fee that is high and changes a lot.
-pub const ONCHAIN_MIN_FLOOR_SATS: i64 = crate::wallet::settlement::MIN_ONCHAIN_SWEEP_EXCESS_SATS;
+pub const ONCHAIN_MIN_FLOOR_SATS: i64 = crate::payout_rule::MIN_ONCHAIN_SWEEP_EXCESS_SATS;
 
 /// Which kind of payout address a sweep minimum is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,12 +630,15 @@ pub fn status(
 pub fn min_override(conn: &Connection, rail: Rail) -> Result<Option<i64>, AppError> {
     Ok(crate::settings::get(conn, rail.key())?
         .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|v| (rail.floor()..=MAX_MIN_SATS).contains(v)))
+        .filter(|v| crate::payout_rule::override_in_range(*v, rail.floor())))
 }
 
 /// The smallest automatic withdrawal in force: the owner's number or the floor.
 pub fn sweep_min(conn: &Connection, rail: Rail) -> Result<i64, AppError> {
-    Ok(min_override(conn, rail)?.unwrap_or(rail.floor()))
+    Ok(crate::payout_rule::min_in_force(
+        min_override(conn, rail)?,
+        rail.floor(),
+    ))
 }
 
 /// Is this an allowed smallest withdrawal for this kind of address? Under the

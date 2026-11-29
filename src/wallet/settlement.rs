@@ -128,20 +128,11 @@ pub(crate) fn wallet_started_rounds(
 /// Bitcoin's target block time, used to turn blocks into seconds.
 const SECS_PER_BLOCK: i64 = 600;
 
-/// Never wait until fewer blocks than this are left (about two hours): room
-/// for a refresh to be retried.
-/// An automatic sweep only goes ahead when at least this many sats are free.
-/// Below it, the money stays and the next payment
-/// adds to it. 1,500 (it was 1,000) so the coin that arrives at the payout
-/// wallet is not a small one, see [`SMALL_COIN_SATS`].
-pub const MIN_SWEEP_EXCESS_SATS: i64 = 1_500;
-
-/// The floor, and the default, for the smallest automatic sweep to an on-chain
-/// address (the owner can choose more in Settings, see `payout::sweep_min`): every on-chain withdrawal pays a network fee that can
-/// be high and changes a lot, so fewer, bigger withdrawals cost much less.
-/// (Ark sweeps are almost free and use [`MIN_SWEEP_EXCESS_SATS`].) "Move my
-/// money now" ignores it.
-pub const MIN_ONCHAIN_SWEEP_EXCESS_SATS: i64 = 50_000;
+// The sweep minimums and the smallest Ark payment live in `payout_rule`, the file the
+// Kani proofs read; these names stay so every other path keeps working.
+pub use crate::payout_rule::{
+    ARK_MIN_SEND_SATS, MIN_ONCHAIN_SWEEP_EXCESS_SATS, MIN_SWEEP_EXCESS_SATS,
+};
 
 /// Most coins in one refresh request. Bark 0.9 takes the 1,000 soonest-expiring
 /// coins and its server refuses larger refreshes from older wallets, so a
@@ -154,13 +145,6 @@ pub const MAX_REFRESH_COINS: usize = 1_000;
 /// as guidance next to the send minimum; nothing is forced. The figure is from
 /// the changelog and is to be confirmed by Second.
 pub const SMALL_COIN_SATS: i64 = 1_300;
-
-/// The smallest Ark payment EBP will make. Bark 0.9 sends any output under
-/// 330 sats to a separate "dust isolation" transaction (see
-/// docs/dev/archive/BARK_0_9_REVIEW.md), so a send this small is held back instead.
-/// Automatic sweeps are always far above it (their floor is 1,500); only
-/// "Move my money now" can get here.
-pub const ARK_MIN_SEND_SATS: i64 = 330;
 
 /// What an on-chain withdrawal is assumed to weigh when the network fee is
 /// estimated (virtual bytes). Deliberately on the high side.
@@ -1424,7 +1408,7 @@ impl SettlementEngine {
             .map(|v| v.amount_sats)
             .sum();
         report.held_back = held_back_parts(locked_sats, &balances);
-        if locked_sats > 0 && !manual {
+        if crate::payout_rule::locked_coins_hold_automatic_sweep(locked_sats, manual) {
             self.forget_refusal();
             return Ok(report);
         }
@@ -1468,7 +1452,7 @@ impl SettlementEngine {
             }
             return Ok(report);
         }
-        let offchain = balances.offchain_sats.saturating_sub(locked_sats);
+        let offchain = crate::payout_rule::free_sats(balances.offchain_sats, locked_sats);
         // Nothing stays behind: everything that is free is sent.
         let excess = offchain;
         // Nothing to send (or not yet worth sending) ends any refusal being
@@ -1505,7 +1489,7 @@ impl SettlementEngine {
             .db
             .call(move |c| crate::payout::sweep_min(c, rail))
             .await?;
-        if !manual && excess < min_excess {
+        if crate::payout_rule::automatic_sweep_waits(manual, excess, min_excess) {
             self.forget_refusal();
             return Ok(report);
         }
@@ -1605,7 +1589,7 @@ impl SettlementEngine {
         // (A refusal remembered from an earlier check is forgotten only once a
         // send really goes ahead, below, so a held-back send is written once.)
         let (amount, send_id, result) = if ark {
-            if excess < ARK_MIN_SEND_SATS {
+            if crate::payout_rule::ark_send_too_small(excess) {
                 let reason = format!(
                     "Only {excess} sats are free, which is too small to send (the smallest payment is {ARK_MIN_SEND_SATS} sats). Nothing was sent: it stays in your till and goes out with the next payments."
                 );
@@ -1668,7 +1652,9 @@ impl SettlementEngine {
                 let mut reason = err.to_string();
                 tracing::warn!(error = %reason, "settlement sweep failed");
                 let too_old = is_update_needed_error(&reason);
-                if !too_old && send_outcome_unknown(&err) {
+                if crate::payout_rule::after_failed_send(too_old, send_outcome_unknown(&err))
+                    == crate::payout_rule::Journal::Unknown
+                {
                     // The request may have gone through. Do not call it failed
                     // and do not try again: write it down as unknown and stop
                     // sending until it is settled (from the wallet's history,
@@ -2980,6 +2966,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notices, "transfer_unknown");
+    }
+
+    /// The journal query and the rule the Kani proofs check (`payout_rule::Journal`) say the
+    /// same thing: an unknown line always stops sending, a "sending" one once it is old
+    /// enough, and a sent or failed one never does. (A removed line is a deleted row.)
+    #[tokio::test]
+    async fn the_journal_query_agrees_with_the_proved_rule() {
+        use crate::payout_rule::Journal;
+        let lines = [
+            ("sending", Journal::Sending),
+            ("unknown", Journal::Unknown),
+            ("broadcast", Journal::Sent),
+            ("failed", Journal::Failed),
+        ];
+        // Ages stay clear of the exact boundary, so a clock tick cannot flip a result.
+        for (status, state) in lines {
+            for age in [0_i64, 30, 3_600] {
+                for min_age in [0_i64, 120] {
+                    let db = Db::open(":memory:").unwrap();
+                    db.call(move |c| {
+                        record_id(c, "sweep_ark", 5_000, JOURNAL_ARK, status, Some("{}"))?;
+                        c.execute("UPDATE settlements SET created_at = created_at - ?1", [age])?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                    let found = db
+                        .call(move |c| Ok(unsettled_send_older_than(c, min_age)?.is_some()))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        found,
+                        state.blocks_sending(age, min_age),
+                        "status {status}, age {age}, asked age {min_age}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
