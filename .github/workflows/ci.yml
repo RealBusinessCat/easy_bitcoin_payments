@@ -15,8 +15,42 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # Decides whether a pull request changes only plain documents (README, CHANGELOG, the files
+  # under docs/ and the like, see scripts/is_docs_only.sh). If so, the heavy checks below are
+  # SKIPPED for that pull request: a skipped check counts as passed, so nothing waits forever.
+  # Anything else, any doubt, every push to main and every manual run: all checks run, so a
+  # document merged to main is still checked with everything.
+  changes:
+    name: what changed (documents only?)
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: look
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          code=true
+          if [ "$EVENT" = "pull_request" ] && git diff --name-only "$BASE" HEAD > changed-files.txt \
+             && bash scripts/is_docs_only.sh < changed-files.txt; then
+            code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" = false ]; then
+            echo "Documents only: the build, test, install, upgrade, image and audit checks are skipped for this pull request. They run in full when it is merged to main." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Full checks run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   test:
     name: build + test + clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -161,6 +195,8 @@ jobs:
 
   vps-rehearsal:
     name: DigitalOcean install rehearsal (clean Ubuntu 24.04)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,6 +268,8 @@ jobs:
 
   upgrade:
     name: upgrade + backup/restore (${{ matrix.name }} to this build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -271,6 +309,8 @@ jobs:
 
   docker:
     name: docker image builds (amd64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,6 +350,8 @@ jobs:
 
   dependency-audit:
     name: dependency vulnerabilities (cargo audit)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -349,6 +391,8 @@ jobs:
 
   shellcheck:
     name: shellcheck (scripts)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -366,6 +410,8 @@ jobs:
         run: bash scripts/test_update_helper.sh
       - name: address helper (moving to your own domain)
         run: bash scripts/test_address_helper.sh
+      - name: The docs-only rule skips only plain documents
+        run: bash scripts/test_is_docs_only.sh
       - name: The pinned cosign (if any) still matches its fingerprint
         run: bash scripts/get-cosign.sh --check
       - name: install.sh pins the same cosign as get-cosign.sh
@@ -437,6 +483,8 @@ jobs:
 
   barkd-drift:
     name: barkd openapi drift check
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
