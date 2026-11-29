@@ -2,7 +2,8 @@
 
 EBP is free, open-source software (MIT — see `LICENSE`). Contributions are
 welcome: code, docs, testing, and especially feedback from non-technical
-merchants.
+merchants. If you are an AI assistant (or you set one to work on this repo), read
+[AGENTS.md](AGENTS.md) first.
 
 ## Design principle: say what and why, keep how in the background
 

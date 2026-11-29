@@ -49,7 +49,7 @@ For a new developer or agent. Read this first, then [TECHNICAL.md](TECHNICAL.md)
 
 ## Read first
 
-1. [README.md](../../README.md): what this is.
+1. [README.md](../../README.md): what this is. AI assistants: [AGENTS.md](../../AGENTS.md) first.
 2. [TECHNICAL.md](TECHNICAL.md): the technical overview, API, config and security notes.
 3. [START_HERE.md](../START_HERE.md): the beginner install; [UPGRADING.md](../UPGRADING.md): updating.
 4. [KNOWN_ISSUES.md](../KNOWN_ISSUES.md): open issues and what has not been tested enough.
