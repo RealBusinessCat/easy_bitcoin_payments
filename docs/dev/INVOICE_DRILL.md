@@ -131,18 +131,12 @@ the text of `Drill E` (3.4) if you did not already.
 
 | # | Do | Expect |
 |---|----|--------|
-| 10a | Pay **L1** the full 2,000 by Ark, in its window. **Decision needed first, see below** | The code today: **Paid**, even though the 24 hours have passed (a full payment on Ark or Lightning that arrives within 3 hours after the deadline completes the invoice, the same rule as shop orders) |
+| 10a | Pay **L1** the full 2,000 by Ark, in its window (deadline + 5 minutes to deadline + 2 hours) | **Paid**, even though the 24 hours have passed: owner decision of 28 November 2026, a full payment on Ark or Lightning that arrives within 3 hours after the deadline completes the invoice, the same rule as shop orders. Not under Alerts |
 | 10b | Pay **L2** the full 2,000 by Ark after the 3 hours | **Expired** and **Paid late**; "2,000 sats arrived by Ark after its 24 hours ran out. It is in your wallet."; under Alerts; one phone alert; **not** counted as paid; the CSV has `late_sats` 2,000 |
 | 10c | Open `Drill E` (part paid 1,000, never finished) after its deadline | **Expired**, 1,000 counted; "What happened" ends with "Time to pay ran out"; a button **Make a new invoice for the 1,000 sats still owed**. Press it: the form is filled in (1,000, same customer, note starting "Rest of invoice"), and **nothing is made until you press Make the invoice** |
 | 10d | From your Lightning wallet, try to pay the Lightning invoice you copied for `Drill L3`, just after its deadline | Most likely the wallet refuses it as expired: nothing moves, **PASS**. If it goes through, it must follow 10a (within 3 hours: Paid) or 10b (later: under Alerts). Write down what the wallet did |
 
-**Decision needed (owner).** [INVOICES.md](INVOICES.md) and [KNOWN_ISSUES.md](../KNOWN_ISSUES.md)
-say money that arrives after the 24 hours "is not counted toward the invoice automatically". The
-code applies the shop-order rule to invoices too: a payment that covers the **whole** amount on Ark
-or Lightning within 3 hours after the deadline still completes it (`late_full_payment_ok` in
-`src/invoice.rs`, used by `src/watcher.rs`); only part payments, later payments and payments to
-cancelled invoices go to Alerts. Step 10a shows which you get. Either change the docs to say "3
-extra hours for a full payment", or change the rule for invoices to "never"; then fix this sheet.
+**Decided (owner, 28 November 2026).** A payment that covers the **whole** amount on Ark or Lightning within 3 hours after the deadline still completes the invoice (`late_full_payment_ok` in `src/invoice.rs`, used by `src/watcher.rs`). Part payments, later payments and payments to cancelled invoices go to Alerts. [INVOICES.md](INVOICES.md) and [KNOWN_ISSUES.md](../KNOWN_ISSUES.md) now say the same.
 
 ## 11. Play money only: a fresh Lightning invoice
 
