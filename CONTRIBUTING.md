@@ -125,6 +125,15 @@ function to `return 0`, ...) and lists every change the tests did not catch:
   step 1 of the release steps in `docs/dev/RC_CHECKLIST.md`).
 - The goal is not a perfect score: it is that every mistake that could cost money would be caught.
 
+**Proofs and the simulator.** The rule that decides whether an invoice takes a payment lives in
+`src/credit_rule.rs`, a file with no dependencies. The Kani prover (`proofs/kani_credit_rule.rs`,
+the **kani** workflow) checks it for every possible input; the same statements also run as plain
+unit tests in that file. Change the rule there, not in `invoice.rs`, and add a statement to the
+proofs when you add a rule. `src/watcher/simulation.rs` runs a pretend shop through crashes,
+outages and database failures and checks that every sat is counted once or written down; add a
+fault to it when you add a way for the server to fail. (The first run of Kani in CI may need a
+fix or two to its setup; it reports and does not block a merge until it has run clean.)
+
 **Fuzz tests** (`fuzz/`, see `fuzz/README.md`) feed millions of random inputs to the code that
 reads outside data: Lightning invoices, payout addresses, payment-notice signatures, the wallet's
 history and money amounts. They run weekly and on demand; add a target when you add a parser.

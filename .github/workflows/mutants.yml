@@ -14,7 +14,7 @@ on:
     inputs:
       files:
         description: "Space-separated files to mutate"
-        default: "src/invoice.rs src/manual_invoice.rs src/payout.rs src/rates.rs src/reconcile.rs src/watcher.rs src/emergency_exit.rs"
+        default: "src/credit_rule.rs src/invoice.rs src/manual_invoice.rs src/payout.rs src/rates.rs src/reconcile.rs src/watcher.rs src/emergency_exit.rs"
 
 permissions:
   contents: read

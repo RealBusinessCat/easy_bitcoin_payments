@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**No change for users: tests and checks only.**
+
+- **The crediting rule is now machine-checked.** The rule that decides whether an invoice takes a payment, how the total grows and which status changes are possible moved into one small file with no dependencies (`src/credit_rule.rs`), and the server uses it as before. The Kani model checker (new `kani` workflow) checks it for every possible input, not a sample: a payment adds exactly its amount and nothing wraps, totals never fall, a paid, overpaid or cancelled invoice takes nothing more, only a full Ark or Lightning payment inside the late window revives an expired invoice, and nothing ever goes back to pending. The same statements also run as ordinary tests. What this does not cover is written at the top of the file: "the same coin is counted once" and "a coin lands on its own invoice" rest on the database and the address lookup, and are checked by the simulator below.
+- **A whole-server simulator.** A pretend shop is run through the bad days a real server has: the wallet going off, restarts, the database refusing to save a payment, refusing to note how far it got, or refusing to queue the shop's notice, the same coin reported twice and in a new order, invoices expiring and being cancelled. After every step the books are checked (each coin counted once, to its own invoice, with its own amount; totals equal the counted coins; nothing goes backwards) and, once everything has settled, that every sat the wallet received is on an order or on the owner's list, adding up exactly, and that the shop was told once about each paid invoice. Fixed seeds, so a failure repeats; a quick run is part of every test run and the weekly fuzz job runs many more.
+
 ## 0.3.4-rc1 — faster checkout, use your own address (in testing), bookkeeping files, doctor report (29 November 2026)
 
 **No breaking changes and no database change.** You can go back to 0.3.3-rc6 (if you moved to your own address, go back to the backup address in Settings first). Update the WooCommerce plugin too: the zip is attached to the release.

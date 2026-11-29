@@ -15,6 +15,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod credit_rule;
 pub mod db;
 pub mod doctor;
 pub mod emergency_exit;

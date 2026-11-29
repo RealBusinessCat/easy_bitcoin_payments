@@ -113,7 +113,7 @@ One at a time, only when WooCommerce and invoices are solid:
 - **A DigitalOcean Marketplace 1-click app.** Tap "create", open the setup page on your phone, done in about 10 minutes. The server image is built and tested by the automatic checks like every release.
 - **A "doctor" report.** One button makes a diagnosis with secrets and addresses removed, ready to paste into an AI assistant or send to someone helping you. Nothing is sent anywhere unless you copy it yourself.
 - **Accounting exports.** Files QuickBooks, Xero and plain spreadsheets accept, and a monthly statement with each payment's value in your currency at the time it was paid (EBP already keeps that value).
-- **Machine-checked money logic.** Fuzz testing, and computer-checked proofs of the few rules that decide crediting: a payment is never counted twice and never counted to the wrong order or invoice.
+- **Machine-checked money logic.** Done so far: fuzz testing (0.3.4), a whole-server simulator, and computer-checked proofs of the crediting arithmetic and status rules (0.3.5, `src/credit_rule.rs`). Still to do: proofs that a coin is counted once and only to its own invoice, which need a model of the database.
 
 ## What is not promised
 
