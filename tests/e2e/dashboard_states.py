@@ -265,6 +265,8 @@ def main():
         def c_doctor(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
             p.click("#fold-doctor summary"); p.wait_for_timeout(200)
+            want(pr, "safe-to-share sentence", p.inner_text("#fold-doctor"), "so it is safe to share with whoever is helping you")
+            want(pr, "what it leaves out", p.inner_text("#fold-doctor"), "no passwords, keys, recovery words, addresses or server name")
             if p.is_visible("#doc-text"): pr.append("the report box shows before the report is made")
             p.click("#doc-go"); p.wait_for_timeout(400)
             if not p.is_visible("#doc-text"): pr.append("the report box did not appear"); return
