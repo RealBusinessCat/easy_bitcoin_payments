@@ -62,6 +62,17 @@ pub fn note(conn: &Connection, seen: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// A request that only the store's notification address says comes from an older plugin (see
+/// [`from_notification_address`]). It fills in "older plugin" when nothing is known yet, but never
+/// replaces a version the plugin itself told us: a script using the shop's key (no version, any
+/// user agent) must not make a shop that runs a current plugin look old.
+pub fn note_older_if_unknown(conn: &Connection) -> Result<(), AppError> {
+    match settings::get(conn, KEY)?.as_deref() {
+        None | Some(UNREPORTED) => note(conn, UNREPORTED),
+        Some(_) => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +162,20 @@ mod tests {
         assert_eq!(read(db.clone()).await.as_deref(), Some(UNREPORTED));
         db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
         db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
+        assert_eq!(read(db.clone()).await.as_deref(), Some("0.3.4-rc1"));
+    }
+
+    #[tokio::test]
+    async fn the_address_only_fills_in_an_older_plugin_and_never_replaces_a_real_version() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let read =
+            |db: crate::db::Db| async move { db.call(|c| settings::get(c, KEY)).await.unwrap() };
+        // Nothing known: the address says the shop runs the plugin, an older one.
+        db.call(note_older_if_unknown).await.unwrap();
+        assert_eq!(read(db.clone()).await.as_deref(), Some(UNREPORTED));
+        // The plugin names its version: that wins, and a later script call cannot undo it.
+        db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
+        db.call(note_older_if_unknown).await.unwrap();
         assert_eq!(read(db.clone()).await.as_deref(), Some("0.3.4-rc1"));
     }
 }
