@@ -279,12 +279,10 @@ def handle(method, path, query, body):
     if path == "/notifications/wait":
         # A short long-poll: answer as soon as a new movement appears (as barkd does),
         # or with nothing after 2 seconds.
+        # (The waiting happens in _serve, outside the lock, so nothing else is held up.)
         since = (query.get("since") or [None])[0]
         if len(S["moves"]) < S.get("notified", 0):
             S["notified"] = len(S["moves"])  # the test reset the wallet
-        end = time.time() + 2
-        while time.time() < end and len(S["moves"]) <= S.get("notified", 0):
-            time.sleep(0.05)
         new = S["moves"][S.get("notified", 0):]
         if not new:
             return 200, {"notifications": [], "last_pushed_at": since}
@@ -450,6 +448,12 @@ class H(BaseHTTPRequestHandler):
             while S.get("hang") and waited < 120:
                 time.sleep(0.1)
                 waited += 0.1
+        if u.path == "/api/v1/notifications/wait":
+            # barkd holds this request until a movement appears; wait (up to 2 s)
+            # WITHOUT the lock, so the rest of the fake keeps answering meanwhile.
+            end = time.time() + 2
+            while time.time() < end and len(S.get("moves", [])) <= S.get("notified", 0):
+                time.sleep(0.05)
         with LOCK:
             if u.path == "/__ctl":
                 return self._send(200, control(body))
