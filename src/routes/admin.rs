@@ -503,6 +503,13 @@ pub async fn status(
             };
         }
     }
+    facts.server_version = crate::VERSION.to_string();
+    facts.plugin_seen = state
+        .db
+        .call(|c| crate::settings::get(c, crate::shop_plugin::KEY))
+        .await
+        .ok()
+        .flatten();
     let checks = crate::health_checks::build(&facts);
 
     Ok(Json(json!({

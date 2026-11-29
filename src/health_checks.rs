@@ -36,6 +36,9 @@ pub struct Check {
     pub level: Level,
     pub title: String,
     pub detail: String,
+    /// Quick steps to follow, in order (empty for most lines).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
 }
 
 /// Facts the checklist is built from. `None` means "could not find out".
@@ -95,6 +98,57 @@ pub struct Facts {
     /// `EBP_WEBHOOK_ALLOW_PRIVATE` is on: shop and phone-alert addresses may point at this
     /// server's own network (for local testing only).
     pub private_targets_allowed: bool,
+    /// The WooCommerce plugin version this server last saw (`crate::shop_plugin`): a version,
+    /// `"unreported"` for an older plugin that names none, or `None` = never seen (no line shown).
+    pub plugin_seen: Option<String>,
+    /// This server's own version; empty = unknown (no plugin line shown).
+    pub server_version: String,
+}
+
+/// The WooCommerce plugin against this server: a yellow line with the quick steps when the
+/// plugin is older (or too old to say), a green line when it is not.
+fn plugin_check(f: &Facts) -> Option<Check> {
+    let seen = f.plugin_seen.as_deref()?;
+    if f.server_version.is_empty() {
+        return None;
+    }
+    let old_detail = if seen == crate::shop_plugin::UNREPORTED {
+        format!(
+            "Your shop is running a plugin from before the plugin started telling this server its version, so it is older than {}.",
+            f.server_version
+        )
+    } else if crate::updates::is_newer(&f.server_version, seen) {
+        format!(
+            "Your shop has version {seen} of the plugin and this server is {}.",
+            f.server_version
+        )
+    } else {
+        return Some(Check {
+            id: "plugin",
+            level: Level::Ok,
+            title: format!("Your WooCommerce plugin is up to date ({seen})"),
+            detail: String::new(),
+            steps: Vec::new(),
+        });
+    };
+    Some(Check {
+        id: "plugin",
+        level: Level::Warn,
+        title: "Your WooCommerce plugin is older than your payment server".to_string(),
+        detail: format!(
+            "{old_detail} Payments keep working, but this server's newer fixes and features need the matching plugin. Updating takes about two minutes and keeps your settings."
+        ),
+        steps: vec![
+            format!(
+                "On your payment server (this page): download ebp-bitcoin-woocommerce.zip from {}/releases and open the top release; the file is under Assets.",
+                crate::updates::REPO_URL
+            ),
+            "On your WooCommerce site: Plugins, Add New Plugin, Upload Plugin, choose that file and press Install Now.".to_string(),
+            "When WordPress says the plugin is already installed, choose Replace current with uploaded. Your settings are kept.".to_string(),
+            "On your WooCommerce site: WooCommerce, Settings, Payments, Manage next to Bitcoin (Easy Bitcoin Payments), press Save changes and look for the green connected message.".to_string(),
+            "This warning clears the next time your shop talks to this server (placing a small test order does it).".to_string(),
+        ],
+    })
 }
 
 /// The "large balance" warning fires above this many sats, whatever the
@@ -108,6 +162,7 @@ pub fn build(f: &Facts) -> Vec<Check> {
             level,
             title: title.to_string(),
             detail: detail.to_string(),
+            steps: Vec::new(),
         });
     };
 
@@ -441,6 +496,8 @@ pub fn build(f: &Facts) -> Vec<Check> {
         }
     }
 
+    out.extend(plugin_check(f));
+
     // Worst problems first; stable within a level.
     out.sort_by_key(|c| match c.level {
         Level::Bad => 0,
@@ -465,6 +522,73 @@ mod tests {
             webhook_configured: true,
             price_age_secs: Some(60),
             ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn an_older_woocommerce_plugin_gets_a_yellow_line_with_the_steps() {
+        let mut f = healthy();
+        f.server_version = "0.3.4".into();
+        // Never seen, or the server does not know its own version: nothing to say.
+        assert!(build(&f).iter().all(|c| c.id != "plugin"));
+        f.plugin_seen = Some("0.3.3-rc6".into());
+        f.server_version = String::new();
+        assert!(build(&f).iter().all(|c| c.id != "plugin"));
+        f.server_version = "0.3.4".into();
+        let c = build(&f);
+        let line = find(&c, "plugin");
+        assert_eq!(line.level, Level::Warn);
+        assert!(line.title.contains("older than your payment server"));
+        assert!(line.detail.contains("0.3.3-rc6") && line.detail.contains("0.3.4"));
+        assert_eq!(line.steps.len(), 5);
+        assert!(line.steps[0].contains("ebp-bitcoin-woocommerce.zip"));
+        assert!(line.steps[0].starts_with("On your payment server"));
+        assert!(line.steps[1].starts_with("On your WooCommerce site"));
+        assert!(line.steps[2].contains("Replace current with uploaded"));
+        assert!(line.steps[3].contains("Save changes"));
+    }
+
+    #[test]
+    fn a_release_candidate_plugin_is_older_than_the_final_release_but_not_than_itself() {
+        let mut f = healthy();
+        f.server_version = "0.3.4".into();
+        f.plugin_seen = Some("0.3.4-rc1".into());
+        assert_eq!(find(&build(&f), "plugin").level, Level::Warn);
+        f.plugin_seen = Some("0.3.4".into());
+        let c = build(&f);
+        assert_eq!(find(&c, "plugin").level, Level::Ok);
+        assert!(find(&c, "plugin").title.contains("up to date (0.3.4)"));
+        assert!(find(&c, "plugin").steps.is_empty());
+        f.plugin_seen = Some("0.3.5".into());
+        assert_eq!(
+            find(&build(&f), "plugin").level,
+            Level::Ok,
+            "a newer plugin is not a problem"
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_names_no_version_is_treated_as_older() {
+        let mut f = healthy();
+        f.server_version = "0.3.4-rc1".into();
+        f.plugin_seen = Some(crate::shop_plugin::UNREPORTED.into());
+        let c = build(&f);
+        assert_eq!(find(&c, "plugin").level, Level::Warn);
+        assert!(find(&c, "plugin").detail.contains("older than 0.3.4-rc1"));
+        assert_eq!(find(&c, "plugin").steps.len(), 5);
+    }
+
+    #[test]
+    fn lines_without_steps_leave_the_steps_out_of_the_json() {
+        let mut f = healthy();
+        f.server_version = "0.3.4".into();
+        f.plugin_seen = Some("0.3.3".into());
+        let json = serde_json::to_value(build(&f)).unwrap();
+        let lines = json.as_array().unwrap();
+        assert!(lines.len() > 1);
+        for l in lines {
+            let has_steps = l.get("steps").is_some();
+            assert_eq!(has_steps, l["id"] == "plugin", "{l}");
         }
     }
 

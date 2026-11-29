@@ -1352,6 +1352,38 @@ def main():
 
         ok &= run_case(pw, "Home: an unclear transfer and an unsaved payment are plain red lines; the two buttons ask first and send the answer once",
                        unclear_handler, c_unclear)
+
+        # Home: the WooCommerce plugin is older than the server -> a yellow line with the steps.
+        def plugin_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {"checks": [
+                    {"id": "wallet", "level": "ok", "title": "Wallet is connected", "detail": ""},
+                    {"id": "plugin", "level": "warn", "title": "Your WooCommerce plugin is older than your payment server",
+                     "detail": "Your shop has version 0.3.3-rc6 of the plugin and this server is 0.3.4-rc1. Payments keep working.",
+                     "steps": ["On your payment server (this page): download ebp-bitcoin-woocommerce.zip from https://github.com/reya01/easy_bitcoin_payments/releases and open the top release.",
+                               "On your WooCommerce site: Plugins, Add New Plugin, Upload Plugin, choose that file and press Install Now.",
+                               "When WordPress says the plugin is already installed, choose Replace current with uploaded."]},
+                ], "counters": {}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}
+            return signed_in(path, req, calls)
+
+        def c_plugin(p, pr, calls):
+            home = p.inner_text("#health")
+            want(pr, "plugin line", home, "older than your payment server")
+            want(pr, "steps", home, "Replace current with uploaded")
+            if "1 thing needs a look" not in home: pr.append("the plugin line counts as one thing to look at")
+            items = p.locator("#health ol.check-steps li").count()
+            if items != 3: pr.append(f"the steps must be a numbered list of 3: {items}")
+            links = p.locator("#health ol.check-steps a")
+            if links.count() != 1: pr.append(f"the releases address must be a link: {links.count()}")
+            else:
+                href = links.first.get_attribute("href")
+                if href != "https://github.com/reya01/easy_bitcoin_payments/releases": pr.append(f"wrong link: {href}")
+                if links.first.get_attribute("rel") != "noopener noreferrer" or links.first.get_attribute("target") != "_blank":
+                    pr.append("the link must open in a new tab without the opener")
+            if p.locator("#health .check-ok ol").count(): pr.append("a green line shows no steps")
+
+        ok &= run_case(pw, "Home: an older WooCommerce plugin is a yellow line with numbered steps and a link to the releases",
+                       plugin_handler, c_plugin)
     sys.exit(0 if ok else 1)
 
 

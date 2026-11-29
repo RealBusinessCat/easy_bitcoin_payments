@@ -114,6 +114,8 @@ impl FromRequestParts<AppState> for StoreAuth {
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        // Which plugin version the shop runs (Home says when it is older than the server).
+        let plugin = crate::shop_plugin::from_headers(&parts.headers);
         let store = state
             .db
             .call(move |conn| {
@@ -126,6 +128,9 @@ impl FromRequestParts<AppState> for StoreAuth {
                 }
                 if let Some(h) = host.as_deref() {
                     crate::own_domain::note_shop_host(conn, h)?;
+                }
+                if let Some(p) = plugin.as_deref() {
+                    crate::shop_plugin::note(conn, p)?;
                 }
                 Ok(Some(store))
             })

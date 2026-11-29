@@ -145,6 +145,14 @@ Payments → Manage** next to **Bitcoin (Easy Bitcoin Payments)** and press **Sa
 changes** to confirm the green "connected" message. The zip is under **Assets** on the
 [Releases page](https://github.com/reya01/easy_bitcoin_payments/releases).
 
+You do not have to remember to do this: when your shop's plugin is older than your
+payment server, the **Home** tab of your payment server shows a yellow line, "Your
+WooCommerce plugin is older than your payment server", with these same steps. The plugin
+tells the server its version each time your shop talks to it (nothing else is sent), so the
+line appears after the first order or payment check following a server update, and goes
+away the next time your shop talks to the server after you update the plugin (a small test
+order does it).
+
 ## The safety net
 
 If a new version needs to change the database, the server first copies it into a

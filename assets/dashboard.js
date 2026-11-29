@@ -757,6 +757,19 @@ function loadHome() {
       var d = el("div", "", "check" + (k.level === "ok" ? " check-ok" : ""));
       d.appendChild(el("div", (sym[k.level] || "") + k.title, k.level));
       if (k.level !== "ok") d.appendChild(el("div", k.detail, "muted"));
+      if (k.level !== "ok" && k.steps && k.steps.length) {
+        // Quick steps, in order. A github.com address in a step becomes a link.
+        var ol = document.createElement("ol"); ol.className = "check-steps muted";
+        k.steps.forEach(function (t) {
+          var li = document.createElement("li");
+          String(t).split(/(https:\/\/github\.com\/[^\s]+)/).forEach(function (part, i) {
+            if (i % 2 === 1) { var a = document.createElement("a"); a.href = part; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = part; li.appendChild(a); }
+            else if (part) li.appendChild(document.createTextNode(part));
+          });
+          ol.appendChild(li);
+        });
+        d.appendChild(ol);
+      }
       if (go[k.id] && k.level !== "ok") { d.style.cursor = "pointer"; d.addEventListener("click", function () { show(go[k.id]); }); }
       if (k.id === "transfer_unknown") {
         // The server could not tell whether a transfer went out. The owner checks their own

@@ -35,6 +35,7 @@ pub mod retention;
 pub mod routes;
 pub mod secrets;
 pub mod settings;
+pub mod shop_plugin;
 pub mod shopkey;
 pub mod store;
 pub mod totp;
