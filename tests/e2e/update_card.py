@@ -226,6 +226,31 @@ def main():
             loads = len([c for c in calls if c[1] == "/admin/session"])
             if loads < 2: pr.append("the page should reload itself after Done")
         ok &= run_case(pw, "done: says so, then reloads the page", done, c_done)
+
+        # 7. Settings, Security activity: an update line says which version and digest it was
+        # about; other lines (a failed sign-in with a detail) do not show their detail.
+        def activity(path, req, calls):
+            if path == "/api/v1/audit-log":
+                return 200, [
+                    {"id": "3", "action": "admin.update_approved", "created_at": "2026-11-29T14:00:00Z",
+                     "detail": f"approved the update to {NEW} ({DIGEST}); confirmed a fresh backup and the 12 recovery words"},
+                    {"id": "2", "action": "admin.update_checked", "created_at": "2026-11-29T13:59:00Z",
+                     "detail": f"asked the update helper to check version {NEW}"},
+                    {"id": "1", "action": "admin.login_failed", "created_at": "2026-11-29T13:00:00Z",
+                     "detail": "from 203.0.113.9"},
+                ]
+            return None
+
+        def c_activity(p, pr, calls):
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
+            p.evaluate("document.getElementById('fold-audit').open = true"); p.wait_for_timeout(200)
+            t = p.inner_text("#audit")
+            want(pr, "approved line", t, "admin update approved")
+            want(pr, "approved version", t, "approved the update to " + NEW)
+            want(pr, "approved digest", t, DIGEST)
+            want(pr, "checked version", t, "check version " + NEW)
+            if "203.0.113.9" in t: pr.append("a sign-in line must not show its detail")
+        ok &= run_case(pw, "security activity: update lines name the version and digest", activity, c_activity)
     sys.exit(0 if ok else 1)
 
 
