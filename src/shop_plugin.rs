@@ -40,6 +40,20 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
         .then(|| UNREPORTED.to_string())
 }
 
+/// A shop's request that names no plugin version, from a store whose notification address is the
+/// WooCommerce plugin's own (`?wc-api=ebp_bitcoin`): the shop runs the plugin, and one too old to
+/// say its version. Some hosts (managed WordPress, for one) change the user agent of the shop's
+/// requests, so [`from_headers`] cannot always tell; this does not depend on it. A store with any
+/// other address, or none (a script using the API directly), says nothing about the plugin.
+pub fn from_notification_address(address: Option<&str>) -> Option<String> {
+    let a = address?;
+    let query = a.split_once('?')?.1;
+    query
+        .split('&')
+        .any(|pair| pair == "wc-api=ebp_bitcoin")
+        .then(|| UNREPORTED.to_string())
+}
+
 /// Remember what was seen. Writes only when it differs from what is saved.
 pub fn note(conn: &Connection, seen: &str) -> Result<(), AppError> {
     if settings::get(conn, KEY)?.as_deref() != Some(seen) {
@@ -103,6 +117,28 @@ mod tests {
             None,
             "it must start with WordPress/"
         );
+    }
+
+    #[test]
+    fn a_woocommerce_notification_address_marks_an_older_plugin_whatever_the_user_agent() {
+        let seen = |a: &str| from_notification_address(Some(a));
+        assert_eq!(
+            seen("https://myshop.example/?wc-api=ebp_bitcoin").as_deref(),
+            Some(UNREPORTED)
+        );
+        assert_eq!(
+            seen("https://myshop.example/shop/?a=1&wc-api=ebp_bitcoin&b=2").as_deref(),
+            Some(UNREPORTED)
+        );
+        // A script's address, a similar-looking one, or none says nothing about the plugin.
+        assert_eq!(seen("https://myshop.example/hooks/ebp"), None);
+        assert_eq!(seen("https://myshop.example/?wc-api=other"), None);
+        assert_eq!(
+            seen("https://myshop.example/?wc-api=ebp_bitcoin_extra"),
+            None
+        );
+        assert_eq!(seen("https://myshop.example/?x=wc-api=ebp_bitcoin"), None);
+        assert_eq!(from_notification_address(None), None);
     }
 
     #[tokio::test]
