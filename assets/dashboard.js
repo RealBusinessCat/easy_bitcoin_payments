@@ -989,6 +989,85 @@ function downloadCsv(btnId, msgId, url, prefix) {
     .then(function () { b.disabled = false; });
 }
 $("csv-go").addEventListener("click", function () { downloadCsv("csv-go", "csv-msg", "/api/v1/invoices.csv", "ebp-payments-"); });
+// Files for bookkeeping: the currency menu lists what payments were priced in.
+var ACCT = { loaded: false, withoutPrice: 0 };
+function loadAcct() {
+  if (ACCT.loaded) return;
+  api("GET", "/api/v1/admin/exports/summary").then(function (s) {
+    ACCT.loaded = true; ACCT.withoutPrice = Number(s.without_price) || 0;
+    var sel = $("acct-cur"); clear(sel);
+    var codes = (s.currencies || []).map(function (c) { return String(c.code); });
+    if (!codes.length) codes = ["USD"];
+    codes.forEach(function (c) { var o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o); });
+    try { var lang = navigator.language || ""; $("acct-dates").value = /^en-US/.test(lang) ? "us" : "intl"; } catch (e) {}
+    if (ACCT.withoutPrice) $("acct-note").textContent = "Each payment's value is the price it was made at. " + ACCT.withoutPrice + (ACCT.withoutPrice === 1 ? " payment was" : " payments were") + " made in sats, with no price kept: they are left out of the QuickBooks and Xero files (add them by hand) and listed in the monthly statement in sats.";
+  }).catch(function (e) { say("acct-msg", e.message, true); });
+}
+$("fold-acct").addEventListener("toggle", function () { if ($("fold-acct").open) loadAcct(); });
+function acctDownload(btnId, kind, prefix) {
+  var q = "?currency=" + encodeURIComponent($("acct-cur").value || "") + "&dates=" + encodeURIComponent($("acct-dates").value) +
+    "&tz=" + encodeURIComponent(-new Date().getTimezoneOffset());
+  if ($("acct-from").value) q += "&from=" + encodeURIComponent($("acct-from").value);
+  if ($("acct-to").value) q += "&to=" + encodeURIComponent($("acct-to").value);
+  var b = $(btnId); b.disabled = true; $("acct-msg").className = "msg hidden";
+  fetch("/api/v1/admin/exports/" + kind + q, { credentials: "same-origin" })
+    .catch(function () { throw new Error("Can't reach your server right now. Try again in a minute."); })
+    .then(function (r) {
+      if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
+      if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error((j.error && j.error.message) || ("The server could not make the file (error " + r.status + ").")); });
+      var inc = r.headers.get("x-ebp-included"), other = Number(r.headers.get("x-ebp-other-currency") || 0), none = Number(r.headers.get("x-ebp-without-price") || 0);
+      return r.blob().then(function (blob) { return { blob: blob, inc: inc, other: other, none: none }; });
+    })
+    .then(function (x) {
+      var a = document.createElement("a"), url = URL.createObjectURL(x.blob), d = new Date();
+      var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+      a.href = url; a.download = prefix + ($("acct-cur").value || "").toLowerCase() + "-" + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + ".csv";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+      var msg = "Your file is downloading.";
+      if (x.inc !== null) {
+        msg += " " + x.inc + (x.inc === "1" ? " payment" : " payments") + " in it.";
+        if (x.other) msg += " " + x.other + " priced in another currency " + (x.other === 1 ? "is" : "are") + " left out (choose that currency for them).";
+        if (x.none) msg += " " + x.none + " made in sats with no price kept " + (x.none === 1 ? "is" : "are") + " left out: add " + (x.none === 1 ? "it" : "them") + " by hand.";
+      }
+      say("acct-msg", msg);
+    })
+    .catch(function (e) { say("acct-msg", e.message, true); })
+    .then(function () { b.disabled = false; });
+}
+// Get help: the doctor report. Shown here only; the owner copies it if they want.
+$("doc-go").addEventListener("click", function () {
+  var b = $("doc-go"); b.disabled = true; $("doc-msg").className = "msg hidden";
+  fetch("/api/v1/admin/doctor", { credentials: "same-origin" })
+    .catch(function () { throw new Error("Can't reach your server right now. Try again in a minute."); })
+    .then(function (r) {
+      if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
+      if (!r.ok) throw new Error("The server could not make the report (error " + r.status + ").");
+      return r.text();
+    })
+    .then(function (t) {
+      var ta = $("doc-text"); ta.value = t; ta.classList.remove("hidden"); $("doc-btns").classList.remove("hidden");
+      say("doc-msg", "Here it is. Read it, then copy it into your message.");
+    })
+    .catch(function (e) { say("doc-msg", e.message, true); })
+    .then(function () { b.disabled = false; });
+});
+$("doc-copy").addEventListener("click", function () {
+  var t = $("doc-text").value;
+  (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject())
+    .then(function () { say("doc-msg", "Copied."); })
+    .catch(function () { $("doc-text").select(); say("doc-msg", "Select the text and copy it (your browser did not allow copying here)."); });
+});
+$("doc-save").addEventListener("click", function () {
+  var blob = new Blob([$("doc-text").value], { type: "text/plain" }), url = URL.createObjectURL(blob), a = document.createElement("a");
+  var d = new Date(), pad = function (n) { return (n < 10 ? "0" : "") + n; };
+  a.href = url; a.download = "ebp-doctor-report-" + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + ".txt";
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+});
+$("acct-qb").addEventListener("click", function () { acctDownload("acct-qb", "quickbooks.csv", "ebp-quickbooks-"); });
+$("acct-xero").addEventListener("click", function () { acctDownload("acct-xero", "xero.csv", "ebp-xero-"); });
+$("acct-month").addEventListener("click", function () { acctDownload("acct-month", "monthly.csv", "ebp-monthly-statement-"); });
 $("tcsv-go").addEventListener("click", function () { downloadCsv("tcsv-go", "tcsv-msg", "/api/v1/admin/settlements.csv", "ebp-transfers-"); });
 
 var ALERT_WHY = {

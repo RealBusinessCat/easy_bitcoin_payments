@@ -400,6 +400,224 @@ async fn setup_token_guards_wizard_writes_but_not_reads() {
 }
 
 #[tokio::test]
+async fn the_doctor_report_shows_the_facts_and_leaves_out_addresses_and_secrets() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n-s3cret-token".to_string()),
+        public_base_url: "https://pay.myshop.example".to_string(),
+        ..Config::default()
+    })
+    .await;
+    let ark = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+                 VALUES ('t1', 'sweep_ark', 39622, ?1, 'failed', ?2, 1795000000)",
+                rusqlite::params![ark, format!("barkd refused sending to {ark} from pay.myshop.example")],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let r = client
+        .get(format!("{base}/api/v1/admin/doctor"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n-s3cret-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let text = r.text().await.unwrap();
+    for want in [
+        "DOCTOR REPORT",
+        "Version: ",
+        "Public address uses https: yes",
+        "39622 sats failed",
+        "barkd refused sending to <address> from <server address>",
+        "Payment check every:",
+        "Payments recorded: 0",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    for never in [ark, "pay.myshop.example", "adm1n-s3cret-token"] {
+        assert!(!text.contains(never), "{never:?} leaked:\n{text}");
+    }
+    let r = client
+        .get(format!("{base}/api/v1/admin/doctor"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "only for the signed-in owner");
+}
+
+#[tokio::test]
+async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old_files_alone() {
+    let client = reqwest::Client::new();
+    let (base, state, store_id, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    let at = 1_795_000_000_i64; // 18 November 2026
+    state
+        .db
+        .call(move |c| {
+            for (id, sats, paid, fiat) in [
+                ("inv_a", 25_000_i64, 25_000_i64, Some(("USD", "16.75", "67000.00"))),
+                ("inv_b", 25_000, 10_000, Some(("USD", "16.75", "67000.00"))),
+                ("inv_c", 30_000, 30_000, Some(("EUR", "18.60", "62000.00"))),
+                ("inv_d", 5_000, 5_000, None),
+                ("inv_e", 5_000, 0, Some(("USD", "3.35", "67000.00"))),
+            ] {
+                invoice::insert(
+                    c,
+                    &invoice::NewInvoice {
+                        id: id.to_string(),
+                        store_id: store_id.clone(),
+                        order_id: Some(format!("wc-{id}")),
+                        amount_sats: sats,
+                        fiat_currency: fiat.map(|f| f.0.to_string()),
+                        fiat_amount: fiat.map(|f| f.1.to_string()),
+                        rate: fiat.map(|f| f.2.to_string()),
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address: format!("ark1q{id}"),
+                        expires_at: at + 1200,
+                        confs_required: 1,
+                        metadata_json: "{}".to_string(),
+                    },
+                )?;
+                c.execute(
+                    "UPDATE invoices SET paid_sats = ?1, paid_at = ?2, created_at = ?2 WHERE id = ?3",
+                    rusqlite::params![paid, at, id],
+                )?;
+            }
+            c.execute(
+                "INSERT INTO settlements (id, kind, amount_sats, destination, status, created_at)
+                 VALUES ('t1', 'sweep_ark', 40000, 'ark1testdestination', 'broadcast', ?1)",
+                [at + 60],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let get = |path: &str, token: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .bearer_auth(token)
+            .send()
+    };
+
+    assert_eq!(
+        get("/api/v1/admin/exports/summary", "wrong")
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let summary: serde_json::Value = get("/api/v1/admin/exports/summary", "adm1n")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["payments"], 4);
+    assert_eq!(summary["without_price"], 1);
+    assert_eq!(summary["currencies"][0]["code"], "USD");
+
+    let qb = get(
+        "/api/v1/admin/exports/quickbooks.csv?dates=us&tz=0",
+        "adm1n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(qb.status(), 200);
+    assert_eq!(qb.headers()["x-ebp-included"], "2");
+    assert_eq!(qb.headers()["x-ebp-other-currency"], "1");
+    assert_eq!(qb.headers()["x-ebp-without-price"], "1");
+    assert!(qb.headers()["content-disposition"]
+        .to_str()
+        .unwrap()
+        .contains("ebp-quickbooks-usd.csv"));
+    let text = qb.text().await.unwrap();
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows[0], "Date,Description,Amount");
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("11/18/2026,") && r.ends_with(",16.75")),
+        "{text}"
+    );
+    assert!(
+        rows.iter().any(|r| r.ends_with(",6.70")),
+        "part paid at the kept price: {text}"
+    );
+
+    let xero = get("/api/v1/admin/exports/xero.csv?currency=eur", "adm1n")
+        .await
+        .unwrap();
+    assert_eq!(xero.headers()["x-ebp-included"], "1");
+    let text = xero.text().await.unwrap();
+    assert!(text.starts_with("Date,Amount,Payee,Description,Reference"));
+    assert!(text.contains("2026-11-18,18.60,"), "{text}");
+
+    let monthly = get("/api/v1/admin/exports/monthly.csv?currency=USD", "adm1n")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        monthly.contains("2026-11,4,70000,23.45,USD,1,1,5000,1,40000"),
+        "{monthly}"
+    );
+
+    // Limits and mistakes.
+    let none = get(
+        "/api/v1/admin/exports/quickbooks.csv?from=2026-12-01",
+        "adm1n",
+    )
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert_eq!(none.trim(), "Date,Description,Amount");
+    for bad in [
+        "quickbooks.csv?currency=dollars",
+        "quickbooks.csv?from=yesterday",
+    ] {
+        let r = get(&format!("/api/v1/admin/exports/{bad}"), "adm1n")
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+    assert_eq!(
+        get("/api/v1/admin/exports/other.csv", "adm1n")
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // The older payments file keeps its exact columns.
+    let old = get("/api/v1/admin/settlements.csv", "adm1n")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(old.starts_with("\u{feff}date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note"));
+}
+
+#[tokio::test]
 async fn a_held_back_transfer_shows_as_sent_once_a_later_transfer_went_out() {
     let client = reqwest::Client::new();
     let (base, state, _store, _key) = serve_with(Config {

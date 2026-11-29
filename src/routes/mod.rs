@@ -6,7 +6,9 @@ pub mod checkout;
 pub mod checkout_rails;
 pub mod dashboard;
 pub mod deliveries;
+pub mod doctor;
 pub mod exit;
+pub mod exports;
 pub mod health;
 pub mod invoices;
 pub mod manual_invoices;
@@ -226,6 +228,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/admin/status", get(admin::status))
         .route("/api/v1/admin/settlements", get(admin::settlements))
         .route("/api/v1/admin/settlements.csv", get(admin::settlements_csv))
+        .route("/api/v1/admin/doctor", get(doctor::report))
+        .route("/api/v1/admin/exports/summary", get(exports::summary))
+        .route("/api/v1/admin/exports/{kind}", get(exports::file))
         .route(
             "/api/v1/stores/webhook",
             axum::routing::put(stores::set_webhook),

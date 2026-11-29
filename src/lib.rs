@@ -7,6 +7,7 @@
 //! EXPERIMENTAL. Signet (play money) is the default; mainnet is opt-in with
 //! `EBP_MODE=live` and is for very small amounts only.
 
+pub mod accounting;
 pub mod admin_auth;
 pub mod aead;
 pub mod alerts;
@@ -15,6 +16,7 @@ pub mod auth;
 pub mod backup;
 pub mod config;
 pub mod db;
+pub mod doctor;
 pub mod emergency_exit;
 pub mod error;
 #[cfg(test)]

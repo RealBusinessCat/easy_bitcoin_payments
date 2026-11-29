@@ -76,6 +76,25 @@
   <div class="btns btns-gap"><button id="csv-go" type="button">Download all payments (CSV)</button></div>
   <p class="muted">Every payment, oldest first, for Excel, Numbers or Google Sheets.</p>
   <p class="msg hidden" id="csv-msg"></p>
+  <details class="fold" id="fold-acct"><summary><span class="fx"><span class="ft">Files for your bookkeeping</span><span class="fs">QuickBooks, Xero and a monthly statement, with each payment's value in your currency.</span></span></summary>
+    <div class="card">
+      <label for="acct-cur">Currency</label>
+      <select id="acct-cur"></select>
+      <label for="acct-dates">Date style</label>
+      <select id="acct-dates"><option value="us">11/28/2026 (US)</option><option value="intl">28/11/2026</option><option value="iso">2026-11-28</option></select>
+      <label for="acct-from">From (optional)</label>
+      <input id="acct-from" type="date">
+      <label for="acct-to">To (optional)</label>
+      <input id="acct-to" type="date">
+      <div class="btns btns-gap">
+        <button id="acct-qb" type="button">QuickBooks file</button>
+        <button id="acct-xero" type="button">Xero file</button>
+        <button id="acct-month" type="button">Monthly statement</button>
+      </div>
+      <p class="muted" id="acct-note">Each payment's value is the price it was made at. In QuickBooks or Xero, import the file into a bank account you keep for bitcoin payments.</p>
+      <p class="msg hidden" id="acct-msg"></p>
+    </div>
+  </details>
 </section>
 
 <section id="v-inv" class="hidden">
@@ -326,6 +345,15 @@
     <label for="ck-pw">Password for that backup</label><input type="password" id="ck-pw" autocomplete="off">
     <div class="btns"><button id="ck-go" type="button">Check this backup</button></div>
     <p class="msg hidden" id="ck-msg"></p>
+  </div>
+  </details>
+  <details class="fold" id="fold-doctor"><summary><span class="fx"><span class="ft">Get help: a report for whoever helps you</span><span class="fs">A plain-text picture of this server to paste into an AI assistant or send to a helper.</span></span></summary>
+  <div class="card">
+    <p class="muted">It shows versions, checks, counts, amounts in sats and settings. It leaves out passwords, keys, recovery words, addresses and your server's name. Nothing is sent anywhere: you copy it yourself. Read it before you share it.</p>
+    <div class="btns"><button id="doc-go" type="button">Make the report</button></div>
+    <textarea id="doc-text" class="hidden" readonly rows="14" spellcheck="false" aria-label="Doctor report"></textarea>
+    <div class="btns hidden" id="doc-btns"><button id="doc-copy" type="button">Copy</button><button id="doc-save" type="button">Download (.txt)</button></div>
+    <p class="msg hidden" id="doc-msg"></p>
   </div>
   </details>
 </section>

@@ -22,7 +22,7 @@ use crate::routes::AppState;
 use crate::util::to_rfc3339;
 use crate::wallet::barkd::BarkdClient;
 
-async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     // A signed-in browser session may read the status (GET only).
     if let Some(token) = crate::admin_auth::token_from_headers(
         headers,

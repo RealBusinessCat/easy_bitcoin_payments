@@ -15,8 +15,8 @@ use rusqlite::Connection;
 use crate::error::AppError;
 use crate::util::now_unix;
 
-const KEY_ACTIVE: &str = "payout_destination";
-const KEY_PENDING: &str = "payout_destination_pending";
+pub(crate) const KEY_ACTIVE: &str = "payout_destination";
+pub(crate) const KEY_PENDING: &str = "payout_destination_pending";
 const KEY_EFFECTIVE_AT: &str = "payout_destination_effective_at";
 pub const DEFAULT_DELAY_SECS: i64 = 86_400;
 

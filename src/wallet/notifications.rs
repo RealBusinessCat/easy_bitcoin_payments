@@ -14,6 +14,11 @@ use tokio::time::Instant;
 use super::barkd::BarkdClient;
 use super::WalletError;
 
+/// When the wallet last answered a notifications request (unix seconds; 0 = never),
+/// and how many requests in a row have failed since. Shown in the doctor report.
+pub static LAST_ANSWER_UNIX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static FAILURES_IN_A_ROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// A round shorter than this is padded, so a wallet that answers at once every
 /// time can never make the watcher read the history more than 4 times a second.
 const MIN_ROUND: Duration = Duration::from_millis(250);
@@ -75,12 +80,18 @@ pub async fn run(client: BarkdClient) {
                     );
                 }
                 failures = 0;
+                LAST_ANSWER_UNIX.store(
+                    crate::util::now_unix(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                FAILURES_IN_A_ROW.store(0, std::sync::atomic::Ordering::Relaxed);
                 if last.is_some() {
                     since.clone_from(last);
                 }
             }
             Err(err) => {
                 failures = failures.saturating_add(1);
+                FAILURES_IN_A_ROW.store(failures, std::sync::atomic::Ordering::Relaxed);
                 // A refused request may be our `since` mark: start over without it.
                 if matches!(err, WalletError::Rejected(_)) {
                     since = None;
