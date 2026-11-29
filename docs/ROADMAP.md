@@ -109,6 +109,11 @@ One at a time, only when WooCommerce and invoices are solid:
 - **Shopify.** Later than first hoped: Shopify's recent changes make outside payments harder, so it needs its own careful plan ([docs/dev/SHOPIFY.md](dev/SHOPIFY.md)).
 - Branta address checks, Silent Payments payouts, Lightning payouts, refunds, and automatic updates.
 - More hosts (Render and others).
+- **A public "pay me" page.** For donations, tips and pay-what-you-want: each visitor gets a fresh invoice of their own, so nothing can be paid twice (this is not a reusable payment link).
+- **A DigitalOcean Marketplace 1-click app.** Tap "create", open the setup page on your phone, done in about 10 minutes. The server image is built and tested by the automatic checks like every release.
+- **A "doctor" report.** One button makes a diagnosis with secrets and addresses removed, ready to paste into an AI assistant or send to someone helping you. Nothing is sent anywhere unless you copy it yourself.
+- **Accounting exports.** Files QuickBooks, Xero and plain spreadsheets accept, and a monthly statement with each payment's value in your currency at the time it was paid (EBP already keeps that value).
+- **Machine-checked money logic.** Fuzz testing, and computer-checked proofs of the few rules that decide crediting: a payment is never counted twice and never counted to the wrong order or invoice.
 
 ## What is not promised
 
