@@ -130,8 +130,9 @@ impl WalletAdapter for SimWallet {
 }
 
 fn new_watcher(db: &Db, wallet: &Arc<SimWallet>) -> PollingWatcher {
+    let wallet: Arc<dyn WalletAdapter> = wallet.clone();
     PollingWatcher::new(
-        Arc::clone(wallet),
+        wallet,
         db.clone(),
         Arc::new(WebhookEmitter::new(1)),
         Duration::from_secs(1),
