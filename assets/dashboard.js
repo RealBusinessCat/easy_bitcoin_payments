@@ -1812,7 +1812,20 @@ function loadAudit() {
   api("GET", "/api/v1/audit-log?" + pageQuery("audit")).then(function (list) {
     if (pageGone("audit", list.length, loadAudit)) return;
     var a = $("audit"); clear(a);
-    list.slice(0, PAGE_SIZE.audit).forEach(function (x) { a.appendChild(row(String(x.action).replace(/[._]/g, " "), when(x.created_at))); });
+    list.slice(0, PAGE_SIZE.audit).forEach(function (x) {
+      var r = row(String(x.action).replace(/[._]/g, " "), when(x.created_at));
+      // For an update, also say exactly which version (and image digest) was checked or approved,
+      // so the owner can compare it afterwards with what the page showed. Only these two kinds of
+      // line show their detail: it holds nothing but a version and a digest the server checked.
+      if ((x.action === "admin.update_checked" || x.action === "admin.update_approved") && x.detail) {
+        var w = document.createElement("div");
+        w.appendChild(r);
+        var d = el("div", String(x.detail), "muted");
+        d.style.overflowWrap = "anywhere";
+        w.appendChild(d);
+        a.appendChild(w);
+      } else a.appendChild(r);
+    });
     if (!list.length) a.appendChild(el("span", "Nothing yet.", "muted"));
     pagerFor(a, "audit", list.length, loadAudit);
   }).catch(function (e) { $("audit").textContent = e.message; });
