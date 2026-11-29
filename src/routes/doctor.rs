@@ -78,7 +78,15 @@ pub async fn report(
             ),
             (
                 "Payout change waiting period".into(),
-                format!("{} seconds", cfg.payout_change_delay_secs),
+                if cfg.payout_delay_is_floored() {
+                    format!(
+                        "{} seconds (the server setting asks for {}; a real-money server never waits under 24 hours)",
+                        cfg.payout_delay_secs(),
+                        cfg.payout_change_delay_secs
+                    )
+                } else {
+                    format!("{} seconds", cfg.payout_delay_secs())
+                },
             ),
             (
                 "Transfer check every".into(),

@@ -20,6 +20,19 @@ pub(crate) const KEY_PENDING: &str = "payout_destination_pending";
 const KEY_EFFECTIVE_AT: &str = "payout_destination_effective_at";
 pub const DEFAULT_DELAY_SECS: i64 = 86_400;
 
+/// The waiting period the server really applies to a CHANGED payout address.
+/// `configured` is the server setting (`EBP_PAYOUT_CHANGE_DELAY_SECS`). On a real-money
+/// (`"live"`) server it is never shorter than [`DEFAULT_DELAY_SECS`] (24 hours): the setting can
+/// make the wait longer but not shorter. A test server uses the setting as it is (`0` = at
+/// once; the signet drills switch addresses mid-run).
+pub fn effective_delay(configured: i64, mode: &str) -> i64 {
+    if mode == "live" {
+        configured.max(DEFAULT_DELAY_SECS)
+    } else {
+        configured
+    }
+}
+
 /// The largest smallest-withdrawal the owner may set: the largest single coin the
 /// Ark server accepts (10,000,000 sats). Holding more than that on the server
 /// defeats the point of sweeping.
@@ -1181,6 +1194,50 @@ pub(crate) mod tests {
         assert!(cancel(&c).unwrap());
         assert_eq!(status(&c, None, "test").unwrap().pending, None);
         assert_eq!(effective(&c, None, "test").unwrap().as_deref(), Some(a));
+    }
+
+    #[test]
+    fn a_real_money_server_never_waits_under_24_hours_but_a_test_server_may() {
+        // Real money: a shorter setting is ignored, a longer one is kept.
+        for asked in [i64::MIN, -1, 0, 1, 3_600, 86_399] {
+            assert_eq!(
+                effective_delay(asked, "live"),
+                DEFAULT_DELAY_SECS,
+                "asked {asked}"
+            );
+        }
+        assert_eq!(
+            effective_delay(DEFAULT_DELAY_SECS, "live"),
+            DEFAULT_DELAY_SECS
+        );
+        assert_eq!(effective_delay(172_800, "live"), 172_800);
+        assert_eq!(effective_delay(i64::MAX, "live"), i64::MAX);
+        // Test (signet) servers use the setting as it is, so the drills can switch at once.
+        assert_eq!(effective_delay(0, "test"), 0);
+        assert_eq!(effective_delay(30, "test"), 30);
+        assert_eq!(
+            effective_delay(DEFAULT_DELAY_SECS, "test"),
+            DEFAULT_DELAY_SECS
+        );
+    }
+
+    #[test]
+    fn on_a_real_money_server_a_zero_setting_still_makes_a_change_wait() {
+        // The public BIP 173 example address, valid on mainnet.
+        let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let c = conn();
+        let delay = effective_delay(0, "live");
+        let Change::Pending(at) = request_change(&c, mainnet, delay, None, "live").unwrap() else {
+            panic!("a payout address on a real-money server must wait, even with the setting at 0")
+        };
+        assert!(at >= now_unix() + DEFAULT_DELAY_SECS - 5);
+        assert_eq!(status(&c, None, "live").unwrap().active, None);
+        // A test server with the setting at 0 still applies it at once.
+        let t = conn();
+        assert_eq!(
+            request_change(&t, TARK_A, effective_delay(0, "test"), None, "test").unwrap(),
+            Change::Now
+        );
     }
 
     #[test]

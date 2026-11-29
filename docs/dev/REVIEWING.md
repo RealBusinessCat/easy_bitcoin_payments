@@ -40,9 +40,11 @@ Only two ways:
 
 - The waiting period comes from server configuration, `EBP_PAYOUT_CHANGE_DELAY_SECS` (default
   24 hours; negative values refused at start-up, `src/config.rs`). It is never taken from a
-  request: the Settings route passes `state.config.payout_change_delay_secs`
-  (`src/routes/payout.rs`). `0` exists for tests (the signet drill uses it); whoever can set it
-  already controls the server.
+  request: the Settings route passes `state.config.payout_delay_secs()`
+  (`src/routes/payout.rs`). On a real-money (`live`) server that is never under 24 hours
+  (`payout::effective_delay`): a shorter setting is ignored, logged at start-up and shown on Home.
+  On a test (signet) server `0` still means at once, because the signet drill and the automated
+  tests switch addresses mid-run; whoever can set it already controls the server.
 - A change needs password and second step, queues a phone notice, and can be cancelled during
   the wait.
 - Only the setup wizard sets a first address at once, behind the setup code.
