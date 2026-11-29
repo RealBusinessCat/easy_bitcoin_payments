@@ -155,7 +155,7 @@ pub async fn download(
         })
         .await?;
 
-    let name = format!("ebp-backup-{}.ebpbackup", crate::util::now_unix());
+    let name = backup_file_name(crate::util::now_unix());
     let mut resp = (StatusCode::OK, sealed).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -175,9 +175,29 @@ pub async fn download(
     Ok(resp)
 }
 
+/// The name of the downloaded backup: the day and minute (UTC) in words a
+/// person can read, not a bare number. The admin page names the saved file by
+/// the computer's own clock, like the spreadsheet downloads; this name is what
+/// any other client gets. Only letters, digits and dashes, so it is safe in a header.
+pub(crate) fn backup_file_name(unix: i64) -> String {
+    let when = chrono::DateTime::from_timestamp(unix, 0)
+        .map(|d| d.format("%Y-%m-%d-%H%M-UTC").to_string())
+        .unwrap_or_else(|| unix.to_string());
+    format!("ebp-backup-{when}.ebpbackup")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backup_is_named_by_the_day_and_minute() {
+        assert_eq!(
+            backup_file_name(1_795_921_755),
+            "ebp-backup-2026-11-29-0309-UTC.ebpbackup"
+        );
+        assert_eq!(backup_file_name(0), "ebp-backup-1970-01-01-0000-UTC.ebpbackup");
+    }
 
     fn body(pw: &str, file: &[u8]) -> Vec<u8> {
         let mut v = (pw.len() as u32).to_be_bytes().to_vec();

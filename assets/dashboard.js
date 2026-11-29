@@ -742,7 +742,10 @@ function loadHome() {
     NEXT_ROUND_AT = w.next_round_at || null;
     // The automatic transfer sends everything in one piece, so it waits while any coin is being
     // renewed by the Ark server. That wait leaves no line of its own, so Home adds one.
-    SWEEP_WAITS = !!(s.payout_set && Number((s.counters || {}).renewals_waiting || 0) > 0 && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
+    // Coins the wallet's own round list holds count too, whoever started the round (the wallet can
+    // renew coins by itself, and its balance figure does not always show it).
+    IN_ROUND = { sats: Number(w.in_round_sats || 0), coins: Number(w.in_round_coins || 0) };
+    SWEEP_WAITS = !!(s.payout_set && (Number((s.counters || {}).renewals_waiting || 0) > 0 || IN_ROUND.sats > 0) && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
     var go = { late: "alerts", webhooks: "hooks", reserve: "set" };
     var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
     // One summary line first: all good, or how many things need a look. Problems come first.
@@ -782,6 +785,7 @@ function loadHome() {
       bal.appendChild(el("div", total.toLocaleString("en-US") + " sats", "bal-sats"));
       if (USD > 0) bal.appendChild(el("div", fmtSats(total).replace(/^.*\(|\)$/g, ""), "bal-fiat"));
       if (transit > 0) bal.appendChild(el("div", fmtSats(transit) + " of this is still arriving or being renewed. It is yours; it just cannot be moved for a few minutes.", "muted"));
+      if (IN_ROUND.sats > transit) bal.appendChild(el("div", fmtSats(IN_ROUND.sats) + " of this is being renewed by the Ark server. It is yours; it cannot be moved until the renewal is done.", "muted"));
       bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
@@ -800,6 +804,7 @@ function loadHome() {
 // When the Ark server's next round starts (set by loadHome while a renewal is waiting for one).
 var NEXT_ROUND_AT = null;
 var SWEEP_WAITS = false;
+var IN_ROUND = { sats: 0, coins: 0 };
 function nextRoundText() {
   var t = NEXT_ROUND_AT ? Date.parse(NEXT_ROUND_AT) : NaN;
   if (isNaN(t)) return "";
@@ -875,7 +880,8 @@ function loadSettlementList(group, key, boxId) {
       var pw = document.createElement("div");
       pw.appendChild(row("Next transfer to your wallet", "waiting"));
       var nr = nextRoundText();
-      pw.appendChild(el("div", "Waiting for the Ark server to refresh your coins before sending. Your money then goes out all together." + (nr ? " " + nr + "." : ""), "muted"));
+      var held = IN_ROUND.sats > 0 ? fmtSats(IN_ROUND.sats) + " in " + IN_ROUND.coins + (IN_ROUND.coins === 1 ? " coin is" : " coins are") + " being renewed by the Ark server. " : "";
+      pw.appendChild(el("div", held + "Waiting for the Ark server to refresh your coins before sending. Your money then goes out all together." + (nr ? " " + nr + "." : ""), "muted"));
       box.appendChild(pw);
     }
     list.slice(0, PAGE_SIZE[key]).forEach(function (x) { box.appendChild(settleLine(x)); });
@@ -1105,9 +1111,10 @@ $("bk-go").addEventListener("click", function () {
         throw new Error((j && j.error && j.error.message) || (j && j.message) || ("Backup failed (" + r.status + ")"));
       });
       included = r.headers.get("x-ebp-wallet-included") === "true";
-      var cd = r.headers.get("content-disposition") || "";
-      var m = /filename="([^"]+)"/.exec(cd);
-      return r.blob().then(function (b) { return { blob: b, name: m ? m[1] : "ebp-backup.ebpbackup" }; });
+      // Named by this computer's own clock, like the spreadsheet downloads: a readable day and time.
+      var d = new Date(), pad = function (n) { return (n < 10 ? "0" : "") + n; };
+      var when = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "-" + pad(d.getHours()) + pad(d.getMinutes());
+      return r.blob().then(function (b) { return { blob: b, name: "ebp-backup-" + when + ".ebpbackup" }; });
     })
     .then(function (f) {
       var a = document.createElement("a");
