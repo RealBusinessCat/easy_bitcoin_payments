@@ -1566,6 +1566,205 @@ mod tests {
             .unwrap()
     }
 
+    /// Fuzz: random streams of wallet history, as the watcher really sees it, across
+    /// several invoices at once. Payments to each invoice (part, exact, over), money to
+    /// addresses nobody issued, the same coin reported again (with the same or a
+    /// different amount or address), entries in a new order on every read, and server
+    /// restarts between reads. Whatever happens:
+    /// - a coin is counted at most once, anywhere;
+    /// - it is counted only to the invoice whose address it was sent to, and only with an
+    ///   amount the wallet reported for it;
+    /// - no coin is lost: each one is either counted or written down for the owner;
+    /// - each invoice's received total is exactly the sum of what was counted to it, and
+    ///   its status follows that total.
+    #[tokio::test]
+    async fn fuzz_payment_streams_are_counted_once_and_only_to_their_own_invoice() {
+        // Each case runs a whole little shop, so the long run is capped.
+        for case in 0..crate::fuzz::cases(60).min(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x9E37_79B9_7F4A_7C15, case);
+            let db = Db::open(":memory:").unwrap();
+            let (store, _, _) = db
+                .call(|conn| store::create(conn, "Shop", None))
+                .await
+                .unwrap();
+            let n_inv = 2 + rng.below(4) as usize;
+            let mut amounts = Vec::new();
+            for i in 0..n_inv {
+                let amount = 1_000 + rng.below(49_000) as i64;
+                amounts.push(amount);
+                let store_id = store.id.clone();
+                db.call(move |conn| {
+                    invoice::insert(
+                        conn,
+                        &NewInvoice {
+                            id: format!("inv_{i}"),
+                            store_id,
+                            order_id: Some(format!("wc-{i}")),
+                            amount_sats: amount,
+                            fiat_currency: None,
+                            fiat_amount: None,
+                            rate: None,
+                            rate_source: None,
+                            rate_locked_at: None,
+                            ark_address: format!("ark1qinv_{i}"),
+                            expires_at: now_unix() + 1200,
+                            confs_required: 1,
+                            metadata_json: "{}".to_string(),
+                        },
+                    )
+                })
+                .await
+                .unwrap();
+            }
+            let mut history: Vec<WalletPayment> = Vec::new();
+            let mut watcher = late_watcher(&db, vec![]);
+            let steps = 3 + rng.below(25);
+            for step in 0..steps {
+                let pick = rng.below(10);
+                let entry = if pick < 5 || history.is_empty() {
+                    // A payment to one of the invoices: part, exact or over.
+                    let i = rng.below(n_inv as u64) as usize;
+                    let sats = match rng.below(3) {
+                        0 => 1 + rng.below(amounts[i] as u64) as i64,
+                        1 => amounts[i],
+                        _ => amounts[i] + 1 + rng.below(5_000) as i64,
+                    };
+                    WalletPayment {
+                        address: format!("ark1qinv_{i}"),
+                        rail: Rail::Ark,
+                        amount_sats: sats,
+                        vtxo_id: Some(format!("v{case}_{step}")),
+                        txid: None,
+                        detected_at: now_unix(),
+                        confirmed_at: None,
+                    }
+                } else if pick < 7 {
+                    // Money to an address no invoice has.
+                    WalletPayment {
+                        address: format!("ark1qstranger{}", rng.below(3)),
+                        rail: Rail::Ark,
+                        amount_sats: 1 + rng.below(10_000) as i64,
+                        vtxo_id: Some(format!("v{case}_{step}")),
+                        txid: None,
+                        detected_at: now_unix(),
+                        confirmed_at: None,
+                    }
+                } else {
+                    // The same coin reported again, maybe with a changed amount or address.
+                    let mut again = history[rng.below(history.len() as u64) as usize].clone();
+                    if rng.below(2) == 0 {
+                        again.amount_sats = 1 + rng.below(60_000) as i64;
+                    }
+                    if rng.below(3) == 0 {
+                        again.address = format!("ark1qinv_{}", rng.below(n_inv as u64));
+                    }
+                    again
+                };
+                history.push(entry);
+                // Every read may list the history in another order.
+                for k in (1..history.len()).rev() {
+                    history.swap(k, rng.below(k as u64 + 1) as usize);
+                }
+                if rng.below(4) == 0 {
+                    // A restart: a new watcher on the same database.
+                    watcher = late_watcher(&db, history.clone());
+                } else {
+                    watcher = PollingWatcher {
+                        wallet: Arc::new(FakeWallet {
+                            payments: history.clone(),
+                            vtxos: vec![],
+                        }),
+                        ..watcher
+                    };
+                }
+                let _ = watcher.tick().await;
+            }
+
+            let rows: Vec<(String, String, i64)> = db
+                .call(|c| {
+                    let mut st = c.prepare(
+                        "SELECT p.vtxo_id, i.ark_address, p.amount_sats
+                         FROM payments p JOIN invoices i ON i.id = p.invoice_id",
+                    )?;
+                    let v = st
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(v)
+                })
+                .await
+                .unwrap();
+            let parked: Vec<String> = db
+                .call(|c| {
+                    let mut st = c.prepare(
+                        "SELECT vtxo_id FROM unmatched_payments WHERE vtxo_id IS NOT NULL",
+                    )?;
+                    let v = st
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(v)
+                })
+                .await
+                .unwrap();
+            let ctx = format!("case {case} (EBP_FUZZ_CASES to repeat), history {history:?}");
+            let mut counted = std::collections::HashSet::new();
+            for (vtxo, addr, sats) in &rows {
+                assert!(
+                    counted.insert(vtxo.clone()),
+                    "coin {vtxo} counted twice: {ctx}"
+                );
+                assert!(
+                    history.iter().any(|h| h.vtxo_id.as_deref() == Some(vtxo.as_str())
+                        && &h.address == addr
+                        && h.amount_sats == *sats),
+                    "coin {vtxo} counted to {addr} with {sats} sats, which the wallet never reported: {ctx}"
+                );
+                assert!(
+                    !addr.contains("stranger"),
+                    "a stranger's coin was counted: {ctx}"
+                );
+                assert!(
+                    !parked.contains(vtxo),
+                    "coin {vtxo} was both counted and written down as not counted: {ctx}"
+                );
+            }
+            for h in &history {
+                let v = h.vtxo_id.clone().unwrap();
+                assert!(
+                    counted.contains(&v) || parked.contains(&v),
+                    "coin {v} was neither counted nor written down: {ctx}"
+                );
+            }
+            for (i, amount) in amounts.iter().enumerate() {
+                let id = format!("inv_{i}");
+                let (paid, status): (i64, String) = db
+                    .call(move |c| {
+                        Ok(c.query_row(
+                            "SELECT paid_sats, status FROM invoices WHERE id = ?1",
+                            [&id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?)
+                    })
+                    .await
+                    .unwrap();
+                let addr = format!("ark1qinv_{i}");
+                let sum: i64 = rows.iter().filter(|r| r.1 == addr).map(|r| r.2).sum();
+                assert_eq!(
+                    paid, sum,
+                    "invoice {i}: received total vs counted coins: {ctx}"
+                );
+                let want = if sum == 0 {
+                    "pending"
+                } else {
+                    invoice::status_after_payment(sum, *amount).as_str()
+                };
+                assert_eq!(
+                    status, want,
+                    "invoice {i} status for {sum} of {amount}: {ctx}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_event_missed_earlier_is_queued_once_by_the_next_check() {
         let (db, store_id) = setup(vec![]).await;

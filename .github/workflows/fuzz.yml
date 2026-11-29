@@ -1,46 +1,35 @@
-# Fuzz tests for the code that reads outside input (see fuzz/README.md).
-# Weekly and on demand (10 minutes per target), plus a 1-minute smoke run on pull requests
-# that change the fuzz tests themselves.
+# Long fuzz run for the money code and the parsers that read outside input.
+#
+# Every `cargo test` already runs the fuzz tests (`fuzz_*`) with a quick number of random
+# cases. This runs them with many more, weekly and when started by hand
+# (Actions -> fuzz -> Run workflow). The cases come from fixed seeds, so a failure names the
+# case number and reproduces with the same EBP_FUZZ_CASES locally.
 name: fuzz
 
 on:
-  pull_request:
-    paths:
-      - "fuzz/**"
-      - ".github/workflows/fuzz.yml"
   schedule:
-    - cron: "17 4 * * 2"
+    - cron: "17 4 * * 1"
   workflow_dispatch:
     inputs:
-      seconds:
-        description: "Seconds per target"
-        default: "600"
+      cases:
+        description: "Random cases per fuzz test"
+        default: "200000"
 
 permissions:
   contents: read
 
 jobs:
   fuzz:
-    name: fuzz ${{ matrix.target }}
+    name: fuzz (many cases)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [lightning_invoice, payout_address, webhook_signature, wallet_history, fiat_amount]
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Nightly toolchain (pinned in fuzz/rust-toolchain.toml)
-        working-directory: fuzz
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Install cargo-fuzz (pinned)
-        run: cargo install --locked cargo-fuzz@0.12.0
-      - name: Run
-        working-directory: fuzz
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run the fuzz tests
         env:
-          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
-        run: |
-          set -o pipefail
-          cargo fuzz run "${{ matrix.target }}" -- -max_total_time="$SECONDS_PER_TARGET" -print_final_stats=1 2>&1 | tail -80
+          EBP_FUZZ_CASES: ${{ inputs.cases || '200000' }}
+        run: cargo test --release --lib fuzz_ -- --nocapture

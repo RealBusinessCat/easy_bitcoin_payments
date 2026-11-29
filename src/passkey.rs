@@ -1436,6 +1436,65 @@ mod tests {
 
     // --- boundaries and branches the mutation run found untested ---
 
+    // --- fuzz: broken input never crashes or is read past its end ---
+
+    #[test]
+    fn fuzz_the_cbor_reader_never_panics_and_never_reads_past_the_end() {
+        const HEADS: [u8; 14] = [
+            0x18, 0x19, 0x1A, 0x1B, 0x3B, 0x5B, 0x7B, 0x9B, 0xBB, 0x81, 0xA1, 0xF4, 0xF6, 0x9F,
+        ];
+        for case in 0..crate::fuzz::cases(20_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xC0B0, case);
+            let mut d = rng.bytes(48);
+            if case % 2 == 0 && !d.is_empty() {
+                d[0] = HEADS[rng.below(HEADS.len() as u64) as usize];
+            }
+            if let Some((_, used)) = read_item(&d, 0) {
+                assert!(
+                    used >= 1 && used <= d.len(),
+                    "case {case}: {d:?} used {used}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_a_damaged_passkey_answer_never_crashes_the_checks() {
+        let s = Soft::new();
+        let r = rp();
+        let (cd, att, id) = s.register(&r.id, &r.origin, CH, UP_AT);
+        let (acd, aad, asig) = s.assert(&r.id, &r.origin, CH, FLAG_UP, 1);
+        let (cd_raw, att_raw) = (b64url_decode(&cd).unwrap(), b64url_decode(&att).unwrap());
+        let (aad_raw, asig_raw) = (b64url_decode(&aad).unwrap(), b64url_decode(&asig).unwrap());
+        let stored = s.stored(0);
+        for case in 0..crate::fuzz::cases(2_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xBA55, case);
+            let bad_att = b64url_encode(&rng.mutate(&att_raw));
+            let bad_cd = b64url_encode(&rng.mutate(&cd_raw));
+            let _ = verify_registration(&r, CH, false, &cd, &bad_att, &id);
+            let _ = verify_registration(&r, CH, false, &bad_cd, &att, &id);
+            // A sign-in answer with its signed parts changed must never be accepted.
+            let bad_ad = b64url_encode(&rng.mutate(&aad_raw));
+            let bad_sig = b64url_encode(&rng.mutate(&asig_raw));
+            if bad_ad != aad {
+                assert!(
+                    verify_assertion(&r, CH, false, &stored, &acd, &bad_ad, &asig).is_err(),
+                    "case {case}: changed authenticator data was accepted"
+                );
+            }
+            if bad_sig != asig {
+                assert!(
+                    verify_assertion(&r, CH, false, &stored, &acd, &aad, &bad_sig).is_err(),
+                    "case {case}: a changed signature was accepted"
+                );
+            }
+            // Random text where base64url is expected.
+            let junk = String::from_utf8_lossy(&rng.bytes(40)).to_string();
+            let _ = b64url_decode(&junk);
+            let _ = verify_registration(&r, CH, false, &junk, &junk, &junk);
+        }
+    }
+
     /// `levels` arrays inside each other, with one number at the bottom.
     fn nest(levels: usize) -> Vec<u8> {
         let mut v = vec![0x81u8; levels];

@@ -17,6 +17,8 @@ pub mod config;
 pub mod db;
 pub mod emergency_exit;
 pub mod error;
+#[cfg(test)]
+pub(crate) mod fuzz;
 pub mod health_checks;
 pub mod invoice;
 pub mod invoice_ident;

@@ -2469,6 +2469,100 @@ mod tests {
         assert!(client(&base).wait_notifications(None).await.is_err());
     }
 
+    /// A random JSON value shaped roughly like a barkd history page, with the
+    /// field names the parser looks for and broken values in them.
+    fn random_history_json(rng: &mut crate::fuzz::Rng, depth: u32) -> Json {
+        const KEYS: [&str; 22] = [
+            "history",
+            "id",
+            "status",
+            "subsystem",
+            "name",
+            "kind",
+            "received_on",
+            "destination",
+            "type",
+            "value",
+            "amount_sat",
+            "metadata",
+            "htlc_vtxos",
+            "time",
+            "created_at",
+            "updated_at",
+            "address",
+            "amount_sats",
+            "vtxo_id",
+            "txid",
+            "detected_at",
+            "direction",
+        ];
+        let leaf = |rng: &mut crate::fuzz::Rng| -> Json {
+            match rng.below(9) {
+                0 => Json::Null,
+                1 => Json::Bool(rng.below(2) == 0),
+                2 => Json::from(rng.next() as i64),
+                3 => Json::from(-(rng.below(1_000_000) as i64)),
+                4 => Json::from(rng.below(100_000_000) as i64),
+                5 => Json::from("receive"),
+                6 => Json::from("2026-11-28T20:00:01Z"),
+                7 => Json::from(
+                    [
+                        "ark1qx",
+                        "lnbc1",
+                        "successful",
+                        "invoice",
+                        "address",
+                        "",
+                        "lightning",
+                    ][rng.below(7) as usize],
+                ),
+                _ => Json::from(String::from_utf8_lossy(&rng.bytes(12)).to_string()),
+            }
+        };
+        if depth == 0 {
+            return leaf(rng);
+        }
+        match rng.below(4) {
+            0 => {
+                let n = rng.below(4);
+                Json::Array(
+                    (0..n)
+                        .map(|_| random_history_json(rng, depth - 1))
+                        .collect(),
+                )
+            }
+            1 | 2 => {
+                let mut m = serde_json::Map::new();
+                for _ in 0..rng.below(7) {
+                    let k = KEYS[rng.below(KEYS.len() as u64) as usize];
+                    m.insert(k.to_string(), random_history_json(rng, depth - 1));
+                }
+                Json::Object(m)
+            }
+            _ => leaf(rng),
+        }
+    }
+
+    #[test]
+    fn fuzz_broken_wallet_history_never_crashes_and_never_yields_a_payment_without_a_key() {
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x4157, case);
+            let page = random_history_json(&mut rng, 5);
+            let Ok(parsed) = parse_history_page(page.clone()) else {
+                continue;
+            };
+            for entry in parsed.entries {
+                for p in entry.into_wallet_payments().unwrap_or_default() {
+                    // Without a coin id or transaction id a payment could be counted twice.
+                    assert!(
+                        p.vtxo_id.is_some() || p.txid.is_some(),
+                        "case {case}: a payment without a key from {page}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn history_entries_map_to_wallet_payments() {
         let entry = |json: &str| serde_json::from_str::<HistoryEntry>(json).unwrap();

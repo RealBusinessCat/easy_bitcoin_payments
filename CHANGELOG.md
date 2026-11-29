@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fuzz testing of the money code** (tests only, nothing changes for users). Random streams of payments across several invoices at once (repeats, conflicting copies of the same coin, money to unknown addresses, reordering, restarts) must always count each coin once, only to its own invoice, never lose one, and keep every invoice's total and status right. The parsers that read outside input (passkey answers, shop-notification signatures, payout addresses, Lightning invoices, the wallet's history) get thousands of random and damaged inputs and must never crash, accept a changed signature, or accept a one-letter typo in an address. Every test run does a quick round; a weekly job (`.github/workflows/fuzz.yml`) runs many more.
 - **A held-back transfer no longer says "Waiting" forever.** A transfer that was too small to send (or waiting for lower fees) used to stay "Waiting" in Recent transfers even after its money went out with a later transfer. It now shows **Sent later** with a plain note. Display only: nothing about sending changed.
 - **Faster checkout: a payment shows as paid within about a second, not 3 to 10 seconds.** Three waits are gone, and nothing about how money is counted changed:
   - The server used to look at the wallet every 10 seconds. It now also listens to the wallet's own notifications (barkd's `GET /notifications/wait`) and looks the moment one arrives. The 10-second check stays as the safety net, so if notifications ever stop, payments are found as before.

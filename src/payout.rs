@@ -876,6 +876,37 @@ pub(crate) mod tests {
         "ark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqqnaa07n";
 
     #[test]
+    fn fuzz_a_payout_address_with_one_wrong_character_is_always_refused() {
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        assert!(validate(TARK_A, "test").is_ok());
+        let sep = TARK_A.rfind('1').unwrap();
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xADD2, case);
+            // One character after the separator swapped for a different valid one:
+            // the checksum must catch it, so money can never go to a typo.
+            let mut b = TARK_A.as_bytes().to_vec();
+            let i = sep + 1 + rng.below((b.len() - sep - 1) as u64) as usize;
+            let mut c = CHARSET[rng.below(32) as usize];
+            if c == b[i] {
+                c = CHARSET[(CHARSET.iter().position(|x| *x == c).unwrap() + 1) % 32];
+            }
+            b[i] = c;
+            let typo = String::from_utf8(b).unwrap();
+            assert!(
+                validate(&typo, "test").is_err(),
+                "case {case}: {typo} accepted"
+            );
+            // Random text and random damage never crash the checks.
+            let junk = String::from_utf8_lossy(&rng.bytes(120)).to_string();
+            let _ = validate(&junk, "test");
+            let _ = validate(&junk, "live");
+            let damaged = String::from_utf8_lossy(&rng.mutate(TARK_A.as_bytes())).to_string();
+            let _ = validate(&damaged, "test");
+            let _ = crate::manual_invoice::bolt11_expires_at(&junk);
+        }
+    }
+
+    #[test]
     fn onchain_addresses_follow_bip173_and_bip350() {
         // Test mode (signet / regtest): testnet-family addresses.
         for ok in [

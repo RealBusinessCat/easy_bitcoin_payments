@@ -561,6 +561,48 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_only_the_true_signature_over_the_exact_body_is_accepted() {
+        let now = 1_700_000_000;
+        let body = b"{\"event\":\"invoice.paid\",\"invoice_id\":\"inv_1\"}".to_vec();
+        let header = sign_payload(SECRET, now, &body);
+        let (_, sig) = header.split_once("v1=").unwrap();
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x51C, case);
+            // A changed header: if it is accepted, it must still carry the true
+            // signature and a timestamp within the tolerance.
+            let bad = String::from_utf8_lossy(&rng.mutate(header.as_bytes())).to_string();
+            if verify_signature(SECRET, &bad, &body, now, 300) {
+                let mut t = None;
+                let mut v = None;
+                for part in bad.split(',') {
+                    let part = part.trim();
+                    if let Some(x) = part.strip_prefix("t=") {
+                        t = x.parse::<i64>().ok();
+                    } else if let Some(x) = part.strip_prefix("v1=") {
+                        v = Some(x.to_string());
+                    }
+                }
+                assert_eq!(v.as_deref(), Some(sig), "case {case}: accepted {bad:?}");
+                assert!(
+                    t.is_some_and(|t| (now - t).abs() <= 300),
+                    "case {case}: {bad:?}"
+                );
+            }
+            // Any change to the body is refused.
+            let changed = rng.mutate(&body);
+            if changed != body {
+                assert!(
+                    !verify_signature(SECRET, &header, &changed, now, 300),
+                    "case {case}: a changed body was accepted"
+                );
+            }
+            // Random headers never crash and never pass.
+            let junk = String::from_utf8_lossy(&rng.bytes(120)).to_string();
+            assert!(!verify_signature(SECRET, &junk, &body, now, 300) || junk.contains(sig));
+        }
+    }
+
+    #[test]
     fn signature_has_expected_shape() {
         let header = sign_payload(SECRET, 1_700_000_000, b"{\"a\":1}");
         assert!(header.starts_with("t=1700000000,v1="));
