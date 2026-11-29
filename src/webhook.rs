@@ -246,9 +246,13 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 /// Whether private/loopback webhook targets are allowed
 /// (`EBP_WEBHOOK_ALLOW_PRIVATE=1`; local development only).
 pub fn allow_private_from_env() -> bool {
-    std::env::var("EBP_WEBHOOK_ALLOW_PRIVATE")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
+    allow_private_value(std::env::var("EBP_WEBHOOK_ALLOW_PRIVATE").ok().as_deref())
+}
+
+/// The reading rule for `EBP_WEBHOOK_ALLOW_PRIVATE`: only `1`, `true` or `yes`
+/// (any case, spaces ignored) turn the guard off; anything else, or nothing, keeps it on.
+fn allow_private_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -394,6 +398,115 @@ mod tests {
                 "should allow {good}"
             );
         }
+    }
+
+    #[test]
+    fn every_private_range_is_blocked_on_its_own_and_its_neighbours_are_not() {
+        let private = |s: &str| ip_is_private(s.parse().unwrap());
+        for blocked in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "0.9.9.9",
+            "100.64.0.1",
+            "100.127.255.255",
+            "192.0.0.9",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "febf::1",
+            "fec0::1",
+            "fc00::1",
+            "fdff::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "::a00:1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
+            "2001:0:1::1",
+        ] {
+            assert!(private(blocked), "{blocked} must count as private");
+        }
+        for open in [
+            "8.8.8.8",
+            "8.0.0.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.0.1.0",
+            "192.1.0.1",
+            "192.167.0.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.254",
+            "2001:db8::1",
+            "2001:1::1",
+            "fe7f::1",
+            "fbff::1",
+            "::ffff:8.8.8.8",
+            "::808:808",
+            "::c000:101",
+            "64:ff9b::808:808",
+            "64:ff9b::c000:101",
+            "64:1::2",
+            "2002:808:808::1",
+            "2002:c000:100::1",
+        ] {
+            assert!(!private(open), "{open} is a public address");
+        }
+    }
+
+    #[test]
+    fn web_addresses_with_a_username_or_a_password_are_refused() {
+        for bad in [
+            "https://user:secret@shop.example.com/hook",
+            "https://user@shop.example.com/hook",
+            "https://:secret@shop.example.com/hook",
+        ] {
+            let err = validate_webhook_url(bad, false).unwrap_err();
+            assert!(err.contains("username or password"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn local_style_names_are_refused_even_when_they_are_not_just_localhost() {
+        for bad in [
+            "http://metadata.google.internal/",
+            "http://anything.internal/hook",
+            "http://shop.localhost/hook",
+            "http://printer.internal./",
+        ] {
+            let err = validate_webhook_url(bad, false).unwrap_err();
+            assert!(
+                err.contains("only works on your own computer"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(validate_webhook_url("https://internal.example.com/", false).is_ok());
+        assert!(validate_webhook_url("https://localhost.example.com/", false).is_ok());
+    }
+
+    #[test]
+    fn the_allow_private_switch_reads_only_yes_like_values() {
+        for on in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(allow_private_value(Some(on)), "{on:?} turns the guard off");
+        }
+        for off in ["", "0", "false", "no", "2", "on"] {
+            assert!(
+                !allow_private_value(Some(off)),
+                "{off:?} keeps the guard on"
+            );
+        }
+        assert!(!allow_private_value(None), "not set keeps the guard on");
     }
 
     #[test]

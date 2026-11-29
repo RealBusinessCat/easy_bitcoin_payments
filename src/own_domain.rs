@@ -21,7 +21,7 @@
 //! here and again by the helper. All decisions are made here, in Rust.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -386,10 +386,11 @@ fn updates_dir() -> PathBuf {
 
 /// Is the address helper installed? (It writes `status/address-helper.json`.)
 pub fn helper_installed() -> bool {
-    updates_dir()
-        .join("status")
-        .join("address-helper.json")
-        .is_file()
+    helper_installed_in(&updates_dir())
+}
+
+fn helper_installed_in(dir: &Path) -> bool {
+    dir.join("status").join("address-helper.json").is_file()
 }
 
 /// What the web server should serve: the main name first, then the others.
@@ -402,6 +403,10 @@ pub struct Serve {
 /// Ask the helper to serve exactly these names (written to a temporary file,
 /// then renamed, so the helper never sees half a request). Returns the id.
 pub fn request_serve(serve: &Serve) -> Result<String, AppError> {
+    request_serve_in(&updates_dir(), serve)
+}
+
+fn request_serve_in(dir: &Path, serve: &Serve) -> Result<String, AppError> {
     for n in std::iter::once(&serve.main).chain(serve.others.iter()) {
         // The backup sslip.io name is allowed here; anything else must be clean.
         if !is_free_ip_name(n) {
@@ -417,7 +422,7 @@ pub fn request_serve(serve: &Serve) -> Result<String, AppError> {
         "others": serve.others,
         "id": id,
     });
-    let inbox = updates_dir().join("inbox");
+    let inbox = dir.join("inbox");
     let tmp = inbox.join(format!(".address-{id}.tmp"));
     std::fs::write(&tmp, body.to_string()).map_err(|e| AppError::Internal(e.to_string()))?;
     std::fs::rename(&tmp, inbox.join("address-request.json"))
@@ -428,8 +433,11 @@ pub fn request_serve(serve: &Serve) -> Result<String, AppError> {
 /// The helper's answer to a request: `Some(true)` done, `Some(false)` failed,
 /// `None` not answered yet.
 pub fn helper_result(id: &str) -> Option<bool> {
-    let raw =
-        std::fs::read_to_string(updates_dir().join("status").join("address-status.json")).ok()?;
+    helper_result_in(&updates_dir(), id)
+}
+
+fn helper_result_in(dir: &Path, id: &str) -> Option<bool> {
+    let raw = std::fs::read_to_string(dir.join("status").join("address-status.json")).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     if v.get("id").and_then(Value::as_str) != Some(id) {
         return None;
@@ -863,5 +871,408 @@ mod tests {
             WatchAction::Nothing
         );
         assert_eq!(days_left(&base, at(3)), Some((11, 27)));
+    }
+
+    // ---- Boundaries and branches the mutation run found untested ------------------
+
+    fn scratch_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ebp-own-domain-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(d.join("inbox")).unwrap();
+        std::fs::create_dir_all(d.join("status")).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_documented_times_are_what_the_code_uses() {
+        // docs/OWN_DOMAIN.md: a check link works for 30 minutes; the watch checks four times a day.
+        assert_eq!(TOKEN_SECS, 30 * 60);
+        assert_eq!(TOKEN_SECS, 1_800);
+        assert_eq!(WATCH_EVERY_SECS, 6 * 3_600);
+        assert_eq!(WATCH_EVERY_SECS, 21_600);
+    }
+
+    #[test]
+    fn name_length_and_label_count_limits_are_exact() {
+        let name = |last: usize| {
+            format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(last)
+            )
+        };
+        assert_eq!(name(61).len(), 253);
+        assert!(clean_name(&name(61)).is_ok(), "253 characters is allowed");
+        assert_eq!(name(62).len(), 254);
+        assert!(clean_name(&name(62)).is_err(), "254 characters is too long");
+        assert_eq!(clean_name("myshop.com").unwrap(), "myshop.com");
+    }
+
+    #[test]
+    fn every_cloudflare_range_is_recognised_and_nothing_near_zero_is() {
+        for ip in [
+            "2400:cb00::1",
+            "2606:4700::1",
+            "2803:f800::1",
+            "2405:b500::1",
+            "2405:8100::1",
+            "2a06:98c0::1",
+            "2a06:98c7:ffff::1",
+            "2c0f:f248::1",
+        ] {
+            assert!(is_cloudflare_proxy(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["::1", "::", "2a06:98c8::1", "2400:cb01::1", "0.0.0.1"] {
+            assert!(!is_cloudflare_proxy(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn every_finding_explains_itself_in_plain_words() {
+        assert!(Finding::Ready.words().starts_with("Ready"));
+        assert!(Finding::NotThereYet.words().contains("not there yet"));
+        assert!(Finding::CloudflareProxy.words().contains("orange cloud"));
+        let elsewhere = Finding::Elsewhere {
+            found: vec!["1.2.3.4".into(), "5.6.7.8".into()],
+        };
+        assert!(elsewhere.words().contains("1.2.3.4, 5.6.7.8"));
+        let v6 = Finding::Ipv6Elsewhere {
+            found: vec!["2001:db8::1".into()],
+        };
+        assert!(v6.words().contains("AAAA") && v6.words().contains("2001:db8::1"));
+        assert!(Finding::NoAnswer.words().contains("ports 80 and 443"));
+        assert!(Finding::NoCertificate.words().contains("padlock"));
+    }
+
+    #[test]
+    fn a_name_with_only_an_ipv6_record_is_pointing_elsewhere() {
+        let here: IpAddr = "203.0.113.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            classify(&[v6], Some(here)),
+            Finding::Elsewhere {
+                found: vec!["2001:db8::1".into()]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_is_looked_up_with_the_servers_own_resolver() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve("127.0.0.1").await, vec![ip]);
+    }
+
+    #[test]
+    fn a_token_with_swapped_letters_does_not_match() {
+        let st = MoveState {
+            token: Some("ab".into()),
+            token_expires: 100,
+            ..Default::default()
+        };
+        assert!(token_matches(&st, "ab", 50));
+        assert!(!token_matches(&st, "ba", 50), "same letters, wrong order");
+        assert!(!token_matches(&st, "abc", 50), "wrong length");
+    }
+
+    /// A tiny local web server: each connection gets the next canned reply.
+    fn canned_server(replies: impl FnOnce(u16) -> Vec<String>) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replies = replies(port);
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(reply.as_bytes());
+            }
+        });
+        port
+    }
+
+    fn http_reply(status: &str, extra: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn the_check_page_counts_only_when_it_answers_ok_with_the_token() {
+        let ask = |port: u16| async move {
+            token_answers("http", &format!("127.0.0.1:{port}"), "tok123").await
+        };
+        let ok = canned_server(|_| vec![http_reply("200 OK", "", "tok123")]);
+        assert!(ask(ok).await, "the token comes back");
+        let padded = canned_server(|_| vec![http_reply("200 OK", "", "  tok123\n")]);
+        assert!(
+            ask(padded).await,
+            "spaces and a new line around it are fine"
+        );
+        let wrong = canned_server(|_| vec![http_reply("200 OK", "", "other")]);
+        assert!(!ask(wrong).await, "a different answer is not this server");
+        let missing = canned_server(|_| vec![http_reply("404 Not Found", "", "tok123")]);
+        assert!(!ask(missing).await, "an error page never counts");
+        let redirect = canned_server(|port| {
+            vec![
+                http_reply(
+                    "302 Found",
+                    &format!("Location: http://127.0.0.1:{port}/elsewhere\r\n"),
+                    "",
+                ),
+                http_reply("200 OK", "", "tok123"),
+            ]
+        });
+        assert!(
+            !ask(redirect).await,
+            "a redirect is not followed: only this very address counts"
+        );
+    }
+
+    #[test]
+    fn the_helper_is_found_by_its_status_file() {
+        let dir = scratch_dir();
+        assert!(!helper_installed_in(&dir));
+        std::fs::write(dir.join("status").join("address-helper.json"), "{}").unwrap();
+        assert!(helper_installed_in(&dir));
+        assert!(!helper_installed_in(&dir.join("nowhere")));
+    }
+
+    #[test]
+    fn a_request_for_the_helper_is_written_whole_and_checked_first() {
+        let dir = scratch_dir();
+        let id = request_serve_in(
+            &dir,
+            &Serve {
+                main: "pay.myshop.com".into(),
+                others: vec!["203-0-113-7.sslip.io".into()],
+            },
+        )
+        .expect("a clean name next to the sslip.io backup is fine");
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("inbox").join("address-request.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["action"], "address");
+        assert_eq!(written["main"], "pay.myshop.com");
+        assert_eq!(written["others"][0], "203-0-113-7.sslip.io");
+        assert_eq!(written["id"], id.as_str());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("inbox"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["address-request.json"], "no temporary file");
+
+        let refused = |main: &str, others: &[&str]| {
+            let dir = scratch_dir();
+            let r = request_serve_in(
+                &dir,
+                &Serve {
+                    main: main.into(),
+                    others: others.iter().map(|o| o.to_string()).collect(),
+                },
+            );
+            (
+                r.is_err(),
+                dir.join("inbox").join("address-request.json").exists(),
+            )
+        };
+        assert_eq!(refused("not a name", &[]), (true, false));
+        assert_eq!(
+            refused("pay.myshop.com", &["nonsense.sslip.io"]),
+            (true, false)
+        );
+        assert_eq!(refused("pay.myshop.com", &["x; rm -rf"]), (true, false));
+    }
+
+    #[test]
+    fn the_helpers_answer_is_read_only_for_our_own_request() {
+        let dir = scratch_dir();
+        let status = dir.join("status").join("address-status.json");
+        assert_eq!(helper_result_in(&dir, "abc"), None, "no answer file yet");
+        std::fs::write(&status, r#"{"id":"abc","state":"done"}"#).unwrap();
+        assert_eq!(helper_result_in(&dir, "abc"), Some(true));
+        assert_eq!(
+            helper_result_in(&dir, "other"),
+            None,
+            "someone else's answer"
+        );
+        std::fs::write(&status, r#"{"id":"abc","state":"failed"}"#).unwrap();
+        assert_eq!(helper_result_in(&dir, "abc"), Some(false));
+        std::fs::write(&status, r#"{"id":"abc","state":"running"}"#).unwrap();
+        assert_eq!(helper_result_in(&dir, "abc"), None);
+        std::fs::write(&status, "not json").unwrap();
+        assert_eq!(helper_result_in(&dir, "abc"), None);
+    }
+
+    #[test]
+    fn a_change_is_confirmed_only_by_the_matching_server_settings() {
+        let state = |step| MoveState {
+            step,
+            name: Some("pay.myshop.com".into()),
+            ..Default::default()
+        };
+        let after = |step, current: Current| {
+            let mut st = state(step);
+            reconcile(&mut st, &current, 10);
+            st.step
+        };
+        // Making it the main address: not until the main address is the new name.
+        assert_eq!(
+            after(
+                Step::MainRequested,
+                cur("1-2-3-4.sslip.io", &["pay.myshop.com"])
+            ),
+            Step::MainRequested
+        );
+        // Giving up the backup: needs no backups left AND the new name as main.
+        assert_eq!(
+            after(
+                Step::RetireRequested,
+                cur("pay.myshop.com", &["1-2-3-4.sslip.io"])
+            ),
+            Step::RetireRequested,
+            "a backup is still served"
+        );
+        assert_eq!(
+            after(Step::RetireRequested, cur("1-2-3-4.sslip.io", &[])),
+            Step::RetireRequested,
+            "no backups, but the new name is not the main one"
+        );
+        // Going back: not until the new name stops being the main address.
+        assert_eq!(
+            after(
+                Step::BackRequested,
+                cur("pay.myshop.com", &["1-2-3-4.sslip.io"])
+            ),
+            Step::BackRequested
+        );
+    }
+
+    #[test]
+    fn the_keep_the_backup_deadline_is_exclusive_and_the_countdown_follows_it() {
+        let name = "pay.myshop.com";
+        let at = |d: i64| d * DAY;
+        let base = MoveState {
+            step: Step::Main,
+            name: Some(name.into()),
+            switched_at: Some(0),
+            last_check_at: Some(at(30) - 60),
+            last_ok_at: Some(at(30) - 60),
+            ..Default::default()
+        };
+        let until = MoveState {
+            keep_backup_until: Some(at(30)),
+            ..base.clone()
+        };
+        assert_eq!(
+            next_watch_action(&until, Some(name), at(30)),
+            WatchAction::Retire,
+            "at the very end of the postponement it is no longer kept"
+        );
+        assert_eq!(
+            next_watch_action(&until, Some(name), at(30) - 1),
+            WatchAction::Nothing
+        );
+        // Days left until the backup goes: the later of the 30 days and the postponement.
+        let later = MoveState {
+            keep_backup_until: Some(at(40)),
+            ..base.clone()
+        };
+        assert_eq!(days_left(&later, at(3)), Some((11, 37)));
+        let sooner = MoveState {
+            keep_backup_until: Some(at(10)),
+            ..base.clone()
+        };
+        assert_eq!(days_left(&sooner, at(3)), Some((11, 27)));
+        assert_eq!(days_left(&base, at(20)), Some((0, 10)), "never below zero");
+        assert_eq!(days_left(&MoveState::default(), 5), None);
+    }
+
+    async fn stored_shop_host(db: &crate::db::Db) -> Option<String> {
+        db.call(|c| settings::get(c, SHOP_HOST_KEY)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_shop_host_is_remembered_only_when_it_is_a_real_host() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|c| note_shop_host(c, "")).await.unwrap();
+        db.call(|c| note_shop_host(c, ":443")).await.unwrap();
+        assert_eq!(stored_shop_host(&db).await, None, "no host, nothing saved");
+        db.call(|c| note_shop_host(c, "Pay.Shop.com:443"))
+            .await
+            .unwrap();
+        assert_eq!(stored_shop_host(&db).await.as_deref(), Some("pay.shop.com"));
+        let too_long = "a".repeat(254);
+        db.call(move |c| note_shop_host(c, &too_long))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_shop_host(&db).await.as_deref(),
+            Some("pay.shop.com"),
+            "254 characters cannot be a host"
+        );
+        let longest = "a".repeat(253);
+        let expect = longest.clone();
+        db.call(move |c| note_shop_host(c, &longest)).await.unwrap();
+        assert_eq!(stored_shop_host(&db).await, Some(expect));
+    }
+
+    #[tokio::test]
+    async fn a_failed_watch_check_is_recorded_and_the_owner_is_told_only_once() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let now = now_unix();
+        // Nothing listens on this address, so the check fails at once.
+        let name = "127.0.0.1:1";
+        let st = MoveState {
+            step: Step::Main,
+            name: Some(name.into()),
+            switched_at: Some(now - DAY),
+            ..Default::default()
+        };
+        db.call(move |c| save(c, &st)).await.unwrap();
+        let cur = Current {
+            main: Some(name.into()),
+            backups: vec![],
+        };
+        let notices = |db: crate::db::Db| async move {
+            db.call(|c| settings::get(c, "alert_notices"))
+                .await
+                .unwrap()
+                .unwrap_or_default()
+        };
+
+        watch_once(&db, &cur).await.unwrap();
+        let st = db.call(|c| load(c)).await.unwrap();
+        assert_eq!(st.failures, 1, "the failed check was saved");
+        assert!(st.last_check_at.is_some());
+        assert_eq!(st.last_ok_at, None);
+        assert!(
+            st.last_problem
+                .as_deref()
+                .unwrap_or("")
+                .contains("did not answer"),
+            "the reason is written down: {:?}",
+            st.last_problem
+        );
+        assert_eq!(st.told, vec!["own_address_problem"]);
+        assert_eq!(notices(db.clone()).await, "own_address_problem");
+
+        // Later, the next check is due and fails again: counted, but not announced again.
+        let mut again = st.clone();
+        again.last_check_at = Some(now - WATCH_EVERY_SECS - 10);
+        db.call(move |c| save(c, &again)).await.unwrap();
+        db.call(|c| settings::set(c, "alert_notices", ""))
+            .await
+            .unwrap();
+        watch_once(&db, &cur).await.unwrap();
+        let st = db.call(|c| load(c)).await.unwrap();
+        assert_eq!(st.failures, 2);
+        assert_eq!(st.told, vec!["own_address_problem"], "told once");
+        assert_eq!(notices(db.clone()).await, "", "no second phone notice");
     }
 }
