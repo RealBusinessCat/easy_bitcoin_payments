@@ -273,6 +273,56 @@ fn credential_list(ids: &[String]) -> Vec<Value> {
 
 /// Options for `navigator.credentials.create` (binary values as base64url text;
 /// the page turns them back into bytes). `existing_ids` stops adding the same
+/// Every address passkeys may be used on: the main address first, then any
+/// backup address the server also answers on (while moving to your own domain).
+/// Addresses that cannot carry passkeys are left out.
+pub fn all_rps(main: &str, aliases: &[String]) -> Vec<Rp> {
+    let mut out: Vec<Rp> = Vec::new();
+    for base in std::iter::once(main).chain(aliases.iter().map(String::as_str)) {
+        if let Ok(rp) = rp_from_base_url(base) {
+            if !out.iter().any(|r| r.origin == rp.origin) {
+                out.push(rp);
+            }
+        }
+    }
+    out
+}
+
+/// The address a request arrived on (its `Host`), when it is one of the
+/// server's own; otherwise the main address. A passkey belongs to the address
+/// it was made on, so the backup address keeps working for passkeys made there.
+pub fn rp_for_host(main: &str, aliases: &[String], host: Option<&str>) -> Result<Rp, AppError> {
+    if let Some(h) = host.map(|h| h.trim().to_ascii_lowercase()) {
+        if let Some(rp) = all_rps(main, aliases)
+            .into_iter()
+            .find(|rp| rp.origin.split_once("://").map(|(_, a)| a) == Some(h.as_str()))
+        {
+            return Ok(rp);
+        }
+    }
+    rp_from_base_url(main)
+}
+
+/// The address a passkey answer says it came from (the origin the browser put
+/// in it), when it is one of the server's own; otherwise the main address, so
+/// the check then fails with its usual explanation. Safe: the browser writes
+/// that origin, and the signature covers it.
+pub fn rp_for_answer(
+    main: &str,
+    aliases: &[String],
+    client_data_b64: &str,
+) -> Result<Rp, AppError> {
+    let origin = b64url_decode(client_data_b64)
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|v| v.get("origin").and_then(Value::as_str).map(str::to_string));
+    if let Some(o) = origin {
+        if let Some(rp) = all_rps(main, aliases).into_iter().find(|rp| rp.origin == o) {
+            return Ok(rp);
+        }
+    }
+    rp_from_base_url(main)
+}
+
 /// passkey twice.
 pub fn registration_options(
     rp: &Rp,
@@ -1316,5 +1366,339 @@ mod tests {
             .unwrap();
         assert_eq!(a, b);
         assert_eq!(b64url_decode(&a).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn passkeys_work_on_the_main_and_the_backup_address() {
+        let main = "https://pay.example.com";
+        let aliases = vec![
+            "https://203-0-113-7.sslip.io".to_string(),
+            "not a url".to_string(),
+        ];
+        let rps = all_rps(main, &aliases);
+        assert_eq!(rps.len(), 2, "the bad alias is left out");
+        assert_eq!(rps[0].id, "pay.example.com", "main first");
+        assert_eq!(rps[1].id, "203-0-113-7.sslip.io");
+
+        // By the address the request came in on.
+        assert_eq!(
+            rp_for_host(main, &aliases, Some("203-0-113-7.sslip.io"))
+                .unwrap()
+                .id,
+            "203-0-113-7.sslip.io"
+        );
+        assert_eq!(
+            rp_for_host(main, &aliases, Some("PAY.example.com"))
+                .unwrap()
+                .id,
+            "pay.example.com"
+        );
+        assert_eq!(
+            rp_for_host(main, &aliases, Some("evil.example"))
+                .unwrap()
+                .id,
+            "pay.example.com",
+            "a stranger's name gets the main address"
+        );
+        assert_eq!(
+            rp_for_host(main, &aliases, None).unwrap().id,
+            "pay.example.com"
+        );
+
+        // By the origin the browser wrote into the answer.
+        let answer = |origin: &str| {
+            b64url_encode(format!(r#"{{"type":"webauthn.get","origin":"{origin}"}}"#).as_bytes())
+        };
+        assert_eq!(
+            rp_for_answer(main, &aliases, &answer("https://203-0-113-7.sslip.io"))
+                .unwrap()
+                .id,
+            "203-0-113-7.sslip.io"
+        );
+        assert_eq!(
+            rp_for_answer(main, &aliases, &answer("https://evil.example"))
+                .unwrap()
+                .id,
+            "pay.example.com"
+        );
+        assert_eq!(
+            rp_for_answer(main, &aliases, "%%%").unwrap().id,
+            "pay.example.com"
+        );
+        // Without backups, nothing changes.
+        assert_eq!(
+            rp_for_host(main, &[], Some("203-0-113-7.sslip.io"))
+                .unwrap()
+                .id,
+            "pay.example.com"
+        );
+    }
+
+    // --- boundaries and branches the mutation run found untested ---
+
+    // --- fuzz: broken input never crashes or is read past its end ---
+
+    #[test]
+    fn fuzz_the_cbor_reader_never_panics_and_never_reads_past_the_end() {
+        const HEADS: [u8; 14] = [
+            0x18, 0x19, 0x1A, 0x1B, 0x3B, 0x5B, 0x7B, 0x9B, 0xBB, 0x81, 0xA1, 0xF4, 0xF6, 0x9F,
+        ];
+        for case in 0..crate::fuzz::cases(20_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xC0B0, case);
+            let mut d = rng.bytes(48);
+            if case % 2 == 0 && !d.is_empty() {
+                d[0] = HEADS[rng.below(HEADS.len() as u64) as usize];
+            }
+            if let Some((_, used)) = read_item(&d, 0) {
+                assert!(
+                    used >= 1 && used <= d.len(),
+                    "case {case}: {d:?} used {used}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_a_damaged_passkey_answer_never_crashes_the_checks() {
+        let s = Soft::new();
+        let r = rp();
+        let (cd, att, id) = s.register(&r.id, &r.origin, CH, UP_AT);
+        let (acd, aad, asig) = s.assert(&r.id, &r.origin, CH, FLAG_UP, 1);
+        let (cd_raw, att_raw) = (b64url_decode(&cd).unwrap(), b64url_decode(&att).unwrap());
+        let (aad_raw, asig_raw) = (b64url_decode(&aad).unwrap(), b64url_decode(&asig).unwrap());
+        let stored = s.stored(0);
+        for case in 0..crate::fuzz::cases(2_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xBA55, case);
+            let bad_att = b64url_encode(&rng.mutate(&att_raw));
+            let bad_cd = b64url_encode(&rng.mutate(&cd_raw));
+            let _ = verify_registration(&r, CH, false, &cd, &bad_att, &id);
+            let _ = verify_registration(&r, CH, false, &bad_cd, &att, &id);
+            // A sign-in answer with its signed parts changed must never be accepted.
+            let bad_ad = b64url_encode(&rng.mutate(&aad_raw));
+            let bad_sig = b64url_encode(&rng.mutate(&asig_raw));
+            if bad_ad != aad {
+                assert!(
+                    verify_assertion(&r, CH, false, &stored, &acd, &bad_ad, &asig).is_err(),
+                    "case {case}: changed authenticator data was accepted"
+                );
+            }
+            if bad_sig != asig {
+                assert!(
+                    verify_assertion(&r, CH, false, &stored, &acd, &aad, &bad_sig).is_err(),
+                    "case {case}: a changed signature was accepted"
+                );
+            }
+            // Random text where base64url is expected.
+            let junk = String::from_utf8_lossy(&rng.bytes(40)).to_string();
+            let _ = b64url_decode(&junk);
+            let _ = verify_registration(&r, CH, false, &junk, &junk, &junk);
+        }
+    }
+
+    /// `levels` arrays inside each other, with one number at the bottom.
+    fn nest(levels: usize) -> Vec<u8> {
+        let mut v = vec![0x81u8; levels];
+        v.push(0x00);
+        v
+    }
+
+    #[test]
+    fn nesting_is_followed_to_the_set_depth_and_no_further() {
+        let max = MAX_CBOR_DEPTH as usize;
+        assert!(read_item(&nest(max), 0).is_some());
+        assert!(read_item(&nest(max + 1), 0).is_none());
+        // Inside a map the value (and the key) sit one level deeper.
+        let value = |levels: usize| {
+            let mut v = vec![0xA1, 0x00];
+            v.extend(nest(levels));
+            v
+        };
+        assert!(read_item(&value(max - 1), 0).is_some());
+        assert!(
+            read_item(&value(max), 0).is_none(),
+            "too deep in a map value"
+        );
+        let key = |levels: usize| {
+            let mut v = vec![0xA1];
+            v.extend(nest(levels));
+            v.push(0x00);
+            v
+        };
+        assert!(read_item(&key(max - 1), 0).is_some());
+        assert!(read_item(&key(max), 0).is_none(), "too deep in a map key");
+    }
+
+    #[test]
+    fn cbor_numbers_of_every_size_and_their_edges() {
+        assert_eq!(
+            read_item(&[0x19, 0x01, 0x00], 0),
+            Some((Cbor::Uint(256), 3))
+        );
+        assert_eq!(
+            read_item(&[0x1A, 0, 1, 0, 0], 0),
+            Some((Cbor::Uint(65_536), 5))
+        );
+        assert_eq!(
+            read_item(&[0x1B, 0, 0, 0, 1, 0, 0, 0, 0], 0),
+            Some((Cbor::Uint(1u64 << 32), 9))
+        );
+        assert!(read_item(&[0x19, 0x01], 0).is_none(), "cut short");
+        assert!(read_item(&[0x1A, 0, 1], 0).is_none(), "cut short");
+        assert!(read_item(&[0x1B, 0, 0, 0], 0).is_none(), "cut short");
+        assert_eq!(read_item(&[0xF4], 0), Some((Cbor::Bool(false), 1)));
+        assert_eq!(read_item(&[0xF5], 0), Some((Cbor::Bool(true), 1)));
+        let mut largest = vec![0x3B];
+        largest.extend((i64::MAX as u64).to_be_bytes());
+        assert_eq!(read_item(&largest, 0), Some((Cbor::Neg(i64::MIN), 9)));
+        let mut too_far = vec![0x3B];
+        too_far.extend((i64::MAX as u64 + 1).to_be_bytes());
+        assert!(read_item(&too_far, 0).is_none());
+    }
+
+    #[test]
+    fn a_count_that_exactly_fits_the_bytes_left_is_fine_one_more_is_not() {
+        assert_eq!(
+            read_item(&[0x82, 0, 0], 0),
+            Some((Cbor::Array(vec![Cbor::Uint(0), Cbor::Uint(0)]), 3))
+        );
+        assert!(read_item(&[0x83, 0, 0], 0).is_none());
+        assert_eq!(
+            read_item(&[0xA1, 0, 0], 0),
+            Some((Cbor::Map(vec![(Cbor::Uint(0), Cbor::Uint(0))]), 3))
+        );
+        assert!(
+            read_item(&[0xA2, 0, 0, 0], 0).is_none(),
+            "two entries need four items"
+        );
+    }
+
+    #[test]
+    fn a_passkey_key_must_be_a_whole_p256_point() {
+        let key = |x: &[u8], y: &[u8]| {
+            let mut v = vec![0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21];
+            v.extend(cbor_bytes(x));
+            v.push(0x22);
+            v.extend(cbor_bytes(y));
+            read_item(&v, 0).unwrap().0
+        };
+        let point = cose_es256_point(&key(&[1u8; 32], &[2u8; 32])).unwrap();
+        assert_eq!(point.len(), 65);
+        assert_eq!(point[0], 0x04);
+        for (x, y) in [(31, 32), (32, 31), (33, 32), (32, 33), (0, 0), (32, 0)] {
+            assert!(
+                cose_es256_point(&key(&vec![1u8; x], &vec![2u8; y])).is_err(),
+                "x {x} bytes, y {y} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_with_no_host_cannot_hold_passkeys() {
+        assert!(rp_from_base_url("https://:8080").is_err());
+        assert!(rp_from_base_url("http://:80").is_err());
+    }
+
+    /// A "none" attestation object around the given authenticator data.
+    fn attest(auth: &[u8]) -> String {
+        let mut att = vec![0xA3];
+        att.extend(cbor_text("fmt"));
+        att.extend(cbor_text("none"));
+        att.extend(cbor_text("attStmt"));
+        att.push(0xA0);
+        att.extend(cbor_text("authData"));
+        att.extend(cbor_bytes(auth));
+        b64url_encode(&att)
+    }
+
+    #[test]
+    fn the_credential_id_may_be_up_to_1023_bytes_and_never_empty() {
+        let r = rp();
+        let with_id_of = |n: usize| {
+            let mut s = Soft::new();
+            s.cred_id = vec![9u8; n];
+            let (cd, att, id) = s.register(&r.id, &r.origin, CH, UP_AT);
+            verify_registration(&r, CH, false, &cd, &att, &id)
+        };
+        assert!(with_id_of(1).is_ok());
+        assert!(with_id_of(1023).is_ok());
+        assert!(with_id_of(1024).is_err(), "one byte too long");
+        assert!(with_id_of(0).is_err(), "an empty id is no id");
+    }
+
+    #[test]
+    fn an_answer_that_claims_more_than_it_carries_is_refused() {
+        let s = Soft::new();
+        let r = rp();
+        let client = b64url_encode(&Soft::client_data("webauthn.create", CH, &r.origin));
+        let claimed = b64url_encode(&s.cred_id);
+        // The id length says 40 bytes but only 5 follow.
+        let mut auth = s.auth_data(&r.id, UP_AT, 0, false);
+        auth.extend_from_slice(&[0u8; 16]);
+        auth.extend_from_slice(&40u16.to_be_bytes());
+        auth.extend_from_slice(&[1u8; 5]);
+        assert!(verify_registration(&r, CH, false, &client, &attest(&auth), &claimed).is_err());
+        // Less than the 18 bytes that must follow the header.
+        for extra in [0usize, 10, 17] {
+            let mut auth = s.auth_data(&r.id, UP_AT, 0, false);
+            auth.extend(vec![0u8; extra]);
+            assert!(
+                verify_registration(&r, CH, false, &client, &attest(&auth), &claimed).is_err(),
+                "{extra} bytes after the header"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backup_flags_are_reported_as_they_were_set() {
+        let s = Soft::new();
+        let r = rp();
+        let registered = |flags: u8| {
+            let (cd, att, id) = s.register(&r.id, &r.origin, CH, flags);
+            verify_registration(&r, CH, false, &cd, &att, &id).unwrap()
+        };
+        let plain = registered(UP_AT);
+        assert!(!plain.backup_eligible && !plain.backed_up);
+        let eligible = registered(UP_AT | FLAG_BE);
+        assert!(eligible.backup_eligible && !eligible.backed_up);
+        let synced = registered(UP_AT | FLAG_BE | FLAG_BS);
+        assert!(synced.backup_eligible && synced.backed_up);
+
+        let (cd, ad, sig) = s.assert(&r.id, &r.origin, CH, FLAG_UP, 0);
+        let ok = verify_assertion(&r, CH, false, &s.stored(0), &cd, &ad, &sig).unwrap();
+        assert!(!ok.backed_up, "a sign-in without the flag is not backed up");
+    }
+
+    #[test]
+    fn a_challenge_lives_exactly_two_minutes() {
+        let ch = Challenges::new();
+        ch.issue(Purpose::SignIn, "b", 100);
+        ch.issue(Purpose::SignIn, "b", 100 + CHALLENGE_SECS);
+        let waiting = |ch: &Challenges| ch.pending.lock().unwrap().len();
+        assert_eq!(waiting(&ch), 2, "valid on its very last second");
+        ch.issue(Purpose::SignIn, "b", 100 + CHALLENGE_SECS + 1);
+        assert_eq!(waiting(&ch), 2, "the first one expired and was dropped");
+    }
+
+    #[tokio::test]
+    async fn the_backup_flags_come_back_from_the_database_as_stored() {
+        let db = db();
+        db.call(|c| {
+            for (n, eligible, backed_up) in
+                [(1u8, false, false), (2, true, false), (3, false, true)]
+            {
+                let mut cred = new_cred(n);
+                cred.backup_eligible = eligible;
+                cred.backed_up = backed_up;
+                add(c, &cred, "key", 1)?;
+            }
+            let flags: Vec<(bool, bool)> = list(c)?
+                .iter()
+                .map(|p| (p.backup_eligible, p.backed_up))
+                .collect();
+            assert_eq!(flags, vec![(false, false), (true, false), (false, true)]);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

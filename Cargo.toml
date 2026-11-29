@@ -1,6 +1,6 @@
 [package]
 name = "easy-bitcoin-payments"
-version = "0.3.3-rc6"
+version = "0.3.4-rc1"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tower-http = { version = "0.7", features = ["trace"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

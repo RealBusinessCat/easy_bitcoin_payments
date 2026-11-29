@@ -276,6 +276,20 @@ def handle(method, path, query, body):
         return 200, list(S["vtxos"])
     if path == "/history":
         return 200, list(reversed(S["moves"]))
+    if path == "/notifications/wait":
+        # A short long-poll: answer as soon as a new movement appears (as barkd does),
+        # or with nothing after 2 seconds.
+        # (The waiting happens in _serve, outside the lock, so nothing else is held up.)
+        since = (query.get("since") or [None])[0]
+        if len(S["moves"]) < S.get("notified", 0):
+            S["notified"] = len(S["moves"])  # the test reset the wallet
+        new = S["moves"][S.get("notified", 0):]
+        if not new:
+            return 200, {"notifications": [], "last_pushed_at": since}
+        S["notified"] = len(S["moves"])
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return 200, {"notifications": [{"type": "movement-created", "movement": m} for m in new],
+                     "last_pushed_at": stamp}
     if path == "/onchain/transactions":
         return 200, list(S["txs"])
     if path in ("/wallet/refresh/all", "/wallet/refresh/vtxos"):
@@ -434,6 +448,12 @@ class H(BaseHTTPRequestHandler):
             while S.get("hang") and waited < 120:
                 time.sleep(0.1)
                 waited += 0.1
+        if u.path == "/api/v1/notifications/wait":
+            # barkd holds this request until a movement appears; wait (up to 2 s)
+            # WITHOUT the lock, so the rest of the fake keeps answering meanwhile.
+            end = time.time() + 2
+            while time.time() < end and len(S.get("moves", [])) <= S.get("notified", 0):
+                time.sleep(0.05)
         with LOCK:
             if u.path == "/__ctl":
                 return self._send(200, control(body))

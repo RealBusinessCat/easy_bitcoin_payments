@@ -228,6 +228,72 @@ def main():
 
         ok &= run_case(pw, "failed upkeep lines say why", upkeep_handler, c_upkeep)
 
+        asked = []
+
+        def acct_handler(path, req, calls):
+            if path == "/api/v1/admin/exports/summary":
+                return 200, {"payments": 5, "currencies": [{"code": "EUR", "payments": 3}, {"code": "USD", "payments": 1}], "without_price": 2}
+            if path.startswith("/api/v1/admin/exports/"):
+                asked.append(req.url)
+                return 200, "Date,Description,Amount"
+            return signed_in(path, req, calls)
+
+        def c_acct(p, pr, calls):
+            p.click('#tabs button[data-v="orders"]'); p.wait_for_timeout(300)
+            p.click("#fold-acct summary"); p.wait_for_timeout(400)
+            opts = p.eval_on_selector_all("#acct-cur option", "els => els.map(e => e.value)")
+            if opts != ["EUR", "USD"]: pr.append(f"currencies, most used first: {opts}")
+            want(pr, "note about payments made in sats", p.inner_text("#acct-note"), "2 payments were made in sats")
+            p.select_option("#acct-dates", "intl")
+            p.fill("#acct-from", "2026-11-01")
+            p.click("#acct-qb"); p.wait_for_timeout(400)
+            if not asked: pr.append("no file was asked for"); return
+            u = asked[-1]
+            for part in ("/exports/quickbooks.csv", "currency=EUR", "dates=intl", "from=2026-11-01", "tz="):
+                if part not in u: pr.append(f"the request is missing {part}: {u}")
+            want(pr, "download message", p.inner_text("#acct-msg"), "downloading")
+            p.click("#acct-month"); p.wait_for_timeout(300)
+            if "/exports/monthly.csv" not in asked[-1]: pr.append(f"monthly statement asked as {asked[-1]}")
+
+        ok &= run_case(pw, "Payments: files for bookkeeping list the currencies, say what is left out, and ask with the chosen options", acct_handler, c_acct)
+
+        def doctor_handler(path, req, calls):
+            if path == "/api/v1/admin/doctor":
+                return 200, "EASY BITCOIN PAYMENTS: DOCTOR REPORT\nVersion: 0.3.4-rc1\n"
+            return signed_in(path, req, calls)
+
+        def c_doctor(p, pr, calls):
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
+            p.click("#fold-doctor summary"); p.wait_for_timeout(200)
+            if p.is_visible("#doc-text"): pr.append("the report box shows before the report is made")
+            p.click("#doc-go"); p.wait_for_timeout(400)
+            if not p.is_visible("#doc-text"): pr.append("the report box did not appear"); return
+            want(pr, "report text", p.input_value("#doc-text"), "DOCTOR REPORT")
+            if not p.is_visible("#doc-copy") or not p.is_visible("#doc-save"): pr.append("copy and download buttons missing")
+            if count(calls, "POST", "/api/v1/admin/doctor"): pr.append("the report must only be read, never sent")
+
+        ok &= run_case(pw, "Settings: get help makes the doctor report on request, shows it with copy and download, and sends nothing", doctor_handler, c_doctor)
+
+        def sent_later_handler(path, req, calls):
+            if path == "/api/v1/admin/settlements":
+                if "group=upkeep" in (req.url or ""):
+                    return 200, []
+                return 200, [
+                    {"kind": "sweep_ark", "amount_sats": 16339, "status": "broadcast", "detail": None, "destination": "ark1x", "created_at": "2026-11-24T20:36:20Z", "sent_later": False},
+                    {"kind": "sweep_ark", "amount_sats": 168, "status": "waiting", "sent_later": True, "destination": "ark1x", "created_at": "2026-11-24T19:55:47Z",
+                     "detail": "Only 168 sats are free, which is too small to send (the smallest payment is 330 sats)."},
+                ]
+            return signed_in(path, req, calls)
+
+        def c_sent_later(p, pr, calls):
+            p.wait_for_timeout(300)
+            txt = p.inner_text("#sweeps")
+            want(pr, "sent later pill", txt, "Sent later")
+            want(pr, "plain note", txt, "went out with a later transfer")
+            if "Waiting" in txt: pr.append(f"a held-back transfer that went out later must not say Waiting: {txt}")
+
+        ok &= run_case(pw, "transfers: a held-back transfer that went out later says Sent later, not Waiting", sent_later_handler, c_sent_later)
+
         # On-chain transfers: pending with a mempool.space link, waiting with its reason.
         TXID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
         def onchain_handler(path, req, calls):
@@ -1139,7 +1205,7 @@ def main():
         def c_settings_folded(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
             folds = p.query_selector_all("#v-set details.fold:not(#ex-box details.fold)")
-            if len(folds) != 10: pr.append(f"expected 10 folded sections, saw {len(folds)}")
+            if len(folds) != 12: pr.append(f"expected 12 folded sections, saw {len(folds)}")
             for d in folds:
                 name = d.get_attribute("id") or "?"
                 if d.evaluate("e => e.open"): pr.append("every section must start folded: " + name)
@@ -1162,7 +1228,7 @@ def main():
             if not p.is_visible("#phone-set"): pr.append("the Alerts tab should show Phone alerts open, with no folding")
             if p.locator("#phone-set").evaluate("e => !!e.closest('details')"): pr.append("Phone alerts on the Alerts tab must not be inside a fold")
 
-        ok &= run_case(pw, "settings: ten compact folded rows with one sentence each, phone alerts open on the Alerts tab", signed_in, c_settings_folded)
+        ok &= run_case(pw, "settings: compact folded rows with one sentence each, phone alerts open on the Alerts tab", signed_in, c_settings_folded)
 
         # Leaving Settings folds every section again.
         def c_settings_refold(p, pr, calls):
@@ -1352,6 +1418,38 @@ def main():
 
         ok &= run_case(pw, "Home: an unclear transfer and an unsaved payment are plain red lines; the two buttons ask first and send the answer once",
                        unclear_handler, c_unclear)
+
+        # Home: the WooCommerce plugin is older than the server -> a yellow line with the steps.
+        def plugin_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                return 200, {"checks": [
+                    {"id": "wallet", "level": "ok", "title": "Wallet is connected", "detail": ""},
+                    {"id": "plugin", "level": "warn", "title": "Your WooCommerce plugin is older than your payment server",
+                     "detail": "Your shop has version 0.3.3-rc6 of the plugin and this server is 0.3.4-rc1. Payments keep working.",
+                     "steps": ["On your payment server (this page): download ebp-bitcoin-woocommerce.zip from https://github.com/reya01/easy_bitcoin_payments/releases and open the top release.",
+                               "On your WooCommerce site: Plugins, Add New Plugin, Upload Plugin, choose that file and press Install Now.",
+                               "When WordPress says the plugin is already installed, choose Replace current with uploaded."]},
+                ], "counters": {}, "wallet": {}, "mode": "test", "usd_per_btc": 67000}
+            return signed_in(path, req, calls)
+
+        def c_plugin(p, pr, calls):
+            home = p.inner_text("#health")
+            want(pr, "plugin line", home, "older than your payment server")
+            want(pr, "steps", home, "Replace current with uploaded")
+            if "1 thing needs a look" not in home: pr.append("the plugin line counts as one thing to look at")
+            items = p.locator("#health ol.check-steps li").count()
+            if items != 3: pr.append(f"the steps must be a numbered list of 3: {items}")
+            links = p.locator("#health ol.check-steps a")
+            if links.count() != 1: pr.append(f"the releases address must be a link: {links.count()}")
+            else:
+                href = links.first.get_attribute("href")
+                if href != "https://github.com/reya01/easy_bitcoin_payments/releases": pr.append(f"wrong link: {href}")
+                if links.first.get_attribute("rel") != "noopener noreferrer" or links.first.get_attribute("target") != "_blank":
+                    pr.append("the link must open in a new tab without the opener")
+            if p.locator("#health .check-ok ol").count(): pr.append("a green line shows no steps")
+
+        ok &= run_case(pw, "Home: an older WooCommerce plugin is a yellow line with numbered steps and a link to the releases",
+                       plugin_handler, c_plugin)
     sys.exit(0 if ok else 1)
 
 

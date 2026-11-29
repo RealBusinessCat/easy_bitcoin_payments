@@ -7,6 +7,7 @@
 //! EXPERIMENTAL. Signet (play money) is the default; mainnet is opt-in with
 //! `EBP_MODE=live` and is for very small amounts only.
 
+pub mod accounting;
 pub mod admin_auth;
 pub mod aead;
 pub mod alerts;
@@ -15,8 +16,11 @@ pub mod auth;
 pub mod backup;
 pub mod config;
 pub mod db;
+pub mod doctor;
 pub mod emergency_exit;
 pub mod error;
+#[cfg(test)]
+pub(crate) mod fuzz;
 pub mod health_checks;
 pub mod invoice;
 pub mod invoice_ident;
@@ -25,6 +29,7 @@ pub mod manual_invoice;
 pub mod models;
 #[cfg(test)]
 mod money_properties;
+pub mod own_domain;
 pub mod passkey;
 pub mod payout;
 pub mod ratelimit;
@@ -34,11 +39,13 @@ pub mod retention;
 pub mod routes;
 pub mod secrets;
 pub mod settings;
+pub mod shop_plugin;
 pub mod shopkey;
 pub mod store;
 pub mod totp;
 pub mod updates;
 pub mod util;
+pub mod wake;
 pub mod wallet;
 pub mod watcher;
 pub mod weak_password;

@@ -69,11 +69,11 @@ and run these, one at a time (the folder name may differ; `ls` shows it):
 
 ```
 cd /opt/ebp
-./scripts/update.sh --check 0.3.3-rc6
-./scripts/update.sh 0.3.3-rc6
+./scripts/update.sh --check 0.3.4-rc1
+./scripts/update.sh 0.3.4-rc1
 ```
 
-Use the version you want instead of `0.3.3-rc6`. The first command only **checks**:
+Use the version you want instead of `0.3.4-rc1`. The first command only **checks**:
 it shows which version runs now, the version you asked for, the exact image
 (its "digest") and whether the signature is genuine, and changes nothing. The second
 shows the same and then asks you to **type yes** before it changes anything.
@@ -116,7 +116,7 @@ source on your own server:
 
 ```
 cd /opt/ebp
-./scripts/update.sh --from-source 0.3.3-rc6
+./scripts/update.sh --from-source 0.3.4-rc1
 ```
 
 It fetches that release's source, switches the folder to it, and builds the server there.
@@ -144,6 +144,14 @@ address, API key, signing secret) are kept; open **WooCommerce → Settings →
 Payments → Manage** next to **Bitcoin (Easy Bitcoin Payments)** and press **Save
 changes** to confirm the green "connected" message. The zip is under **Assets** on the
 [Releases page](https://github.com/reya01/easy_bitcoin_payments/releases).
+
+You do not have to remember to do this: when your shop's plugin is older than your
+payment server, the **Home** tab of your payment server shows a yellow line, "Your
+WooCommerce plugin is older than your payment server", with these same steps. The plugin
+tells the server its version each time your shop talks to it (nothing else is sent), so the
+line appears after the first order or payment check following a server update, and goes
+away the next time your shop talks to the server after you update the plugin (a small test
+order does it).
 
 ## The safety net
 

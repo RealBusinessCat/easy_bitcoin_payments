@@ -48,8 +48,10 @@ pub fn verify_signature(
         return false;
     };
 
-    if (now - timestamp).abs() > tolerance_secs {
-        return false;
+    // Checked: a timestamp near i64::MIN or MAX is refused, never overflowed.
+    match now.checked_sub(timestamp).and_then(i64::checked_abs) {
+        Some(age) if age <= tolerance_secs => {}
+        _ => return false,
     }
 
     let expected = sign_payload(secret, timestamp, body);
@@ -146,7 +148,7 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<(), String
         "http" | "https" => {}
         other => {
             return Err(format!(
-                "the address must start with https:// (it starts with {other}://)"
+                "the address must start with https:// or http:// (it starts with {other}://). Use https:// where you can."
             ))
         }
     }
@@ -244,9 +246,13 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 /// Whether private/loopback webhook targets are allowed
 /// (`EBP_WEBHOOK_ALLOW_PRIVATE=1`; local development only).
 pub fn allow_private_from_env() -> bool {
-    std::env::var("EBP_WEBHOOK_ALLOW_PRIVATE")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
+    allow_private_value(std::env::var("EBP_WEBHOOK_ALLOW_PRIVATE").ok().as_deref())
+}
+
+/// The reading rule for `EBP_WEBHOOK_ALLOW_PRIVATE`: only `1`, `true` or `yes`
+/// (any case, spaces ignored) turn the guard off; anything else, or nothing, keeps it on.
+fn allow_private_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -395,6 +401,115 @@ mod tests {
     }
 
     #[test]
+    fn every_private_range_is_blocked_on_its_own_and_its_neighbours_are_not() {
+        let private = |s: &str| ip_is_private(s.parse().unwrap());
+        for blocked in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "0.9.9.9",
+            "100.64.0.1",
+            "100.127.255.255",
+            "192.0.0.9",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "febf::1",
+            "fec0::1",
+            "fc00::1",
+            "fdff::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "::a00:1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
+            "2001:0:1::1",
+        ] {
+            assert!(private(blocked), "{blocked} must count as private");
+        }
+        for open in [
+            "8.8.8.8",
+            "8.0.0.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.0.1.0",
+            "192.1.0.1",
+            "192.167.0.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.254",
+            "2001:db8::1",
+            "2001:1::1",
+            "fe7f::1",
+            "fbff::1",
+            "::ffff:8.8.8.8",
+            "::808:808",
+            "::c000:101",
+            "64:ff9b::808:808",
+            "64:ff9b::c000:101",
+            "64:1::2",
+            "2002:808:808::1",
+            "2002:c000:100::1",
+        ] {
+            assert!(!private(open), "{open} is a public address");
+        }
+    }
+
+    #[test]
+    fn web_addresses_with_a_username_or_a_password_are_refused() {
+        for bad in [
+            "https://user:secret@shop.example.com/hook",
+            "https://user@shop.example.com/hook",
+            "https://:secret@shop.example.com/hook",
+        ] {
+            let err = validate_webhook_url(bad, false).unwrap_err();
+            assert!(err.contains("username or password"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn local_style_names_are_refused_even_when_they_are_not_just_localhost() {
+        for bad in [
+            "http://metadata.google.internal/",
+            "http://anything.internal/hook",
+            "http://shop.localhost/hook",
+            "http://printer.internal./",
+        ] {
+            let err = validate_webhook_url(bad, false).unwrap_err();
+            assert!(
+                err.contains("only works on your own computer"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(validate_webhook_url("https://internal.example.com/", false).is_ok());
+        assert!(validate_webhook_url("https://localhost.example.com/", false).is_ok());
+    }
+
+    #[test]
+    fn the_allow_private_switch_reads_only_yes_like_values() {
+        for on in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(allow_private_value(Some(on)), "{on:?} turns the guard off");
+        }
+        for off in ["", "0", "false", "no", "2", "on"] {
+            assert!(
+                !allow_private_value(Some(off)),
+                "{off:?} keeps the guard on"
+            );
+        }
+        assert!(!allow_private_value(None), "not set keeps the guard on");
+    }
+
+    #[test]
     fn only_public_addresses_are_kept_when_a_name_is_resolved() {
         let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
         let kept = public_addresses_only(vec![
@@ -443,6 +558,48 @@ mod tests {
             ),
             "no connection may reach the local listener"
         );
+    }
+
+    #[test]
+    fn fuzz_only_the_true_signature_over_the_exact_body_is_accepted() {
+        let now = 1_700_000_000;
+        let body = b"{\"event\":\"invoice.paid\",\"invoice_id\":\"inv_1\"}".to_vec();
+        let header = sign_payload(SECRET, now, &body);
+        let (_, sig) = header.split_once("v1=").unwrap();
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x51C, case);
+            // A changed header: if it is accepted, it must still carry the true
+            // signature and a timestamp within the tolerance.
+            let bad = String::from_utf8_lossy(&rng.mutate(header.as_bytes())).to_string();
+            if verify_signature(SECRET, &bad, &body, now, 300) {
+                let mut t = None;
+                let mut v = None;
+                for part in bad.split(',') {
+                    let part = part.trim();
+                    if let Some(x) = part.strip_prefix("t=") {
+                        t = x.parse::<i64>().ok();
+                    } else if let Some(x) = part.strip_prefix("v1=") {
+                        v = Some(x.to_string());
+                    }
+                }
+                assert_eq!(v.as_deref(), Some(sig), "case {case}: accepted {bad:?}");
+                assert!(
+                    t.is_some_and(|t| (now - t).abs() <= 300),
+                    "case {case}: {bad:?}"
+                );
+            }
+            // Any change to the body is refused.
+            let changed = rng.mutate(&body);
+            if changed != body {
+                assert!(
+                    !verify_signature(SECRET, &header, &changed, now, 300),
+                    "case {case}: a changed body was accepted"
+                );
+            }
+            // Random headers never crash and never pass.
+            let junk = String::from_utf8_lossy(&rng.bytes(120)).to_string();
+            assert!(!verify_signature(SECRET, &junk, &body, now, 300) || junk.contains(sig));
+        }
     }
 
     #[test]
@@ -534,5 +691,10 @@ mod tests {
             300
         ));
         assert!(!verify_signature(SECRET, "t=1700000000", b"x", now, 300));
+        // Extreme timestamps are refused without overflowing.
+        for t in [i64::MIN, i64::MIN + 1, i64::MAX] {
+            let header = sign_payload(SECRET, t, b"x");
+            assert!(!verify_signature(SECRET, &header, b"x", now, 300));
+        }
     }
 }

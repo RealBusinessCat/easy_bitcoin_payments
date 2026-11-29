@@ -22,7 +22,7 @@ use crate::routes::AppState;
 use crate::util::to_rfc3339;
 use crate::wallet::barkd::BarkdClient;
 
-async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     // A signed-in browser session may read the status (GET only).
     if let Some(token) = crate::admin_auth::token_from_headers(
         headers,
@@ -84,14 +84,23 @@ pub async fn settlements(
     let rows = state
         .db
         .call(move |conn| {
+            // `sent_later`: a transfer that was held back ("waiting", for example too
+            // small to send) whose money went out with a later transfer. Each transfer
+            // sends everything that is free, so once a later one went out, the held
+            // amount went with it; the line is shown as sent instead of waiting forever.
             let sql = if upkeep {
-                "SELECT kind, amount_sats, destination, status, detail, created_at
+                "SELECT kind, amount_sats, destination, status, detail, created_at, 0
                  FROM settlements WHERE kind IN ('renew', 'consolidate')
                  ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2"
             } else {
-                "SELECT kind, amount_sats, destination, status, detail, created_at
-                 FROM settlements WHERE kind NOT IN ('renew', 'consolidate')
-                 ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2"
+                "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
+                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
+                            SELECT 1 FROM settlements later
+                            WHERE later.kind LIKE 'sweep%'
+                              AND later.status IN ('broadcast', 'done', 'confirmed')
+                              AND later.created_at > s.created_at))
+                 FROM settlements s WHERE s.kind NOT IN ('renew', 'consolidate')
+                 ORDER BY s.created_at DESC, s.id LIMIT ?1 OFFSET ?2"
             };
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt
@@ -105,6 +114,7 @@ pub async fn settlements(
                         "txid": offboard_txid(detail.as_deref()),
                         "detail": detail,
                         "created_at": to_rfc3339(row.get::<_, i64>(5)?),
+                        "sent_later": row.get::<_, i64>(6)? != 0,
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -470,9 +480,10 @@ pub async fn status(
     let mut payout_set = false;
     {
         let cfg = state.config.settlement_destination.clone();
+        let mode = state.config.mode.clone();
         if let Ok(s) = state
             .db
-            .call(move |c| crate::payout::status(c, cfg.as_deref()))
+            .call(move |c| crate::payout::status(c, cfg.as_deref(), &mode))
             .await
         {
             use crate::health_checks::Payout;
@@ -502,6 +513,13 @@ pub async fn status(
             };
         }
     }
+    facts.server_version = crate::VERSION.to_string();
+    facts.plugin_seen = state
+        .db
+        .call(|c| crate::settings::get(c, crate::shop_plugin::KEY))
+        .await
+        .ok()
+        .flatten();
     let checks = crate::health_checks::build(&facts);
 
     Ok(Json(json!({

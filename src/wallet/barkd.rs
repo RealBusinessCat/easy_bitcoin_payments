@@ -100,6 +100,13 @@ const PATH_FEES_ONCHAIN: &str = "/fees/onchain";
 const PATH_VTXOS: &str = "/wallet/vtxos";
 /// Cursored wallet history (the watcher's payment source). GET.
 const PATH_HISTORY: &str = "/history";
+/// Long-poll for wallet notifications (a movement created or updated). GET,
+/// optional `since` (the `last_pushed_at` of the previous answer). Used only to
+/// wake the payment watcher early; nothing is credited from it.
+const PATH_NOTIFICATIONS_WAIT: &str = "/notifications/wait";
+/// barkd holds a notifications request open until something happens; allow
+/// longer than the usual whole-request timeout for that one call.
+const NOTIFICATIONS_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Chain tip (height + timestamp) for expiry-height conversion. GET.
 const PATH_BITCOIN_TIP: &str = "/bitcoin/tip";
 /// Ark send (settlement sweep to a same-ASP destination). POST.
@@ -743,6 +750,34 @@ impl BarkdClient {
     pub async fn history(&self) -> Result<HistoryPage, WalletError> {
         let v: Json = self.get(PATH_HISTORY).await?;
         parse_history_page(v)
+    }
+
+    /// Wait for wallet notifications (barkd long-poll). Returns how many arrived and
+    /// the `last_pushed_at` mark to pass as `since` next time. The notifications
+    /// themselves are not read: they only wake the watcher, which then reads the
+    /// history as always, so a strange or missing notification can delay a payment
+    /// by one timer interval at most and can never credit one.
+    pub async fn wait_notifications(
+        &self,
+        since: Option<&str>,
+    ) -> Result<(usize, Option<String>), WalletError> {
+        let mut req = self
+            .http
+            .get(self.url(PATH_NOTIFICATIONS_WAIT))
+            .timeout(NOTIFICATIONS_WAIT_TIMEOUT);
+        if let Some(s) = since {
+            req = req.query(&[("since", s)]);
+        }
+        let v: Json = self.send_json(req).await?;
+        let count = v
+            .get("notifications")
+            .and_then(Json::as_array)
+            .map_or(0, Vec::len);
+        let last = v
+            .get("last_pushed_at")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+        Ok((count, last))
     }
 
     /// All history entries. `_since` is accepted for the `WalletAdapter`
@@ -2394,6 +2429,138 @@ mod tests {
         let all = recorded.lock().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].path, "/api/v1/history");
+    }
+
+    #[tokio::test]
+    async fn notifications_are_counted_and_the_mark_is_passed_back() {
+        let body = r#"{"notifications": [{"type": "movement-created", "movement": {}}, {"type": "channel-lagging"}], "last_pushed_at": "2026-11-28T20:00:01Z"}"#;
+        let (base, recorded) = mock::spawn(move |_| (200, body.to_string()));
+        let c = client(&base);
+        let (count, last) = c.wait_notifications(None).await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(last.as_deref(), Some("2026-11-28T20:00:01Z"));
+        c.wait_notifications(last.as_deref()).await.unwrap();
+        let all = recorded.lock().unwrap();
+        assert_eq!(
+            all[0].path, "/api/v1/notifications/wait",
+            "no since the first time"
+        );
+        assert_eq!(all[1].route(), "/api/v1/notifications/wait");
+        assert!(
+            all[1].path.contains("since=2026-11-28T20%3A00%3A01Z"),
+            "{}",
+            all[1].path
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_odd_notifications_answer_counts_as_nothing() {
+        let (base, _) = mock::spawn(|_| (200, r#"{"notifications": []}"#.to_string()));
+        assert_eq!(
+            client(&base).wait_notifications(None).await.unwrap(),
+            (0, None)
+        );
+        let (base, _) = mock::spawn(|_| (200, "{}".to_string()));
+        assert_eq!(
+            client(&base).wait_notifications(None).await.unwrap(),
+            (0, None)
+        );
+        let (base, _) = mock::spawn(|_| (404, "not found".to_string()));
+        assert!(client(&base).wait_notifications(None).await.is_err());
+    }
+
+    /// A random JSON value shaped roughly like a barkd history page, with the
+    /// field names the parser looks for and broken values in them.
+    fn random_history_json(rng: &mut crate::fuzz::Rng, depth: u32) -> Json {
+        const KEYS: [&str; 22] = [
+            "history",
+            "id",
+            "status",
+            "subsystem",
+            "name",
+            "kind",
+            "received_on",
+            "destination",
+            "type",
+            "value",
+            "amount_sat",
+            "metadata",
+            "htlc_vtxos",
+            "time",
+            "created_at",
+            "updated_at",
+            "address",
+            "amount_sats",
+            "vtxo_id",
+            "txid",
+            "detected_at",
+            "direction",
+        ];
+        let leaf = |rng: &mut crate::fuzz::Rng| -> Json {
+            match rng.below(9) {
+                0 => Json::Null,
+                1 => Json::Bool(rng.below(2) == 0),
+                2 => Json::from(rng.next() as i64),
+                3 => Json::from(-(rng.below(1_000_000) as i64)),
+                4 => Json::from(rng.below(100_000_000) as i64),
+                5 => Json::from("receive"),
+                6 => Json::from("2026-11-28T20:00:01Z"),
+                7 => Json::from(
+                    [
+                        "ark1qx",
+                        "lnbc1",
+                        "successful",
+                        "invoice",
+                        "address",
+                        "",
+                        "lightning",
+                    ][rng.below(7) as usize],
+                ),
+                _ => Json::from(String::from_utf8_lossy(&rng.bytes(12)).to_string()),
+            }
+        };
+        if depth == 0 {
+            return leaf(rng);
+        }
+        match rng.below(4) {
+            0 => {
+                let n = rng.below(4);
+                Json::Array(
+                    (0..n)
+                        .map(|_| random_history_json(rng, depth - 1))
+                        .collect(),
+                )
+            }
+            1 | 2 => {
+                let mut m = serde_json::Map::new();
+                for _ in 0..rng.below(7) {
+                    let k = KEYS[rng.below(KEYS.len() as u64) as usize];
+                    m.insert(k.to_string(), random_history_json(rng, depth - 1));
+                }
+                Json::Object(m)
+            }
+            _ => leaf(rng),
+        }
+    }
+
+    #[test]
+    fn fuzz_broken_wallet_history_never_crashes_and_never_yields_a_payment_without_a_key() {
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x4157, case);
+            let page = random_history_json(&mut rng, 5);
+            let Ok(parsed) = parse_history_page(page.clone()) else {
+                continue;
+            };
+            for entry in parsed.entries {
+                for p in entry.into_wallet_payments().unwrap_or_default() {
+                    // Without a coin id or transaction id a payment could be counted twice.
+                    assert!(
+                        p.vtxo_id.is_some() || p.txid.is_some(),
+                        "case {case}: a payment without a key from {page}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@
 use crate::models::Rail;
 
 pub mod barkd;
+pub mod notifications;
 pub mod settlement;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

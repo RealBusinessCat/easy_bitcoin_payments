@@ -3,7 +3,7 @@
 //! Bitcoin payments and shows no combined "one code" link.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::Html,
     Json,
 };
@@ -97,11 +97,81 @@ pub async fn invoice_json(
     })))
 }
 
-/// Polled ~1/s while pending (store bundle: te=1e3 ms); the page stops on paid/expired.
+/// What a checkout page may add to `/i/{id}/status` to be told the moment the
+/// invoice changes instead of asking again every second.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct StatusWait {
+    /// Hold the answer up to this many seconds (at most [`MAX_WAIT_SECS`]) while
+    /// nothing has changed. Absent or 0: answer at once, as before.
+    wait: Option<u64>,
+    /// The status the page shows now (`pending`, `underpaid`, …).
+    seen: Option<String>,
+    /// The received sats the page shows now.
+    got: Option<i64>,
+}
+
+/// The longest a status request is held open.
+const MAX_WAIT_SECS: u64 = 25;
+/// At most this many requests are held at once; beyond that they are answered
+/// at once (the page then simply asks again a second later, as before).
+const MAX_WAITERS: usize = 500;
+
+static WAITERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_WAITERS)));
+
+/// Does the answer still say what the page already shows?
+fn unchanged(body: &serde_json::Value, q: &StatusWait) -> bool {
+    q.seen.is_some()
+        && q.seen.as_deref() == body["status"].as_str()
+        && q.got
+            .is_none_or(|g| Some(g) == body["received_sats"].as_i64())
+}
+
+/// The invoice's status for the checkout page. Asked with `?wait=25&seen=pending&got=0`
+/// it is held until the invoice changes (a payment is credited: see
+/// [`crate::wake::invoice_changed`]) or the wait runs out, so the page hears about a
+/// payment at once. Without `wait` it answers at once (older pages poll ~1/s).
 pub async fn status(
     Path(id): Path<String>,
+    Query(q): Query<StatusWait>,
     State(app): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // Listen before the first read, so a change in between is not missed.
+    let mut changes = crate::wake::invoices();
+    let mut stopping = crate::wake::shutdown();
+    let mut body = status_body(&app, id.clone()).await?;
+    let mut wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
+    // Answer just after the invoice (or its top-up window) runs out, so the page
+    // shows "expired" on time rather than at the end of the wait.
+    let now = crate::util::now_unix();
+    for key in ["expires_at_unix", "topup_closes_at_unix"] {
+        if let Some(t) = body[key].as_i64().filter(|t| *t >= now) {
+            wait = wait.min(u64::try_from(t - now + 1).unwrap_or(1));
+        }
+    }
+    if wait == 0 || !unchanged(&body, &q) || *stopping.borrow() {
+        return Ok(Json(body));
+    }
+    let Ok(_slot) = WAITERS.clone().try_acquire_owned() else {
+        return Ok(Json(body));
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    loop {
+        tokio::select! {
+            changed = tokio::time::timeout_at(deadline, changes.changed()) => {
+                body = status_body(&app, id.clone()).await?;
+                // Timed out, or some invoice changed and it is this one: answer.
+                if !matches!(changed, Ok(Ok(()))) || !unchanged(&body, &q) {
+                    break;
+                }
+            }
+            _ = stopping.changed() => break,
+        }
+    }
+    Ok(Json(body))
+}
+
+async fn status_body(app: &AppState, id: String) -> Result<serde_json::Value, AppError> {
     let inv = app
         .db
         .call(move |c| invoice::expire_if_due(c, &id))
@@ -120,7 +190,7 @@ pub async fn status(
         None
     };
     let now = crate::util::now_unix();
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "status": inv.status.as_str(),
         "amount_sats": inv.amount_sats,
         "received_sats": inv.paid_sats,
@@ -128,7 +198,7 @@ pub async fn status(
         "topup_window_open": underpaid.then(|| topup_closes_at.is_some_and(|t| now <= t)),
         "topup_closes_at_unix": topup_closes_at,
         "expires_at_unix": inv.expires_at,
-    })))
+    }))
 }
 
 /// The BOLT11 issued for this invoice, if any. (The Byte Store correlates
