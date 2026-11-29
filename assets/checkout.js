@@ -8,7 +8,10 @@ var els = { method: $("method"), store: $("store-name"), amount: $("amount"), sa
 // payment and no combined "one code" link.
 var s = { tab: "ark", data: null, ln: null, deadline: 0, poll: null, delay: 1000, t0: Date.now(),
   // part-paid top-up, connection and expiry guards
-  part: null, topupDeadline: 0, copyValue: "", fails: 0, lastOk: Date.now(), lost: false, offExp: false };
+  part: null, topupDeadline: 0, copyValue: "", fails: 0, lastOk: Date.now(), lost: false, offExp: false,
+  // the server holds a status request until the invoice changes (wait=25): the last answer,
+  // the request in flight, how long the last one took, and whether the page is finished
+  last: null, inflight: null, inflightAt: 0, took: 0, quick: false, done: false };
 var WAITING = "Waiting for your payment. This page updates by itself.";
 var methodName = { ln: "Lightning", ark: "Ark" };
 var helpText = {
@@ -180,25 +183,46 @@ setInterval(function () {
   var nowMs = Date.now();
   // Past the deadline and the server has not answered for a while: never leave a
   // dead QR payable. If a later answer says the request is still open, it wins.
-  if (!s.offExp && nowMs / 1000 > s.deadline + 5 && nowMs - s.lastOk > Math.max(3000, 2 * s.delay + 1000)) { expiredOffline(); return; }
+  // (A status request the server is holding open counts as an answer for 30 s.)
+  var held = s.inflight && nowMs - s.inflightAt < 30000;
+  if (!s.offExp && !held && nowMs / 1000 > s.deadline + 5 && nowMs - s.lastOk > Math.max(3000, 2 * s.delay + 1000)) { expiredOffline(); return; }
   if (s.offExp) return;
   var end = s.topupDeadline || s.deadline;
   var left = Math.max(0, end - Math.floor(nowMs / 1000));
   els.cd.textContent = left > 0 ? (s.topupDeadline ? "Time left to send the rest: " : "Price held for ") + Math.floor(left / 60) + ":" + ("0" + (left % 60)).slice(-2) : "";
 }, 1000);
-// Poll /status ~1/s while pending, stop on paid/expired, back off (x2, cap
-// 30s) after 5 minutes.
-function stop() { if (s.poll) { clearTimeout(s.poll); s.poll = null; } }
+// Ask /status while pending; stop on paid/expired. The server holds each request until the
+// invoice changes (up to 25 s), so a payment shows at once; when an answer comes back quickly
+// with nothing new (an older server), ask again after ~1 s, backing off (x2, cap 30 s) after
+// 5 minutes.
+function stop() { s.done = true; if (s.poll) { clearTimeout(s.poll); s.poll = null; } }
 function again() {
+  if (s.done) return;
   if (Date.now() - s.t0 > 300000) s.delay = Math.min(s.delay * 2, 30000);
-  s.poll = setTimeout(poll, s.delay);
+  // Right away after a held answer, or after the first plain one (the next one asks to wait).
+  s.poll = setTimeout(poll, s.took >= 900 || s.quick ? 0 : Math.max(0, s.delay - s.took));
 }
+// Back from the wallet app: phones slow or freeze pages in the background, so ask right away.
+function wake() {
+  if (s.done || document.visibilityState === "hidden") return;
+  if (s.inflight && s.inflight.abort) { s.inflight.abort(); }
+  s.inflight = null;
+  if (s.poll) { clearTimeout(s.poll); s.poll = null; }
+  poll();
+}
+document.addEventListener("visibilitychange", wake);
+window.addEventListener("focus", wake);
+window.addEventListener("pageshow", function (e) { if (e.persisted) wake(); });
 function showLost() {
   if (s.lost || s.offExp) return;
   s.lost = true;
   setStatusRich("Can't reach the store's server. Reconnecting\u2026", " Check your internet connection before sending anything.", "", "warn");
 }
-function failed() { s.fails++; if (s.fails >= 2 && s.data) showLost(); again(); }
+function failed(e) {
+  if (e && e.name === "AbortError") return; // we stopped it ourselves (back on the page)
+  s.inflight = null; s.took = 0; s.quick = false;
+  s.fails++; if (s.fails >= 2 && s.data) showLost(); again();
+}
 // A part payment: how much is missing, and whether the top-up window is still open.
 function showPart(b) {
   var remaining = Number(b.remaining_sats), received = Number(b.received_sats) || 0;
@@ -270,10 +294,18 @@ function showMascot() {
   box.classList.remove("hidden");
 }
 function poll() {
-  fetch("/i/" + encodeURIComponent(id) + "/status", { headers: { "accept": "application/json" } })
+  if (s.done || s.inflight) return;
+  s.poll = null;
+  var started = Date.now(), ctl = window.AbortController ? new AbortController() : null;
+  var q = s.last ? "?wait=25&seen=" + encodeURIComponent(s.last.status) + "&got=" + encodeURIComponent(Number(s.last.received_sats) || 0) : "";
+  s.inflight = ctl || {}; s.inflightAt = started;
+  fetch("/i/" + encodeURIComponent(id) + "/status" + q, { headers: { "accept": "application/json" }, signal: ctl ? ctl.signal : undefined, cache: "no-store" })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (b) {
+      if (s.inflight !== (ctl || s.inflight)) return; // replaced by a newer request
+      s.inflight = null; s.took = Date.now() - started; s.quick = q === "";
       if (!b) throw 0;
+      s.last = b;
       s.fails = 0; s.lastOk = Date.now();
       if (s.lost || s.offExp) {
         // The server answered, so it decides (this also covers a wrong clock on the phone).

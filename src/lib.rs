@@ -41,6 +41,7 @@ pub mod store;
 pub mod totp;
 pub mod updates;
 pub mod util;
+pub mod wake;
 pub mod wallet;
 pub mod watcher;
 pub mod weak_password;

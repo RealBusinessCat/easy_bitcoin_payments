@@ -232,7 +232,14 @@ impl PollingWatcher {
         // instead of silently ending payment detection until a restart.
         let this = Arc::new(self);
         loop {
-            ticker.tick().await;
+            // The timer, or a wake-up from the wallet (a barkd notification:
+            // see `crate::wallet::notifications`), whichever comes first. The
+            // timer stays as the safety net: a missed wake-up only costs the
+            // old delay.
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = crate::wake::watcher().notified() => {}
+            }
             let worker = Arc::clone(&this);
             match tokio::spawn(async move { worker.tick().await }).await {
                 Ok(Ok(applied)) => {
@@ -298,8 +305,20 @@ impl PollingWatcher {
         let mut first_error: Option<AppError> = None;
         for payment in payments {
             newest = newest.max(payment.detected_at);
+            let wallet_seen_at = payment.detected_at;
             match self.handle_payment(payment).await {
-                Ok(true) => applied += 1,
+                Ok(true) => {
+                    applied += 1;
+                    // Checkout pages waiting for this invoice, and the shop
+                    // notification, go out now rather than on their timers.
+                    crate::wake::invoice_changed();
+                    // How long from the wallet's own timestamp to credited (for
+                    // measuring checkout speed; whole seconds, wallet clock).
+                    tracing::info!(
+                        lag_secs = now_unix().saturating_sub(wallet_seen_at),
+                        "payment credited"
+                    );
+                }
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "a payment could not be saved; carrying on with the others");

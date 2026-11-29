@@ -579,6 +579,72 @@ async fn there_is_no_on_chain_way_to_pay_and_no_combined_code() {
 }
 
 #[tokio::test]
+async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
+    use std::time::{Duration, Instant};
+    let (base, state, _store, key) = serve().await;
+    let client = reqwest::Client::new();
+    let (_, inv) = create(&client, &base, &key, "wc-wait", 3_000).await;
+    let id = inv["id"].as_str().unwrap().to_string();
+    let url = format!("{base}/i/{id}/status");
+    let ask = |q: &str| {
+        let (client, url) = (client.clone(), format!("{url}?{q}"));
+        async move {
+            let t = Instant::now();
+            let v: serde_json::Value = client
+                .get(url)
+                .header("host", "localhost")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (v, t.elapsed())
+        }
+    };
+
+    // The page shows something else already: answered at once.
+    let (v, took) = ask("wait=20&seen=underpaid&got=0").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    // No wait asked for: answered at once, as older pages expect.
+    let (v, took) = ask("").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+
+    // Nothing changed: held, then answered the moment the invoice is paid.
+    let waiting = tokio::spawn(ask("wait=20&seen=pending&got=0"));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!waiting.is_finished(), "held while nothing changed");
+    let paid = id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 3000 WHERE id = ?1",
+                [&paid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    easy_bitcoin_payments::wake::invoice_changed();
+    let (v, took) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("answered once paid")
+        .unwrap();
+    assert_eq!(v["status"], "paid");
+    assert_eq!(v["received_sats"], 3000);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    // Nothing changes: answered when the (short) wait runs out.
+    let (v, took) = ask("wait=1&seen=paid&got=3000").await;
+    assert_eq!(v["status"], "paid");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[tokio::test]
 async fn every_response_carries_browser_hardening_headers() {
     let (base, _s, _store, _key) = serve().await;
     let client = reqwest::Client::new();

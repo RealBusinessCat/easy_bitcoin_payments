@@ -227,6 +227,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // without it (or without a settlement destination) it stays idle.
     match easy_bitcoin_payments::wallet::barkd::BarkdClient::from_app_config(&config) {
         Ok(client) => {
+            // Wake the payment watcher the moment the wallet has news (faster
+            // checkout); the watcher's own timer stays as the safety net.
+            tokio::spawn(easy_bitcoin_payments::wallet::notifications::run(
+                client.clone(),
+            ));
             let engine = easy_bitcoin_payments::wallet::settlement::SettlementEngine::new(
                 client,
                 db.clone(),
@@ -285,6 +290,8 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutdown signal received");
+    // Checkout pages waiting for a status change get their answer now.
+    easy_bitcoin_payments::wake::shutting_down();
 }
 
 async fn store_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

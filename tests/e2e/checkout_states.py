@@ -27,7 +27,7 @@ def invoice(**kw):
     return d
 
 
-def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, inv_id="inv_test"):
+def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, inv_id="inv_test", init_js=None):
     """json_resp: dict, 404, or 'abort'. statuses: list of dicts / codes / 'abort', used in order, last repeats."""
     b = pw.chromium.launch()
     ctx = b.new_context(viewport={"width": width, "height": 780})
@@ -38,7 +38,7 @@ def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, 
     seen = {"n": 0}
 
     def handler(route):
-        path = route.request.url[len(ORIGIN):]
+        path = route.request.url[len(ORIGIN):].split("?")[0]
         if serve_asset(route, path):
             return
         if path == "/assets/qr.js":
@@ -71,6 +71,8 @@ def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, 
           var r=f.apply(this,arguments);
           return /\\/json(\\?|$)/.test(String(u)) ? r.then(function(x){return new Promise(function(ok){setTimeout(function(){ok(x)},%d)})}) : r;
         };})();""" % json_delay_ms)
+    if init_js:
+        p.add_init_script(init_js)
     p.route(ORIGIN + "/**", handler)
     p.goto(ORIGIN + "/i/" + inv_id)
     p.wait_for_timeout(1500)
@@ -294,10 +296,36 @@ def main():
             has(a, pr, "advice", "before sending anything")
             if not a["card"](): pr.append("pay details stay while only the connection is lost")
 
+        # The server holds a status request until the invoice changes. Here a request that asks
+        # to wait never answers (as if nothing changes), unless the page stops it itself.
+        HOLD = """(function(){var f=window.fetch;window.__st=[];window.fetch=function(u,o){var s=String(u);
+          if(/\\/status/.test(s)){window.__st.push(s);if(/wait=/.test(s)){return new Promise(function(ok,no){
+            if(o&&o.signal){o.signal.addEventListener('abort',function(){var e=new Error('stopped');e.name='AbortError';no(e);});}});}}
+          return f.apply(this,arguments);};})();"""
+
+        def c_held(a, pr):
+            p = a["page"]
+            st = p.evaluate("window.__st")
+            if len(st) != 2: pr.append(f"one plain ask, then one held ask: {st}")
+            elif "wait=25" not in st[1] or "seen=pending" not in st[1] or "got=0" not in st[1]:
+                pr.append(f"the second ask must say what the page shows and ask to wait: {st[1]}")
+            has(a, pr, "still waiting, not 'can't reach'", "Waiting for your payment")
+            # Back from the wallet app: ask again at once.
+            p.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            p.wait_for_timeout(150)
+            n = p.evaluate("window.__st.length")
+            if n != 3: pr.append(f"coming back to the page must ask again at once: {n} asks")
+            p.evaluate("window.dispatchEvent(new Event('focus'))")
+            p.wait_for_timeout(150)
+            if p.evaluate("window.__st.length") != 4: pr.append("focus must ask again at once too")
+            has(a, pr, "a stopped ask is not a lost connection", "Waiting for your payment")
+
         def c_lost_clears(a, pr):
             a["page"].wait_for_timeout(5000)
             has(a, pr, "message clears when the server answers", "Waiting for your payment")
 
+        ok &= run_case(pw, "the page asks the server to hold the next answer, and asks again at once when the customer comes back",
+                       invoice(), [{"status": "pending", "received_sats": 0}], c_held, init_js=HOLD)
         cases = [
             ("pending: waiting message, pay details shown", invoice(), [{"status": "pending"}], c_pending),
             ("paid: thank-you, pay details hidden, 'Done' link", invoice(), [{"status": "paid"}], c_paid),

@@ -100,6 +100,13 @@ const PATH_FEES_ONCHAIN: &str = "/fees/onchain";
 const PATH_VTXOS: &str = "/wallet/vtxos";
 /// Cursored wallet history (the watcher's payment source). GET.
 const PATH_HISTORY: &str = "/history";
+/// Long-poll for wallet notifications (a movement created or updated). GET,
+/// optional `since` (the `last_pushed_at` of the previous answer). Used only to
+/// wake the payment watcher early; nothing is credited from it.
+const PATH_NOTIFICATIONS_WAIT: &str = "/notifications/wait";
+/// barkd holds a notifications request open until something happens; allow
+/// longer than the usual whole-request timeout for that one call.
+const NOTIFICATIONS_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Chain tip (height + timestamp) for expiry-height conversion. GET.
 const PATH_BITCOIN_TIP: &str = "/bitcoin/tip";
 /// Ark send (settlement sweep to a same-ASP destination). POST.
@@ -743,6 +750,34 @@ impl BarkdClient {
     pub async fn history(&self) -> Result<HistoryPage, WalletError> {
         let v: Json = self.get(PATH_HISTORY).await?;
         parse_history_page(v)
+    }
+
+    /// Wait for wallet notifications (barkd long-poll). Returns how many arrived and
+    /// the `last_pushed_at` mark to pass as `since` next time. The notifications
+    /// themselves are not read: they only wake the watcher, which then reads the
+    /// history as always, so a strange or missing notification can delay a payment
+    /// by one timer interval at most and can never credit one.
+    pub async fn wait_notifications(
+        &self,
+        since: Option<&str>,
+    ) -> Result<(usize, Option<String>), WalletError> {
+        let mut req = self
+            .http
+            .get(self.url(PATH_NOTIFICATIONS_WAIT))
+            .timeout(NOTIFICATIONS_WAIT_TIMEOUT);
+        if let Some(s) = since {
+            req = req.query(&[("since", s)]);
+        }
+        let v: Json = self.send_json(req).await?;
+        let count = v
+            .get("notifications")
+            .and_then(Json::as_array)
+            .map_or(0, Vec::len);
+        let last = v
+            .get("last_pushed_at")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+        Ok((count, last))
     }
 
     /// All history entries. `_since` is accepted for the `WalletAdapter`
@@ -2394,6 +2429,44 @@ mod tests {
         let all = recorded.lock().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].path, "/api/v1/history");
+    }
+
+    #[tokio::test]
+    async fn notifications_are_counted_and_the_mark_is_passed_back() {
+        let body = r#"{"notifications": [{"type": "movement-created", "movement": {}}, {"type": "channel-lagging"}], "last_pushed_at": "2026-11-28T20:00:01Z"}"#;
+        let (base, recorded) = mock::spawn(move |_| (200, body.to_string()));
+        let c = client(&base);
+        let (count, last) = c.wait_notifications(None).await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(last.as_deref(), Some("2026-11-28T20:00:01Z"));
+        c.wait_notifications(last.as_deref()).await.unwrap();
+        let all = recorded.lock().unwrap();
+        assert_eq!(
+            all[0].path, "/api/v1/notifications/wait",
+            "no since the first time"
+        );
+        assert_eq!(all[1].route(), "/api/v1/notifications/wait");
+        assert!(
+            all[1].path.contains("since=2026-11-28T20%3A00%3A01Z"),
+            "{}",
+            all[1].path
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_odd_notifications_answer_counts_as_nothing() {
+        let (base, _) = mock::spawn(|_| (200, r#"{"notifications": []}"#.to_string()));
+        assert_eq!(
+            client(&base).wait_notifications(None).await.unwrap(),
+            (0, None)
+        );
+        let (base, _) = mock::spawn(|_| (200, "{}".to_string()));
+        assert_eq!(
+            client(&base).wait_notifications(None).await.unwrap(),
+            (0, None)
+        );
+        let (base, _) = mock::spawn(|_| (404, "not found".to_string()));
+        assert!(client(&base).wait_notifications(None).await.is_err());
     }
 
     #[test]

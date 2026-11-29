@@ -201,7 +201,11 @@ pub async fn run(db: Db, emitter: Arc<WebhookEmitter>, allow_private_targets: bo
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
+        // The timer, or a payment just credited (`crate::wake::invoice_changed`).
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = crate::wake::outbox().notified() => {}
+        }
         let (db, emitter) = (db.clone(), Arc::clone(&emitter));
         match tokio::spawn(async move { dispatch_due(&db, &emitter, allow_private_targets).await })
             .await
