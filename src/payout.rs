@@ -720,7 +720,11 @@ pub fn set_initial_unchecked(conn: &Connection, address: &str) -> Result<(), App
 }
 
 /// Settings: change the address (caller has already verified the admin
-/// password). The first address applies at once; later ones after `delay`.
+/// password and second step). Every change, a first address included, waits
+/// `delay_secs` and can be cancelled meanwhile. `delay_secs` is the server's
+/// configured waiting period (`EBP_PAYOUT_CHANGE_DELAY_SECS`, default 24 hours,
+/// negative refused at start-up); it never comes from a request. Only the setup
+/// wizard ([`set_initial`]) sets an address at once outside a zero delay.
 pub fn request_change(
     conn: &Connection,
     address: &str,
@@ -740,9 +744,11 @@ pub fn request_change(
         clear_pending(conn)?;
         return Ok(Change::Now);
     }
-    // Even a first address set here waits out the delay: only the setup
-    // wizard (set_initial, with an empty till behind the setup code) may set
-    // one at once. Money that arrives meanwhile waits safely in the till.
+    // A zero delay applies at once. It is a server setting for test servers
+    // (the signet drill and the automated tests switch addresses during a run);
+    // whoever can set it already controls the server. With any real delay, a
+    // first address waits like every other change: money that arrives meanwhile
+    // waits safely in the till.
     if delay_secs <= 0 {
         crate::settings::set(conn, KEY_ACTIVE, &a)?;
         clear_pending(conn)?;
