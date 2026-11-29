@@ -2,9 +2,9 @@
 
 For a new developer or agent. Read this first, then [TECHNICAL.md](TECHNICAL.md).
 
-## Where things stand (27 November 2026)
+## Where things stand (29 November 2026)
 
-- **Latest release:** `v0.3.3-rc6` (pre-release, 27 November 2026; money fixes from two code reviews, a download that rebuilds byte for byte, property, mutation and fuzz tests; no migration since rc5). Earlier: `v0.1.0-rc1`, `-rc2`,
+- **Latest release:** `v0.3.4-rc1` (pre-release, 29 November 2026; payments show as paid in about a second, use your own address (in testing), bookkeeping files, doctor report, fuzz tests; no migration since 0.3.3-rc6; verified: checksums, build record, and CI rebuilds the download byte for byte). Earlier: `v0.3.3-rc6`, `v0.1.0-rc1`, `-rc2`,
   `v0.2.0-rc1` to `-rc5`, `v0.2.1-rc1`, `-rc2`, `v0.2.2-rc1`, `v0.3.0-rc1` to `-rc4`, `v0.3.1`, `v0.3.2-rc1` to `-rc3`, `v0.3.3-rc1` to `-rc5`. The release process is in
   [RC_CHECKLIST.md](RC_CHECKLIST.md); [CHANGELOG.md](../../CHANGELOG.md) says what is in each.
 - **Experimental.** Signet (play money) is the default; mainnet is opt-in and has been tried end
