@@ -92,7 +92,7 @@ fn scrub_token(run: &str) -> String {
         && t.split('.')
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         && t.split('.')
-            .last()
+            .next_back()
             .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
         && !is_version(t)
     {
