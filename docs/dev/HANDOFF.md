@@ -42,6 +42,7 @@ For a new developer or agent. Read this first, then [TECHNICAL.md](TECHNICAL.md)
   that spends real money. Agents prepare PRs and docs; they do not tag or release.
 - **CI is the compiler.** There is no local `cargo build` in the usual agent environment; push a
   branch and read the checks. Browser page tests (`tests/e2e/`) and `rustfmt` can run locally.
+  A pull request that changes only documents skips the heavy checks (they run in full once it is merged to `main`); see CONTRIBUTING.md.
 - **Never commit real Bitcoin addresses** (treat them like personal data); use dummy ones.
 - **Docs move with the code.** A change to behavior updates `CHANGELOG.md`, the user guide it
   touches, `TECHNICAL.md` and, if it needs a live check, the test sheet for
