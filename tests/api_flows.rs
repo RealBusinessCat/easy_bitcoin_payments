@@ -4849,6 +4849,85 @@ async fn home_gets_the_next_round_time_only_while_a_renewal_is_waiting_for_one()
     assert_eq!(st["wallet"]["next_round_at"], "2026-11-21T22:00:00Z");
 }
 
+/// A barkd stand-in with two coins, one of them held by a round nobody here asked for.
+async fn round_holding_barkd() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("GET /api/v1/wallet/next-round") {
+                    (
+                        "200 OK",
+                        r#"{"start_time": "2026-11-29T03:50:16Z"}"#.to_string(),
+                    )
+                } else if req.starts_with("GET /api/v1/wallet/vtxos") {
+                    (
+                        "200 OK",
+                        r#"[{"id": "held:0", "amount_sat": 3000, "expiry_height": 900000, "state": {"type": "spendable"}},
+                            {"id": "free:0", "amount_sat": 1871, "expiry_height": 900000, "state": {"type": "spendable"}}]"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("GET /api/v1/wallet/rounds") {
+                    (
+                        "200 OK",
+                        r#"[{"id": 15, "state": "pending", "participation": {"inputs": ["held:0"], "outputs": []}}]"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("GET /api/v1/wallet/balance") {
+                    (
+                        "200 OK",
+                        r#"{"spendable_sat": 4871, "pending_in_round_sat": 0}"#.to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn home_shows_coins_a_round_holds_even_when_the_wallet_started_it() {
+    let client = reqwest::Client::new();
+    let (base, _state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        barkd_url: round_holding_barkd().await,
+        barkd_token: Some("t".into()),
+        ..Config::default()
+    })
+    .await;
+    let st = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    // No renewal was recorded here, and the wallet's own figure says 0 in a
+    // round, yet the round list holds one coin: Home is told how much, and when.
+    assert_eq!(st["counters"]["renewals_waiting"], 0);
+    assert_eq!(st["wallet"]["in_round_sats"], 3000);
+    assert_eq!(st["wallet"]["in_round_coins"], 1);
+    assert_eq!(st["wallet"]["next_round_at"], "2026-11-29T03:50:16Z");
+}
+
 #[tokio::test]
 async fn the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices() {
     let client = reqwest::Client::new();

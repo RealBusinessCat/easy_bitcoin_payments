@@ -326,8 +326,22 @@ pub async fn status(
                     out.insert("onchain_sats".into(), json!(n));
                 }
             }
+            // Coins the wallet's own round list holds, whoever started the round
+            // (this server or the wallet itself). The wallet's balance figure can
+            // say 0 "in a round" while a round holds them, so the round list is
+            // read directly. Best effort: left out when either list cannot be read.
+            let mut in_round_sats = 0i64;
+            if let (Ok(coins), Ok(rounds)) =
+                (client.vtxos().await, client.round_participations().await)
+            {
+                let (sats, count) =
+                    crate::wallet::settlement::locked_in_rounds(&coins.spendable, &rounds);
+                in_round_sats = sats;
+                out.insert("in_round_sats".into(), json!(sats));
+                out.insert("in_round_coins".into(), json!(count));
+            }
             // Only asked while a renewal is waiting for a round; best effort.
-            if renewals_waiting {
+            if renewals_waiting || in_round_sats > 0 {
                 if let Ok(Some(at)) = client.next_round_unix().await {
                     out.insert("next_round_at".into(), json!(to_rfc3339(at)));
                 }
