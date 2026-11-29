@@ -33,6 +33,7 @@ mod money_properties;
 pub mod own_domain;
 pub mod passkey;
 pub mod payout;
+pub mod payout_rule;
 pub mod ratelimit;
 pub mod rates;
 pub mod reconcile;
