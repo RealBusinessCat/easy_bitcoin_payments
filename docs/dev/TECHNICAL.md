@@ -297,7 +297,7 @@ variables. See [`ebp.example.toml`](../../ebp.example.toml) for every key.
 | `EBP_ALLOW_INSECURE_SETUP` | `false` | The setup wizard refuses to run over plain `http://` on a non-local address (your recovery words and keys would cross the network unprotected). Set `true` only on a trusted LAN or for throwaway testing |
 | `EBP_SETUP_TOKEN` | unset | Optional fixed setup code for automation. Normally leave it unset: until setup is finished the server makes a one-time **SETUP CODE** on every start, prints it where the server runs (`docker compose logs ebp`), and the setup page asks for it |
 | `EBP_ADMIN_TOKEN` | unset | Optional static bearer token for the operator-only `GET /api/v1/admin/status` (404 when unset). It does not sign anyone in to the admin page; that is the password, two-step sign-in and passkeys |
-| `EBP_PAYOUT_CHANGE_DELAY_SECS` | `86400` | How long a payout-address change waits before it applies (`0` = at once, for tests) |
+| `EBP_PAYOUT_CHANGE_DELAY_SECS` | `86400` | How long a payout-address change waits before it applies. On a real-money (live) server it is never shorter than 24 hours: a smaller value is ignored (logged at start-up, shown on Home and in the doctor report) and a longer one is kept. On a test (signet) server `0` = at once, for the drills and tests |
 | `EBP_ALERTS_SERVER` | `https://ntfy.sh` | The ntfy server phone alerts use unless the owner saved another one in Settings |
 | `EBP_BARKD_BIN` | `barkd` | Path of the barkd program in managed mode |
 | `EBP_UPDATES_DIR` | `/updates` | Where the update helper's request and answer folders are mounted |

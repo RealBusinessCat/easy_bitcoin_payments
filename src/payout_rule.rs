@@ -15,8 +15,9 @@
 //!   holds, never a coin locked in a renewal), an automatic send never goes below the
 //!   owner's minimum and that minimum never goes below its floor, "Move my money now" never
 //!   goes below the smallest Ark payment, nothing at all is sent while an earlier transfer
-//!   is unclear, and which journal changes are possible (an unclear line only ends by being
-//!   settled, never by being forgotten or by a new send).
+//!   is unclear, which journal changes are possible (an unclear line only ends by being
+//!   settled, never by being forgotten or by a new send), and that a changed payout address on
+//!   a real-money server always waits at least 24 hours.
 //! - Not covered here: that the journal line is really written BEFORE the wallet call, and
 //!   that an unclear line really is found again after a restart. That is the order of the
 //!   code in `settlement.rs` and the database, and is checked by the tests there and by the
@@ -45,6 +46,21 @@ pub const ARK_MIN_SEND_SATS: i64 = 330;
 /// accepts (10,000,000 sats). Holding more than that on the server defeats the point of
 /// sweeping.
 pub const MAX_MIN_SATS: i64 = 10_000_000;
+
+/// How long a CHANGED payout address waits before it takes effect unless the server setting
+/// (`EBP_PAYOUT_CHANGE_DELAY_SECS`) says otherwise: 24 hours.
+pub const DEFAULT_DELAY_SECS: i64 = 86_400;
+
+/// The wait the server really applies to a changed payout address. On a real-money (`live`)
+/// server it is never under [`DEFAULT_DELAY_SECS`]: the setting can lengthen the wait, never
+/// shorten it. A test server uses the setting as it is (`0` = at once, for the signet drills).
+pub fn effective_delay(configured: i64, live: bool) -> i64 {
+    if live {
+        configured.max(DEFAULT_DELAY_SECS)
+    } else {
+        configured
+    }
+}
 
 /// What is free to send: what the wallet holds off-chain, less the coins locked in a
 /// renewal round. Can be zero or below (the wallet may still count a locked coin for a
@@ -327,6 +343,17 @@ mod tests {
             ..inputs()
         };
         assert_eq!(decide(onchain), Sweep::Send(329));
+    }
+
+    #[test]
+    fn the_payout_wait_is_never_under_24_hours_on_real_money() {
+        assert_eq!(effective_delay(0, true), 86_400);
+        assert_eq!(effective_delay(86_399, true), 86_400);
+        assert_eq!(effective_delay(86_400, true), 86_400);
+        assert_eq!(effective_delay(86_401, true), 86_401);
+        assert_eq!(effective_delay(i64::MIN, true), 86_400);
+        assert_eq!(effective_delay(0, false), 0);
+        assert_eq!(effective_delay(5, false), 5);
     }
 
     #[test]

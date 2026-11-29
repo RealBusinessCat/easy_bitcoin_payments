@@ -99,7 +99,7 @@ that is the one case EBP cannot prevent; the owner's own-wallet check is what ca
 A session cookie is not enough for the risky actions: changing the payout address, an emergency
 withdrawal and turning risky settings on also need the admin password and the authenticator code
 or a passkey (`check_second_step`); every change needs the CSRF header. A payout-address change
-waits 24 hours (`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request), queues a
+waits 24 hours (`EBP_PAYOUT_CHANGE_DELAY_SECS`, server setting, never taken from a request; on a real-money server never shorter than 24 hours, a shorter value is ignored), queues a
 phone notice and can be cancelled. The 12 recovery words are shown for 60 seconds, never kept
 by the page or the server, and the owner must prove they saved them (checked by the server).
 Two-step sign-in secrets and passkeys are left out of backups, so the backup password alone cannot

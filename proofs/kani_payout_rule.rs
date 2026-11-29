@@ -171,6 +171,28 @@ fn an_automatic_ark_send_is_at_least_1500_and_an_on_chain_one_at_least_50000() {
     }
 }
 
+// ---- the payout address wait ------------------------------------------------------------
+
+#[kani::proof]
+fn a_real_money_server_never_waits_under_24_hours_to_change_the_payout_address() {
+    let configured: i64 = kani::any();
+    let wait = effective_delay(configured, true);
+    assert!(wait >= DEFAULT_DELAY_SECS);
+    // The setting can lengthen the wait but never shorten it.
+    assert!(wait >= configured);
+    if configured >= DEFAULT_DELAY_SECS {
+        assert!(wait == configured);
+    } else {
+        assert!(wait == DEFAULT_DELAY_SECS);
+    }
+}
+
+#[kani::proof]
+fn a_test_server_uses_the_payout_wait_setting_as_it_is() {
+    let configured: i64 = kani::any();
+    assert!(effective_delay(configured, false) == configured);
+}
+
 // ---- the send journal -------------------------------------------------------------------
 
 #[kani::proof]

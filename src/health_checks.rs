@@ -95,6 +95,9 @@ pub struct Facts {
     pub payment_save_trouble: bool,
     /// A transfer to the payout address was interrupted and its outcome is unclear.
     pub transfer_unknown: bool,
+    /// The server setting asks for a payout-address wait under 24 hours, and this real-money
+    /// server ignores it (`Config::payout_delay_is_floored`).
+    pub payout_delay_floored: bool,
     /// `EBP_WEBHOOK_ALLOW_PRIVATE` is on: shop and phone-alert addresses may point at this
     /// server's own network (for local testing only).
     pub private_targets_allowed: bool,
@@ -299,6 +302,15 @@ pub fn build(f: &Facts) -> Vec<Check> {
             "A payout address change is waiting",
             "Your payout address was changed in Settings and takes effect after a safety delay. If you did not do this, open Settings and cancel it, then change your admin password.",
         ),
+    }
+
+    if f.payout_delay_floored {
+        push(
+            "payout_delay",
+            Level::Warn,
+            "Payout address changes always wait 24 hours here",
+            "This server's own settings ask for a shorter wait before a changed payout address takes effect. On a real-money server the wait is never shorter than 24 hours, so that setting is ignored and nothing is at risk. To clear this line, remove the setting (EBP_PAYOUT_CHANGE_DELAY_SECS) from your server's configuration.",
+        );
     }
 
     match f.price_age_secs {
@@ -523,6 +535,19 @@ mod tests {
             price_age_secs: Some(60),
             ..Facts::default()
         }
+    }
+
+    #[test]
+    fn a_shortened_payout_wait_is_said_plainly_and_only_when_it_applies() {
+        let mut f = healthy();
+        assert!(build(&f).iter().all(|c| c.id != "payout_delay"));
+        f.payout_delay_floored = true;
+        let c = build(&f);
+        let line = find(&c, "payout_delay");
+        assert_eq!(line.level, Level::Warn);
+        assert!(line.title.contains("always wait 24 hours"));
+        assert!(line.detail.contains("nothing is at risk"));
+        assert!(line.detail.contains("EBP_PAYOUT_CHANGE_DELAY_SECS"));
     }
 
     #[test]

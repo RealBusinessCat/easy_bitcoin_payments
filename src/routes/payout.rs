@@ -22,7 +22,7 @@ use crate::routes::AppState;
 
 fn view(s: &crate::payout::Status, config: &crate::config::Config) -> Value {
     use crate::payout::Rail;
-    let delay_secs = config.payout_change_delay_secs;
+    let delay_secs = config.payout_delay_secs();
     let rail = s.active.as_deref().map(Rail::of);
     let kind = rail.map(|r| match r {
         Rail::Ark => "ark",
@@ -105,7 +105,7 @@ pub async fn change(
     }
     crate::routes::admin_session::check_second_step(&state, &headers, req.code).await?;
 
-    let delay = state.config.payout_change_delay_secs;
+    let delay = state.config.payout_delay_secs();
     let cfg = state.config.settlement_destination.clone();
     let mode = state.config.mode.clone();
     let (change, s) = state

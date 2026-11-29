@@ -418,6 +418,7 @@ pub async fn status(
     )
     .is_none();
     facts.live = state.config.mode == "live";
+    facts.payout_delay_floored = state.config.payout_delay_is_floored();
     facts.transfer_unknown = state
         .db
         .call(|c| Ok(crate::wallet::settlement::transfer_unknown_showing(c)))

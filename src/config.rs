@@ -162,6 +162,28 @@ mod mode_tests {
     use super::*;
 
     #[test]
+    fn a_real_money_server_ignores_a_payout_wait_under_24_hours() {
+        let mut c = Config {
+            payout_change_delay_secs: 0,
+            mode: "live".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(c.payout_delay_secs(), 86_400);
+        assert!(c.payout_delay_is_floored());
+        // A longer wait is kept, and the default is not "floored".
+        c.payout_change_delay_secs = 172_800;
+        assert_eq!(c.payout_delay_secs(), 172_800);
+        assert!(!c.payout_delay_is_floored());
+        c.payout_change_delay_secs = 86_400;
+        assert!(!c.payout_delay_is_floored());
+        // A test server keeps the setting, so the signet drills can switch addresses at once.
+        c.mode = "test".to_string();
+        c.payout_change_delay_secs = 0;
+        assert_eq!(c.payout_delay_secs(), 0);
+        assert!(!c.payout_delay_is_floored());
+    }
+
+    #[test]
     fn mode_defaults_to_test() {
         assert_eq!(Config::default().mode, "test");
     }
@@ -262,6 +284,20 @@ impl Config {
             authority.split(':').next().unwrap_or("")
         };
         is_loopback_host(host)
+    }
+}
+
+impl Config {
+    /// The wait before a changed payout address takes effect, as the server applies it. On a
+    /// real-money server never under 24 hours, whatever `EBP_PAYOUT_CHANGE_DELAY_SECS` says.
+    pub fn payout_delay_secs(&self) -> i64 {
+        crate::payout::effective_delay(self.payout_change_delay_secs, &self.mode)
+    }
+
+    /// The setting asks for a shorter wait than this server applies (a real-money server
+    /// ignores the shorter value).
+    pub fn payout_delay_is_floored(&self) -> bool {
+        self.payout_delay_secs() != self.payout_change_delay_secs
     }
 }
 

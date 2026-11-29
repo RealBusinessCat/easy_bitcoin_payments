@@ -114,6 +114,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             config.mode = saved;
         }
     }
+    if config.payout_delay_is_floored() {
+        tracing::warn!(
+            asked_secs = config.payout_change_delay_secs,
+            using_secs = config.payout_delay_secs(),
+            "EBP_PAYOUT_CHANGE_DELAY_SECS asks for a shorter wait than 24 hours; a real-money server never waits less, so the setting is ignored"
+        );
+    }
     if config.setup_token.is_none() {
         let complete = db
             .call(|conn| easy_bitcoin_payments::settings::get_bool(conn, "setup_complete"))
