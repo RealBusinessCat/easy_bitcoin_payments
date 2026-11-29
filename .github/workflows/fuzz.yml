@@ -1,0 +1,35 @@
+# Long fuzz run for the money code and the parsers that read outside input.
+#
+# Every `cargo test` already runs the fuzz tests (`fuzz_*`) with a quick number of random
+# cases. This runs them with many more, weekly and when started by hand
+# (Actions -> fuzz -> Run workflow). The cases come from fixed seeds, so a failure names the
+# case number and reproduces with the same EBP_FUZZ_CASES locally.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "Random cases per fuzz test"
+        default: "200000"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz (many cases)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run the fuzz tests
+        env:
+          EBP_FUZZ_CASES: ${{ inputs.cases || '200000' }}
+        run: cargo test --release --lib fuzz_ -- --nocapture

@@ -1,55 +1,62 @@
 # Handoff — Easy Bitcoin Payments (EBP)
 
-## Update 2026-11-11 (read this first)
+For a new developer or agent. Read this first, then [TECHNICAL.md](TECHNICAL.md).
 
-`v0.1.0-rc1` is published (signet only). The next piece of work is the move to mainnet with
-small real money, and the agreed plan is [MAINNET_PLAN.md](MAINNET_PLAN.md): restore from
-the 12 words, mainnet wallet and addresses, three renewal changes, a docs sweep, then a
-mainnet test sheet. Follow it in order. barkd stays on 0.8.0 during alpha.
+## Where things stand (29 November 2026)
 
-## Update 2026-11-06
+- **Latest release:** `v0.3.4-rc1` (pre-release, 29 November 2026; payments show as paid in about a second, use your own address (in testing), bookkeeping files, doctor report, fuzz tests; no migration since 0.3.3-rc6; verified: checksums, build record, and CI rebuilds the download byte for byte). Earlier: `v0.3.3-rc6`, `v0.1.0-rc1`, `-rc2`,
+  `v0.2.0-rc1` to `-rc5`, `v0.2.1-rc1`, `-rc2`, `v0.2.2-rc1`, `v0.3.0-rc1` to `-rc4`, `v0.3.1`, `v0.3.2-rc1` to `-rc3`, `v0.3.3-rc1` to `-rc5`. The release process is in
+  [RC_CHECKLIST.md](RC_CHECKLIST.md); [CHANGELOG.md](../../CHANGELOG.md) says what is in each.
+- **Experimental.** Signet (play money) is the default; mainnet is opt-in and has been tried end
+  to end with small real money (Lightning and Ark payments, a real WooCommerce shop, payouts,
+  renewals, restore, a full emergency exit). What is proven on real money and what is not:
+  [MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md). How the code behaves in detail:
+  [TECHNICAL.md](TECHNICAL.md).
+- **What 0.3.0 is, in one paragraph:** EBP runs on **barkd 0.9.0** (every Ark send says `"method":"ark"`);
+  every transfer to the owner's wallet is written to a **send journal** first and an unclear one stops all
+  transfers until it is settled from the wallet's history or by the owner ("It arrived" / "It did not
+  arrive"); the server sends the **whole balance** once it reaches a minimum and keeps nothing (the
+  keep-an-amount setting is gone); the emergency withdrawal is **opt-in**, always takes everything, and only
+  the 5,000-sat fee money stays; the emergency section on Settings is one plain "next step"; Home's Update card
+  has the Console steps as a folded backup; rc3 adds the fixes from the full-repo review (setup only uses a
+  wallet it made itself, stricter transfer, sign-in and Lightning checks, no lost shop events, the weekly wallet
+  check covering a skipped week). The review and what was fixed or declined is in the project docs
+  (`full-review-validation-2026-11-21`).
+- **What 0.3.3 adds (release candidates, 24 to 25 November 2026):** the **Invoices tab**, in testing and off by
+  default (owner-made invoices with a text and a picture to send, payable for 24 hours by Lightning or Ark; paid on
+  real money by both on 24 November), invoice number and customer name columns, a reproducible-build check of the
+  image, a calmer look (balance card, status pills, Settings in groups), a clearer "Where your money goes", and a fix
+  for a repeated "invoice was paid" phone notice. Plan and status: [INVOICES.md](INVOICES.md).
+- **barkd is pinned at 0.9.0** (checksums in both Dockerfiles, `mainnet-compat-check.yml`, the OpenAPI
+  snapshot in `docs/barkd-openapi.json`). To move to a newer barkd, follow
+  [BARKD_0_9_0_UPGRADE.md](BARKD_0_9_0_UPGRADE.md) (the recipe from the last move). The `bark-canary` workflow
+  warns when a newer barkd appears.
 
-Since the notes below were written, these were added and are on `main` with CI
-green: phone alerts (ntfy), a working WooCommerce plugin (real WordPress +
-WooCommerce end-to-end test in CI), a return-to-shop link, the DigitalOcean
-no-terminal install (rehearsed on clean Ubuntu in CI), hosting docs
-(`OTHER_HOSTS.md`, `OTHER_HOSTS.md`), a weekly own-wallet check and a shop-side
-tripwire, a security pass (alerts address guard, order-total mismatch guard),
-an upgrade and backup-restore test in CI, a hung-barkd fix for the health
-endpoint, and a release dry run that packages everything without publishing.
-Still **not** done: the live signet drill, a real DigitalOcean run, Render on
-real Render, Shopify (`SHOPIFY.md` is a plan only), the first release tag.
-The checklist for getting from here to a release candidate is
-[RC_CHECKLIST.md](RC_CHECKLIST.md). Test counts change often; CI is the source
-of truth, not the number below.
+## Working rules
 
-**Status:** Phase 1 code-complete (2026-11-01), **EXPERIMENTAL — not for real funds**.
-Tests: see CI. All client-facing barkd response shapes are
-live-verified against **barkd 0.8.0 on signet** (Lightning side; the on-chain
-receive history entry shape is still unpinned — crediting is fail-closed) and
-pinned in
-[`src/wallet/barkd/live_shapes.rs`](../../src/wallet/barkd/live_shapes.rs) with shape tests.
-Remaining `VERIFY` markers are limited to request/edge shapes the pinned OpenAPI
-does not schema.
-
-**Resolved 2026-11-03:** the tester's AWS t4g (aarch64) VPS restart-loop was
-the Dockerfile's dependency-cache placeholder binary shipping instead of the
-server (cargo mtime-skip trap; fix + build smoke test in place; rebuilt and
-serving on the VPS). Full story: [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
+- **Money safety comes first.** When in doubt, refuse and say why in plain words; nothing may move
+  funds without the admin password and a second step.
+- **Beginner-friendly, no jargon, no terminal.** The owner works from a phone. Every screen and
+  message must make sense to a first-time shop owner.
+- **The owner owns** tags, releases, GitHub settings, the DigitalOcean test server and anything
+  that spends real money. Agents prepare PRs and docs; they do not tag or release.
+- **CI is the compiler.** There is no local `cargo build` in the usual agent environment; push a
+  branch and read the checks. Browser page tests (`tests/e2e/`) and `rustfmt` can run locally.
+- **Never commit real Bitcoin addresses** (treat them like personal data); use dummy ones.
+- **Docs move with the code.** A change to behavior updates `CHANGELOG.md`, the user guide it
+  touches, `TECHNICAL.md` and, if it needs a live check, the test sheet for
+  the next release (see [RC_CHECKLIST.md](RC_CHECKLIST.md); older sheets are in the archive). Finished plans and dated reports go to [archive/](archive/README.md).
 
 ## Read first
 
-1. [README.md](../../README.md) — what this is, quickstart, API, config.
-2. [docs/dev/PHASE1_PLAN.md](PHASE1_PLAN.md) — Phase 1 tasks and close-out status.
-3. [docs/dev/PHASE0_SPIKE_PLAN.md](PHASE0_SPIKE_PLAN.md) — Phase 0 spike questions/log.
-4. [docs/START_HERE.md](../START_HERE.md) — the beginner install.
-5. [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md) — open issues and debug procedures.
-6. [docs/START_HERE.md](../START_HERE.md) — beginner AWS + iPhone walkthrough.
-7. [CONTRIBUTING.md](../../CONTRIBUTING.md) — build, test, contribution rules.
-8. [ebp.example.toml](../../ebp.example.toml) — every config key.
-9. [RC_CHECKLIST.md](RC_CHECKLIST.md) — what CI proves, what a person must still do, how to cut a release candidate.
-10. [BETA_PLAN.md](BETA_PLAN.md) — history of the first hardening pass (not a to-do list).
-11. [SECURITY.md](../../SECURITY.md) and [SILENT_PAYMENTS.md](../SILENT_PAYMENTS.md) — reporting, and why payout cannot use silent payment addresses.
+1. [README.md](../../README.md): what this is.
+2. [TECHNICAL.md](TECHNICAL.md): the technical overview, API, config and security notes.
+3. [START_HERE.md](../START_HERE.md): the beginner install; [UPGRADING.md](../UPGRADING.md): updating.
+4. [KNOWN_ISSUES.md](../KNOWN_ISSUES.md): open issues and what has not been tested enough.
+5. [RC_CHECKLIST.md](RC_CHECKLIST.md): what CI proves, what a person must do, how to cut a release candidate.
+6. [CONTRIBUTING.md](../../CONTRIBUTING.md) and [ebp.example.toml](../../ebp.example.toml) (every config key).
+7. [SECURITY.md](../../SECURITY.md) and [SILENT_PAYMENTS.md](../SILENT_PAYMENTS.md): reporting, and why payout cannot use silent payment addresses.
+8. History, only if you need the why: [archive/](archive/README.md) (the mainnet plan, the Bark 0.9 review, drills and old checklists).
 
 ## Architecture decisions and WHY
 
@@ -58,9 +65,8 @@ serving on the VPS). Full story: [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
   server/webshop use, keeps wallet state and signing in one audited daemon, and
   lets EBP stay a single Rust binary + SQLite. The SDK would couple EBP to
   Bark’s internal Rust API and force wallet state into the payments process.
-- **Capped till, Custody Level 0.** The server holds only a capped hot “till”
-  (`EBP_HOT_WALLET_CAP_SATS`, default 1,000 sats for an Ark payout address; `EBP_ONCHAIN_SWEEP_CAP_SATS`, default 1,000,000, for an on-chain one) and sweeps excess to the
-  merchant’s own wallet, but only once the excess is at least 1,000 sats (`MIN_SWEEP_EXCESS_SATS`), so the payout wallet gets a few bigger coins, not many tiny ones; “Move my money now” ignores that minimum. WHY: passive Ark receive needs a server-side wallet,
+- **Nothing kept, Custody Level 0.** The server holds only a small “till” and sends the **whole balance** to the
+  merchant’s own wallet once it reaches a minimum (hard floors: 1,500 sats for an Ark payout address, 50,000 for an on-chain one; the owner can choose more in Settings, from 19 November 2026). Before that date it kept 1,000 / 1,000,000 sats (`EBP_HOT_WALLET_CAP_SATS` / `EBP_ONCHAIN_SWEEP_CAP_SATS`, both removed on 19 November 2026; if still set they are ignored with a note at start-up) and sent only the excess. Nothing is kept back (the amount-to-keep setting was removed on 20 November 2026); with the opt-in emergency withdrawal on, the 5,000-sat on-chain fee money is protected. “Move my money now” ignores the minimum. WHY: passive Ark receive needs a server-side wallet,
   but the honest custody story is “minimize, cap, sweep home, document exactly.”
   (The on-chain exit-reserve warning was removed: it asked for more money on the server, against that principle.)
 - **No upstream assumptions.** EBP works with Bark/barkd/Arké as they exist
@@ -81,8 +87,10 @@ serving on the VPS). Full story: [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
 ## Verified live shapes
 
 - Pointer: [`src/wallet/barkd/live_shapes.rs`](../../src/wallet/barkd/live_shapes.rs).
-- Pinned against: **barkd 0.8.0, signet** (responses 2026-11-01; the full
-  `/wallet/history` page 2026-11-03).
+- Pinned against: **barkd 0.9.0** (the OpenAPI spec was taken from a running 0.9.0 daemon; the
+  response shapes were first measured on 0.8.0 on signet, 1 to 3 November, and the mainnet
+  drills of 15 to 16 November confirmed the Lightning, Ark, renewal, exit and restore shapes on
+  real money). A real 0.9 send has still to confirm settling an unclear transfer from history.
 - Covered: wallet mnemonic (`{"mnemonic": "…"}` under `--expose-mnemonic`),
   wallet connected (`{"connected": true}`), Lightning receive fee body, VTXO
   list empty shape (`[]`), and the other client-facing response bodies used by
@@ -96,8 +104,8 @@ serving on the VPS). Full story: [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
   receive evidence (`subsystem.kind = "receive"`, non-empty `received_on`,
   or an explicit `direction: "receive"`). Round/send/board movements and
   signal-less entries NEVER credit; a refused payment-looking entry logs a
-  loud pin-me warning. STILL UNPINNED: the on-chain receive entry's exact
-  shape — watch for that warning in any on-chain drill.
+  loud pin-me warning. (EBP no longer takes regular on-chain payments, so the
+  on-chain receive entry shape no longer matters for crediting.)
 - Drift check: [`scripts/check_barkd_drift.sh`](../../scripts/check_barkd_drift.sh)
   verifies every `PATH_*` constant against
   [`docs/barkd-openapi.json`](../barkd-openapi.json) in CI (and fails loudly if
@@ -110,7 +118,7 @@ serving on the VPS). Full story: [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
   the real build, and runs a usage smoke test — the stub-ship failure class
   that caused the 22h restart-loop cannot ship again
   ([docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md) has the full forensic record).
-- **CI**: builds BOTH release architectures (amd64 + arm64 via QEMU),
+- **CI**: builds the release image for amd64 only (arm64 dropped on 17 Nov 2026 as too slow; planned back in 0.8, see the [roadmap](../ROADMAP.md)),
   shellchecks every shipped script, clippy `-D warnings`, drift check,
   tests. Verify CI is GREEN after every push — it once went red for a day
   unnoticed.
@@ -140,36 +148,31 @@ serving on the VPS). Full story: [docs/KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
   checkout; proved invoice creation, checkout polling, payment attribution,
   state transition, and signed webhook emission.
 
-## Phase plan
+## What is open
 
-- **Phase 0:** [docs/dev/PHASE0_SPIKE_PLAN.md](PHASE0_SPIKE_PLAN.md) — Bark/barkd
-  spike questions, commands, and observed outputs.
-- **Phase 1:** [docs/dev/PHASE1_PLAN.md](PHASE1_PLAN.md) — barkd integration,
-  watcher, expiry queue, settlement engine, setup wizard, live shape pinning.
+The authoritative lists are [KNOWN_ISSUES.md](../KNOWN_ISSUES.md) and section 3 of
+[MAINNET_RELEASE_STATUS.md](MAINNET_RELEASE_STATUS.md). In short, on 24 November 2026:
 
-## What remains
-
-The authoritative list is [RC_CHECKLIST.md](RC_CHECKLIST.md) (sections 2 and 3).
-In short:
-
-1. **Things only a person can do**: the live signet drill
-   ([SIGNET_DRILL.md](SIGNET_DRILL.md)), a real DigitalOcean run
-   ([VPS_DIGITALOCEAN.md](../START_HERE.md)), WooCommerce on a real shop host,
-   phone alerts on a real phone, a backup restore on a second machine, and a
-   newcomer following [START_HERE.md](../START_HERE.md) without help.
-2. **Decisions**: the public GitHub name (it appears in several files; change it
-   before the first tag), turning on private vulnerability reporting, protecting
-   `v*` tags, and deleting stale branches (never merge `mut-test`).
-3. **The release cut.** A human chooses and confirms the tag. Start with
-   `v0.1.0-rc1` (a pre-release; play money only). Pushing a `v*` tag makes
-   `.github/workflows/release.yml` build the binaries, `SHA256SUMS`, the plugin
-   zip and the multi-arch image. Signing has not been exercised yet. A manual
-   run of the workflow is a dry run that publishes nothing.
-4. **Still unpinned**: the on-chain receive history entry shape. Crediting is
-   fail-closed, and the on-chain rail is off by default until the signet drill
-   has been run.
-5. **Not built**: Shopify ([SHOPIFY.md](SHOPIFY.md) is a plan), Lightning
-   payouts, silent payment payouts, refunds, automatic updates.
+1. **Owner's test of 0.3.3-rc2** on the test server (the 30-minute sheet is in that release's cut checklist, in the
+   Claude project): update, turn invoices on, make one, check the text (no customer name, Ark amount on its own line)
+   and the picture, copy and share on the phone, pay one by Lightning (and one by Ark), the number rules, cancel and
+   search, both spreadsheets, a backup check. rc1 and rc2 each add a database migration (0015, 0016): no going back
+   to an older version after updating. The real-money invoice drill (INVOICES.md phase 4) is still to do.
+   Settling an unclear transfer from the wallet's history is still unconfirmed on a real 0.9 send.
+2. **Decisions and answers outstanding:** whether a plain "server error" (HTTP 500) answer to a send should
+   count as unclear (today only 502 and 504 do); Second's answers (when the Ark server moves to 0.9, the exact
+   upgrade-error text, the size thresholds); a second independent reviewer of the send path; the coin-list note
+   that is added on a timeout can corrupt that one line (it fails safe, so the owner is asked).
+3. **Owner actions:** GitHub secret scanning and push protection, a `main` ruleset, signing, the README
+   comparison-table wording, held Dependabot PRs, and the decisions in `RC_CHECKLIST.md` section 3.
+4. **Later:** `update.sh --first-install`, Lightning and silent-payment payouts, refunds, automatic updates. Roadmap
+   decided 22 Nov 2026 ([../ROADMAP.md](../ROADMAP.md)): invoices (in testing since 0.3.3, plan in [INVOICES.md](INVOICES.md); no pay link, see
+   there), own-domain move (0.3.4), steady shops and invoices (0.4), then release candidates to 1.0; **Shopify is after 1.0**
+   ([SHOPIFY.md](SHOPIFY.md) is a plan).
+   Also later, not planned for any release yet: a beginner-friendly guided move from the free `sslip.io` address to
+   the owner's own domain (one easy default path, other routes for advanced users). The brainstorm seed is in the
+   Claude project (`claude/roadmap-own-domain-brainstorm-2026-11-21.md`); the main constraints are keeping the shop
+   working during the move, passkeys being tied to the address, and checking DNS before switching.
 
 ## Cold-start commands
 

@@ -12,7 +12,13 @@ do not need a terminal.
 > **Never give an AI, or anyone, your passwords, API key, signing secret or
 > recovery words.** Describe what you see instead, or hide those values first.
 
-**This is a test version: play money (signet) only.** Do not use real bitcoin.
+**This page sets up a test server with play money (signet).** Real bitcoin
+(mainnet) is possible and has been tried end to end with small amounts of real
+money, but it is still experimental; it has
+to be chosen before setup, so read [Real money (experimental)](#real-money-experimental)
+first if you want it.
+
+> **Browsers.** We only test with Google Chrome and Brave, with and without the Mullvad and Obscura VPNs. We do not plan to support other browsers, so please do not open issues about them.
 
 **You need**
 
@@ -21,11 +27,20 @@ do not need a terminal.
   Make sure your host runs a current PHP version (WordPress: **Tools → Site
   Health → Info → Server**); see [Keep your shop patched](WOOCOMMERCE.md#keep-your-shop-patched).
 - The plugin file `ebp-bitcoin-woocommerce.zip`, downloaded from the [Releases page](https://github.com/reya01/easy_bitcoin_payments/releases) (open the top release, look under **Assets**) and saved where your browser can reach it.
-- A wallet for the payout address (Ark or on-chain).
+- A free Ark wallet app on your phone, where your money will go: **Noah** on Android or
+  **Arké** on iPhone. Install it before you start.
 - Free play coins from <https://signet.2nd.dev/> (needs a GitHub login; they take
   5 to 10 minutes to arrive).
 - Pen and paper (for 12 recovery words) and a password manager, open and ready.
 - About an hour, mostly waiting.
+
+> **When you'll need the Console.** Setup itself needs no terminal. A few things later use your payment server's **Console** (at your hosting company: in DigitalOcean, your Droplet, then **Console**; it is not your WooCommerce site). Each has a copy-paste guide:
+>
+> - You forgot your admin password: [reset it](IF_SOMETHING_LOOKS_WRONG.md#2-you-think-someone-saw-your-recovery-words-or-your-admin-password)
+> - You lost your phone (two-step sign-in) and have no backup codes: [same guide](IF_SOMETHING_LOOKS_WRONG.md#2-you-think-someone-saw-your-recovery-words-or-your-admin-password)
+> - You want to install a software update: [UPGRADING.md](UPGRADING.md)
+> - You want a fixed address (your own domain): [Later](#later)
+> - You want a first real-money test limited to 5,000 sats: [Real money](#real-money-experimental)
 
 ## 1. Copy the setup text
 
@@ -104,8 +119,10 @@ Open the web address from the box (it ends in `/setup`) and follow the page:
    characters (four random words works well). It signs you in to the admin page
    and locks your backups.
 5. **Where your money goes.** Choose **Ark wallet** (recommended: your money is moved to your own
-   wallet at very small amounts) or **On-chain Bitcoin wallet**, open Receive in that wallet, copy an address and paste it. For play
-   money it starts with `tark1` (Ark) or `tb1` (on-chain). This is required. You
+   wallet at very small amounts). In Noah or Arké, open Receive, copy the Ark address and paste it.
+   (Already use an on-chain wallet such as Sparrow? Choose **On-chain Bitcoin wallet** instead.) For play
+   money it starts with `tark1` (Ark) or `tb1` (on-chain); on a real-money server
+   `ark1` (Ark) or `bc1` (on-chain; older wallets also `1` or `3`). This is required. You
    can change it later in Settings (a change waits a day for safety).
 6. **API key.** Shown once. Save it in your password manager.
 7. **Finish.** The server restarts once, so the page may not answer for about a
@@ -124,14 +141,17 @@ and use a password only, which is less secure, and turn it on later in
 
 ## 5. Make a test payment
 
+This step is optional but recommended. Setup's last page and the admin Home both offer a 1,000-sat Lightning test ("Try a test payment"), and you can skip it. On a real-money server it is a real payment: it lands on your server like any other sale and is paid out later. Keep a few spare sats in your wallet for the Lightning fee, and if it has not turned Paid in about 2 minutes, wait and check again rather than paying twice.
+
 1. Admin page → **Payments** → **Try a payment** → **Create a test payment
    request** → **Open the checkout page**. It shows a QR code, normally for a
    Lightning payment, with the amount in sats and its dollar value.
 2. In your wallet choose Send, scan the QR and confirm. The page flips to
    **Paid** within seconds.
-3. To pay another way, open **Other ways to pay** on the checkout page: one code
-   that works in most wallets, an Ark address, or a regular Bitcoin address. The
-   **Copy** button always copies what is shown.
+3. To pay with Ark instead, choose **Ark (also fast)** under the code on the
+   checkout page (a check mark shows which one is chosen, and you can switch
+   back to **Lightning (fast)** any time). Your wallet must support Ark. The **Copy** button always copies
+   what is shown. EBP takes no regular (on-chain) Bitcoin payments.
 
 ## 6. Connect your shop
 
@@ -160,14 +180,37 @@ file, type the password. It tells you whether the backup opens and what it holds
 - [ ] You downloaded a backup, checked that it opens, and stored it away from the server.
 - [ ] Your recovery words are on paper in two places.
 
+## Real money (experimental)
+
+A server is either play money or real money, for good: its wallet is made for
+one network when you press **Create wallet**. To use real bitcoin:
+
+1. Use a **new** server (an existing play-money server cannot be switched).
+2. **On the setup page, at Create your wallet:** set **Network** to **Mainnet:
+   real bitcoin (experimental)**. Read the warning, tick the box, and leave the
+   Ark server as the page fills it in (`ark.second.tech`). Your Ark payout wallet
+   must also use `ark.second.tech`.
+3. Optional, for a first test: limit any single payment to 5,000 sats. **In the
+   server's Console** (log in as `root`): `cd /opt/ebp`, then
+   `echo "EBP_MAX_INVOICE_SATS=5000" >> .env`, then `./scripts/start.sh`.
+4. Test with a product priced under one dollar. Keep only small amounts on this
+   server: the emergency withdrawal (in Settings; turning it on sets fee money aside) has been run
+   once from start to finish on real money (about a day, about 0.7% in fees) but is new.
+
+At the end of setup the server restarts once by itself to switch to real
+money; if the page stops answering for about a minute, wait, then refresh.
+
+(Advanced: `EBP_MODE=live` in `.env` before setup makes Mainnet the page's
+default instead of Signet. Once the wallet exists, the network chosen on the
+page always wins.)
+
 ## Later
 
-- **A nicer address.** The free `sslip.io` address is built from the server's IP,
-  so it changes if you rebuild the server. For a fixed address, reserve an IP in
-  DigitalOcean (**Networking → Reserved IPs**) or use your own domain: add an **A
-  record** pointing at the server, then in the Console run
-  `cd /opt/ebp && ./scripts/start.sh --domain pay.myshop.com`. Do this before
-  connecting your shop; afterwards, update the server address in the plugin.
+- **A nicer address, later.** The free `sslip.io` address is built from the server's IP,
+  so it changes if you rebuild the server: reserve the IP in DigitalOcean (**Networking →
+  Reserved IPs**) to keep it. Once you are comfortable with EBP, you can move to your own
+  domain, like `pay.myshop.com`, with the old address kept as a backup:
+  [OWN_DOMAIN.md](OWN_DOMAIN.md) (in testing; Cloudflare is the easy path).
 - **Updating.** Nothing updates itself. The admin Home page tells you when a new
   version exists: [UPGRADING.md](UPGRADING.md).
 - **Something looks wrong:** [IF_SOMETHING_LOOKS_WRONG.md](IF_SOMETHING_LOOKS_WRONG.md)
@@ -177,6 +220,7 @@ file, type the password. It tells you whether the backup opens and what it holds
 
 ## Other options
 
+- **Comfortable with a terminal, on another VPS:** [START_HERE_ADVANCED.md](START_HERE_ADVANCED.md).
 - **Another hosting company, Render, or your own computer:** [OTHER_HOSTS.md](OTHER_HOSTS.md).
 - **Shopify:** not supported. WooCommerce comes first; Shopify is planned for a much later release. [Notes](dev/SHOPIFY.md).
 - **Later ideas:** optional checkout address verification with Branta. [Notes](dev/BRANTA.md).
@@ -185,6 +229,7 @@ file, type the password. It tells you whether the backup opens and what it holds
 ## Glossary
 
 - **Signet:** a practice Bitcoin network with worthless coins.
+- **Mainnet:** real Bitcoin. A server set to `EBP_MODE=live` uses it.
 - **Till:** the small wallet on your server that receives payments. EBP moves its
   contents to your own wallet automatically.
 - **Two-step sign-in:** a second lock on the admin page: your password plus a

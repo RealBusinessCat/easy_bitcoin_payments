@@ -1,9 +1,19 @@
 # syntax=docker/dockerfile:1
 
 # ---- build stage -----------------------------------------------------------
-FROM rust:1-bookworm AS builder
+# Base images are pinned by digest (exact image), not only by tag: a tag can be
+# moved upstream, a digest cannot. Dependabot proposes digest updates as PRs.
+FROM rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
 
 WORKDIR /src
+
+# The same settings as scripts/repro-build.sh, so the binary in this image has
+# the same bytes as the one anyone can rebuild from the source
+# (docs/dev/REPRODUCIBLE_BUILDS.md, stage 2): no incremental builds, and the
+# build folders rewritten to fixed names inside the binary. The paths are the
+# official Rust image's CARGO_HOME and RUSTUP_HOME.
+ENV CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="--remap-path-prefix=/src=/build --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
 
 # Build dependencies first so source edits do not invalidate the dep cache.
 # The lockfile is copied so image builds are reproducible and match CI.
@@ -11,7 +21,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \
     printf 'fn main() {}\n' > src/main.rs && \
     printf '' > src/lib.rs && \
-    cargo build --release && \
+    cargo build --release --locked && \
     rm -f target/release/ebp && \
     rm -rf src
 # rm -f above: the stub binary is deleted after warming the dep cache, so if
@@ -27,7 +37,7 @@ COPY assets ./assets
 # Docker COPY preserves them, so the stub survived every VPS rebuild for 22h
 # (proven locally 2026-11-03; docs/KNOWN_ISSUES.md). Refreshing mtimes forces
 # the crate recompile; dependency artifacts stay cached.
-RUN find src -type f -exec touch {} + && cargo build --release
+RUN find src -type f -exec touch {} + && cargo build --release --locked
 
 # Smoke test: the dependency-cache step above builds a STUB binary (empty
 # main) into target/release/ebp. If the real build ever silently doesn't
@@ -37,7 +47,7 @@ RUN find src -type f -exec touch {} + && cargo build --release
 RUN timeout 10 ./target/release/ebp --help 2>&1 | grep -qi usage
 
 # ---- runtime stage ---------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -71,17 +81,17 @@ CMD ["serve"]
 # barkd itself (EBP_MANAGED_BARKD=true), so no token copying, .env editing or
 # terminal commands are needed during setup. barkd is the SAME checksum-pinned
 # release binary as docker/barkd.Dockerfile — keep the two pins identical.
-FROM debian:bookworm-slim AS managed
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS managed
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && case "$TARGETARCH" in \
-      amd64) BARK_ARCH=x86_64; BARK_SHA=e78bb35dbfb4c9b639a505e12e8cf3c3ab0a730c0fa4d42032b053a7b9db2a14 ;; \
-      arm64) BARK_ARCH=arm64; BARK_SHA=3575f6edf0c4091befd12eeff9d5fbb5958c3131e88c62611d6cfd8f9f5b0ebc ;; \
+      amd64) BARK_ARCH=x86_64; BARK_SHA=840d559de5a6b744bac0fedeea66e32d985e01c62763393f1e896e0c53dc1eb4 ;; \
+      arm64) BARK_ARCH=arm64; BARK_SHA=7dd4b94db8512cf021060c14828d916547326f93a625e78bfeb870ad3eadd344 ;; \
       *) echo "unsupported arch: $TARGETARCH" && exit 1 ;; \
     esac \
- && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.8.0/barkd-0.8.0-linux-${BARK_ARCH}" \
+ && curl -fsSL "https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0.9.0/barkd-0.9.0-linux-${BARK_ARCH}" \
       -o /usr/local/bin/barkd \
  && echo "${BARK_SHA}  /usr/local/bin/barkd" | sha256sum -c - \
  && chmod +x /usr/local/bin/barkd \

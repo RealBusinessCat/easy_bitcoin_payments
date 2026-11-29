@@ -19,7 +19,6 @@ pub struct NewInvoice {
     pub rate_source: Option<String>,
     pub rate_locked_at: Option<i64>,
     pub ark_address: String,
-    pub onchain_address: String,
     pub expires_at: i64,
     pub confs_required: i64,
     pub metadata_json: String,
@@ -27,13 +26,8 @@ pub struct NewInvoice {
 
 /// Status implied by the total amount received so far.
 pub fn status_after_payment(paid_total: i64, amount_due: i64) -> InvoiceStatus {
-    if paid_total > amount_due {
-        InvoiceStatus::Overpaid
-    } else if paid_total == amount_due {
-        InvoiceStatus::Paid
-    } else {
-        InvoiceStatus::Underpaid
-    }
+    // The rule itself is in `credit_rule`, where the prover checks it.
+    crate::credit_rule::status_after_payment(paid_total, amount_due).into()
 }
 
 /// Hard ceiling on a single invoice: 21M BTC in sats. Anything larger is
@@ -45,6 +39,34 @@ pub fn status_after_payment(paid_total: i64, amount_due: i64) -> InvoiceStatus {
 /// depends on the wallet's completion time, not on which watcher tick
 /// happened to run first.
 pub const LATE_PAYMENT_GRACE_SECS: i64 = 120;
+
+/// How long past `expires_at` an Ark or Lightning payment that covers the
+/// whole invoice still completes it. Measured on mainnet (drill series 2):
+/// the ASP honours a Lightning invoice for 3 hours however short the
+/// requested expiry, so a customer can truly pay long after the 20-minute
+/// countdown ends. The sats amount was fixed when the invoice was made, so
+/// the shop is paid in full; the cap bounds how long the exchange rate
+/// can drift. Part payments and on-chain payments are never revived.
+pub const LATE_FULL_PAYMENT_SECS: i64 = crate::credit_rule::LATE_FULL_PAYMENT_SECS;
+
+/// May a payment of `credited` sats seen at `detected_at` on `rail` still
+/// complete `invoice` after its deadline? Only a payment that brings the
+/// total to the full amount, on an instant rail, inside the late window.
+pub fn late_full_payment_ok(
+    invoice: &Invoice,
+    rail: &str,
+    credited: i64,
+    detected_at: i64,
+) -> bool {
+    crate::credit_rule::late_full_payment_ok(
+        invoice.expires_at,
+        invoice.paid_sats,
+        invoice.amount_sats,
+        rail == "onchain",
+        credited,
+        detected_at,
+    )
+}
 
 /// How long after its FIRST partial payment an underpaid invoice still
 /// accepts a top-up. Short on purpose: most payments are Lightning/Ark and
@@ -67,7 +89,72 @@ pub fn topup_window_closed(
     Ok(first.is_some_and(|f| detected_at > f + TOPUP_WINDOW_SECS))
 }
 
+/// When an invoice that has received a partial payment stops accepting a
+/// top-up: its first recorded payment + [`TOPUP_WINDOW_SECS`], and never past
+/// the invoice's own expiry. `None` while nothing has been paid yet.
+pub fn topup_closes_at(conn: &Connection, invoice: &Invoice) -> Result<Option<i64>, AppError> {
+    let first: Option<i64> = conn.query_row(
+        "SELECT MIN(detected_at) FROM payments WHERE invoice_id = ?1",
+        params![invoice.id],
+        |r| r.get(0),
+    )?;
+    Ok(first.map(|f| (f + TOPUP_WINDOW_SECS).min(invoice.expires_at)))
+}
+
 pub const MAX_INVOICE_SATS: i64 = 2_100_000_000_000_000;
+
+/// Most payment requests that may be open at once on one server (pending or
+/// underpaid, not yet past their expiry). Each open one holds a Lightning
+/// invoice and an address in the wallet, so a flood (a stolen shop key, a
+/// buggy plugin) must hit a wall. Far above what a small shop has open.
+pub const MAX_OPEN_INVOICES: i64 = 1_000;
+
+/// Most payment requests one shop may have open at once, so a flood from a single shop (or a
+/// stolen key for it) cannot use up the whole server's room and block the others.
+pub const MAX_OPEN_INVOICES_PER_STORE: i64 = 300;
+
+/// How many payment requests are open right now (see [`MAX_OPEN_INVOICES`]).
+pub fn count_open(conn: &Connection, now: i64) -> Result<i64, AppError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM invoices
+         WHERE status IN ('pending', 'underpaid') AND expires_at > ?1",
+        params![now],
+        |r| r.get(0),
+    )?)
+}
+
+/// How many payment requests one shop has open right now.
+pub fn count_open_for_store(conn: &Connection, store_id: &str, now: i64) -> Result<i64, AppError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM invoices
+         WHERE store_id = ?1 AND status IN ('pending', 'underpaid') AND expires_at > ?2",
+        params![store_id, now],
+        |r| r.get(0),
+    )?)
+}
+
+/// [`insert`], refused when `max_open` payment requests are already open on the server, or
+/// `max_open_per_store` on this shop. The counts and the insert run in one database call, so two
+/// requests can never both slip under a limit.
+pub fn insert_with_cap(
+    conn: &Connection,
+    new: &NewInvoice,
+    max_open: i64,
+    max_open_per_store: i64,
+) -> Result<Invoice, AppError> {
+    let now = now_unix();
+    if count_open_for_store(conn, &new.store_id, now)? >= max_open_per_store {
+        return Err(AppError::TooManyRequests(
+            "This shop has too many unpaid payment requests open right now. Please try again in a few minutes.".into(),
+        ));
+    }
+    if count_open(conn, now)? >= max_open {
+        return Err(AppError::TooManyRequests(
+            "Too many unpaid payment requests are open right now. Please try again in a few minutes.".into(),
+        ));
+    }
+    insert(conn, new)
+}
 
 pub fn insert(conn: &Connection, new: &NewInvoice) -> Result<Invoice, AppError> {
     if new.amount_sats <= 0 {
@@ -87,7 +174,7 @@ pub fn insert(conn: &Connection, new: &NewInvoice) -> Result<Invoice, AppError> 
             rate, rate_source, rate_locked_at, ark_address, onchain_address, expires_at,
             paid_at, paid_sats, confs_required, metadata_json, created_at
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, ?14, ?15, ?16
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, NULL, 0, ?13, ?14, ?15
          )",
         params![
             new.id,
@@ -101,7 +188,6 @@ pub fn insert(conn: &Connection, new: &NewInvoice) -> Result<Invoice, AppError> 
             new.rate_source,
             new.rate_locked_at,
             new.ark_address,
-            new.onchain_address,
             new.expires_at,
             new.confs_required,
             new.metadata_json,
@@ -147,8 +233,10 @@ pub fn list(
     status: Option<InvoiceStatus>,
     since: Option<i64>,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<Invoice>, AppError> {
     let limit = limit.clamp(1, 500);
+    let offset = offset.max(0);
 
     let mut sql = String::from("SELECT * FROM invoices WHERE store_id = ?1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(store_id.to_string())];
@@ -163,7 +251,12 @@ pub fn list(
     }
 
     args.push(Box::new(limit));
-    sql.push_str(&format!(" ORDER BY created_at DESC LIMIT ?{}", args.len()));
+    sql.push_str(&format!(
+        " ORDER BY created_at DESC, id LIMIT ?{}",
+        args.len()
+    ));
+    args.push(Box::new(offset));
+    sql.push_str(&format!(" OFFSET ?{}", args.len()));
 
     let mut stmt = conn.prepare(&sql)?;
     let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
@@ -174,6 +267,46 @@ pub fn list(
         invoices.push(row?);
     }
     Ok(invoices)
+}
+
+/// Every invoice of a store, oldest first, for the CSV export. Capped so a
+/// huge history cannot exhaust memory; the export says when it was cut.
+pub const EXPORT_MAX_ROWS: i64 = 100_000;
+
+pub fn export_all(conn: &Connection, store_id: &str) -> Result<Vec<Invoice>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT * FROM invoices WHERE store_id = ?1 ORDER BY created_at ASC, id LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![store_id, EXPORT_MAX_ROWS], row_to_invoice)?;
+    let mut invoices = Vec::new();
+    for row in rows {
+        invoices.push(row?);
+    }
+    Ok(invoices)
+}
+
+/// What the wallet received for each of this store's invoices, for the
+/// payments export: the sum of the wallet's own figures, or, for payments
+/// recorded before that figure was kept, what was credited.
+pub fn received_by_invoice(
+    conn: &Connection,
+    store_id: &str,
+) -> Result<std::collections::HashMap<String, i64>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.invoice_id, SUM(COALESCE(p.received_sats, p.amount_sats))
+         FROM payments p JOIN invoices i ON i.id = p.invoice_id
+         WHERE i.store_id = ?1
+         GROUP BY p.invoice_id",
+    )?;
+    let rows = stmt.query_map(params![store_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (id, sats) = row?;
+        out.insert(id, sats);
+    }
+    Ok(out)
 }
 
 /// Cancel a pending invoice. Returns `Conflict` if it is no longer cancellable.
@@ -228,7 +361,6 @@ pub fn expire_if_due(conn: &Connection, id: &str) -> Result<Option<Invoice>, App
         invoice.status,
         InvoiceStatus::Pending | InvoiceStatus::Underpaid
     ) && now_unix() >= invoice.expires_at
-        && !on_chain_hold(conn, &invoice.id)?
     {
         conn.execute(
             "UPDATE invoices SET status = ?1 WHERE id = ?2 AND status IN ('pending', 'underpaid')",
@@ -247,31 +379,19 @@ pub fn expire_if_due(conn: &Connection, id: &str) -> Result<Option<Invoice>, App
     Ok(Some(invoice))
 }
 
-/// SQL fragment: this invoice has an on-chain payment first seen by the
-/// deadline (plus skew grace) and is still inside the 24h hold window past
-/// `expires_at` (a replaced/never-confirming payment cannot hold it forever).
-const ONCHAIN_HOLD_SQL: &str = "EXISTS (SELECT 1 FROM onchain_seen s
-        WHERE s.invoice_id = invoices.id
-          AND s.first_seen_at <= invoices.expires_at + 120
-          AND ?1 < invoices.expires_at + 86400)";
-
 /// Expire every pending or underpaid invoice whose rate lock has lapsed.
 ///
 /// Returns the invoices flipped to `expired` by this call with their `status`
 /// field already updated, so the watcher can emit `invoice.expired` webhooks
 /// from them. Without this sweep, an invoice whose checkout page is never
 /// opened would stay `pending` in the database forever.
-///
-/// An invoice with an on-chain payment seen before the deadline is held open
-/// (up to 24h) while that payment waits for its confirmation.
 pub fn expire_due(conn: &mut Connection) -> Result<Vec<Invoice>, AppError> {
     let now = now_unix();
     let due: Vec<Invoice> = {
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare(
             "SELECT * FROM invoices
-                 WHERE status IN ('pending', 'underpaid') AND expires_at <= ?1
-                   AND NOT {ONCHAIN_HOLD_SQL}"
-        ))?;
+                 WHERE status IN ('pending', 'underpaid') AND expires_at <= ?1",
+        )?;
         let rows = stmt.query_map(params![now], row_to_invoice)?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
@@ -291,84 +411,30 @@ pub fn expire_due(conn: &mut Connection) -> Result<Vec<Invoice>, AppError> {
     Ok(expired)
 }
 
-/// Is this invoice being held open for a seen-but-unconfirmed on-chain payment?
-pub fn on_chain_hold(conn: &Connection, invoice_id: &str) -> Result<bool, AppError> {
-    let held: bool = conn.query_row(
-        &format!("SELECT {ONCHAIN_HOLD_SQL} FROM invoices WHERE id = ?2"),
-        params![now_unix(), invoice_id],
-        |r| r.get(0),
-    )?;
-    Ok(held)
-}
-
-/// Confirmation depth of the best-confirmed on-chain payment seen for an
-/// invoice, or `None` if none was seen. Drives the checkout's "waiting for
-/// confirmation" message.
-pub fn onchain_seen_depth(conn: &Connection, invoice_id: &str) -> Result<Option<i64>, AppError> {
-    conn.query_row(
-        "SELECT MAX(confirmations) FROM onchain_seen WHERE invoice_id = ?1",
-        params![invoice_id],
-        |r| r.get(0),
-    )
-    .map_err(Into::into)
-}
-
-/// On-chain addresses worth watching: open invoices, plus recently expired
-/// ones so a late confirmation is parked for the merchant instead of lost.
-pub fn onchain_watch_addresses(conn: &Connection) -> Result<Vec<String>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT onchain_address FROM invoices
-         WHERE onchain_address != ''
-           AND (status IN ('pending', 'underpaid')
-                OR (status = 'expired' AND expires_at > ?1))",
-    )?;
-    let rows = stmt.query_map(params![now_unix() - 30 * 86_400], |r| r.get(0))?;
-    Ok(rows.collect::<Result<Vec<String>, _>>()?)
-}
-
-/// Record an observed on-chain output for the invoice owning `address`.
-/// Returns the time it was FIRST seen, or `None` if no invoice owns it.
-pub fn note_onchain_seen(
+/// Invoices made in the last `window_secs` whose state a shop hears about
+/// (paid, overpaid, underpaid, expired), newest first, at most `limit`. The
+/// watcher queues each one's current event again every cycle; the queue
+/// ignores an event it already holds, so this only fills gaps: an event lost
+/// to a crash between saving a payment and queueing it, or an expiry noticed
+/// first by a page view.
+pub fn recently_finished(
     conn: &Connection,
-    o: &crate::wallet::OnchainObservation,
-) -> Result<Option<i64>, AppError> {
-    let Some(invoice_id) = conn
-        .query_row(
-            "SELECT id FROM invoices WHERE onchain_address = ?1
-             ORDER BY created_at DESC LIMIT 1",
-            params![o.address],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    conn.execute(
-        "INSERT INTO onchain_seen
-           (invoice_id, txid, vout, amount_sats, first_seen_at, confirmations)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(txid, vout) DO UPDATE SET confirmations = excluded.confirmations",
-        params![
-            invoice_id,
-            o.txid,
-            o.vout,
-            o.amount_sats,
-            now_unix(),
-            o.confirmations
-        ],
+    window_secs: i64,
+    limit: i64,
+) -> Result<Vec<Invoice>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT * FROM invoices
+             WHERE status IN ('paid', 'overpaid', 'underpaid', 'expired') AND created_at >= ?1
+             ORDER BY created_at DESC LIMIT ?2",
     )?;
-    let first: i64 = conn.query_row(
-        "SELECT first_seen_at FROM onchain_seen WHERE txid = ?1 AND vout = ?2",
-        params![o.txid, o.vout],
-        |r| r.get(0),
-    )?;
-    Ok(Some(first))
+    let rows = stmt.query_map(params![now_unix() - window_secs, limit], row_to_invoice)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Find the open invoice (pending, or underpaid — the caller enforces the
 /// top-up window) that a received payment belongs to, by address.
 ///
-/// Till-issued keys only: the Ark receive address, the on-chain fallback,
+/// Till-issued keys only: the Ark receive address,
 /// or — for LN receives, whose movements carry the BOLT11 in `received_on`
 /// (drill 2026-11-01: destination type "invoice") — the BOLT11 this server
 /// issued into `ln_invoices`. `sent_to` is never searched.
@@ -379,11 +445,36 @@ pub fn find_pending_by_address(
     conn.query_row(
         "SELECT * FROM invoices
          WHERE status IN ('pending', 'underpaid')
-           AND (ark_address = ?1 OR onchain_address = ?1
-                OR id = (SELECT invoice_id FROM ln_invoices
+           AND (ark_address = ?1
+                OR id = (SELECT invoice_id FROM ln_invoice_history
                          WHERE bolt11 = ?1 LIMIT 1))
          ORDER BY created_at DESC LIMIT 1",
         params![address],
+        row_to_invoice,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Like [`find_pending_by_address`], but an `expired` invoice inside the
+/// late-payment window ([`LATE_FULL_PAYMENT_SECS`] past its deadline at
+/// `detected_at`) is found too, so a full late payment can complete it.
+/// Open invoices win over expired ones. The caller still decides whether
+/// the payment qualifies ([`late_full_payment_ok`]).
+pub fn find_creditable_by_address(
+    conn: &Connection,
+    address: &str,
+    detected_at: i64,
+) -> Result<Option<Invoice>, AppError> {
+    conn.query_row(
+        "SELECT * FROM invoices
+         WHERE (status IN ('pending', 'underpaid')
+                OR (status = 'expired' AND ?2 <= expires_at + ?3))
+           AND (ark_address = ?1
+                OR id = (SELECT invoice_id FROM ln_invoice_history
+                         WHERE bolt11 = ?1 LIMIT 1))
+         ORDER BY (status = 'expired'), created_at DESC LIMIT 1",
+        params![address, detected_at, LATE_FULL_PAYMENT_SECS],
         row_to_invoice,
     )
     .optional()
@@ -404,7 +495,10 @@ pub fn ark_address_in_use(conn: &Connection, ark_address: &str) -> Result<bool, 
 }
 
 /// Newest still-open (`pending`, not past `expires_at`) invoice a store
-/// already created for `order_id`, if any.
+/// already created for `order_id`, if any. "Open" means still payable:
+/// `pending`, or `underpaid` (a part payment is in and the rest may still be
+/// topped up). Before, only `pending` counted, so a shop retry after a part
+/// payment made a second, full-price invoice for the same order.
 ///
 /// BETA-HARDENING: backs create-invoice idempotency. Shop plugins retry on
 /// timeouts and double-click "Pay"; without this every retry minted a fresh
@@ -416,11 +510,17 @@ pub fn find_open_by_order_id(
     order_id: &str,
 ) -> Result<Option<Invoice>, AppError> {
     conn.query_row(
+        // A part-paid invoice is handed back only while it still accepts a
+        // top-up (15 minutes from its first payment). After that a retry gets a
+        // fresh invoice, and the part payment stays visible as underpaid.
         "SELECT * FROM invoices
-         WHERE store_id = ?1 AND order_id = ?2
-           AND status = 'pending' AND expires_at > ?3
+         WHERE store_id = ?1 AND order_id = ?2 AND expires_at > ?3
+           AND (status = 'pending'
+                OR (status = 'underpaid'
+                    AND COALESCE((SELECT MIN(detected_at) FROM payments
+                                  WHERE invoice_id = invoices.id), ?3) + ?4 > ?3))
          ORDER BY created_at DESC LIMIT 1",
-        params![store_id, order_id, now_unix()],
+        params![store_id, order_id, now_unix(), TOPUP_WINDOW_SECS],
         row_to_invoice,
     )
     .optional()
@@ -436,7 +536,8 @@ pub struct UnmatchedInput<'a> {
     pub vtxo_id: Option<&'a str>,
     pub txid: Option<&'a str>,
     pub detected_at: i64,
-    /// Force a specific `reason` (e.g. `onchain_rail_disabled`); `None`
+    /// Force a specific `reason` (e.g. `onchain_rail_disabled`, used for money that
+    /// still arrives on-chain); `None`
     /// derives `invoice_expired` / `invoice_closed` from the invoice status.
     pub reason_override: Option<&'a str>,
 }
@@ -448,8 +549,12 @@ pub struct UnmatchedInput<'a> {
 /// BETA-HARDENING (P0): such payments used to be dropped with a debug log,
 /// leaving funds in the till with no record. This writes an audit row in
 /// `unmatched_payments` for the merchant to reconcile (refund / re-credit).
-/// Addresses that match NO invoice (e.g. the merchant funding the exit
-/// reserve) are deliberately not recorded. Idempotent: the unique
+/// Money at an address that matches NO payment request is recorded too, with
+/// no invoice: reason `exit_fees` (already marked handled) when the address
+/// is the one shown for the emergency withdrawal's fee money, otherwise
+/// `unknown_address` ("Money from elsewhere" under Alerts), so the owner can
+/// always tell where money on the server came from. Such an entry needs a
+/// VTXO id or txid (the unique guard), or it is not recorded. Idempotent: the unique
 /// vtxo/txid indexes make re-delivery a no-op. Returns true if a NEW row
 /// was written (callers may warn loudly once).
 pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<bool, AppError> {
@@ -481,18 +586,21 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
     let found: Option<(String, String)> = conn
         .query_row(
             "SELECT id, status FROM invoices
-             WHERE ark_address = ?1 OR onchain_address = ?1
-                OR id = (SELECT invoice_id FROM ln_invoices WHERE bolt11 = ?1 LIMIT 1)
+             WHERE ark_address = ?1
+                -- Old invoices kept the on-chain address they were given before
+                -- EBP stopped taking on-chain payments; newer ones hold ''.
+                OR (onchain_address != '' AND onchain_address = ?1)
+                OR id = (SELECT invoice_id FROM ln_invoice_history WHERE bolt11 = ?1 LIMIT 1)
              ORDER BY created_at DESC LIMIT 1",
             params![address],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     let Some((invoice_id, status)) = found else {
-        return Ok(false);
+        return record_unexplained(conn, input);
     };
-    // `reason_override` lets the watcher park payments that arrive on a rail
-    // that is switched off (e.g. `onchain_rail_disabled`) even though the
+    // `reason_override` lets the watcher park payments that arrive on a way
+    // EBP does not accept (e.g. `onchain_rail_disabled`) even though the
     // invoice itself is still pending.
     let reason = match reason_override {
         Some(reason) => reason,
@@ -519,6 +627,84 @@ pub fn record_unmatched(conn: &Connection, input: &UnmatchedInput) -> Result<boo
     Ok(changed > 0)
 }
 
+/// Money at an address that belongs to no payment request.
+fn record_unexplained(conn: &Connection, input: &UnmatchedInput) -> Result<bool, AppError> {
+    if input.vtxo_id.is_none() && input.txid.is_none() {
+        tracing::warn!(
+            "money at an address of no payment request has no VTXO id or txid; not recorded"
+        );
+        return Ok(false);
+    }
+    let purpose: Option<String> = conn
+        .query_row(
+            "SELECT purpose FROM own_addresses WHERE address = ?1",
+            params![input.address],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let (reason, resolved_at) = match purpose.as_deref() {
+        Some("exit_fees") => ("exit_fees", Some(now_unix())),
+        _ => ("unknown_address", None),
+    };
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO unmatched_payments
+            (id, address, invoice_id, rail, amount_sats, vtxo_id, txid, reason, detected_at,
+             created_at, resolved_at)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            crate::util::new_id("unm"),
+            input.address,
+            input.rail,
+            input.amount_sats,
+            input.vtxo_id,
+            input.txid,
+            reason,
+            input.detected_at,
+            now_unix(),
+            resolved_at
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Remember an address of this server handed out for `purpose` (see
+/// `own_addresses`), so money that arrives there is named under Alerts.
+pub fn remember_own_address(
+    conn: &Connection,
+    address: &str,
+    purpose: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO own_addresses (address, purpose, created_at) VALUES (?1, ?2, ?3)",
+        params![address, purpose, now_unix()],
+    )?;
+    Ok(())
+}
+
+/// Does the database already hold this wallet entry, either credited
+/// (`payments`) or parked (`unmatched_payments`)? Matched by VTXO id or txid.
+/// The watcher uses this to stop re-reading history it has fully handled.
+pub fn already_recorded(
+    conn: &Connection,
+    vtxo_id: Option<&str>,
+    txid: Option<&str>,
+) -> Result<bool, AppError> {
+    if vtxo_id.is_none() && txid.is_none() {
+        return Ok(false);
+    }
+    let held: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM payments
+                       WHERE (?1 IS NOT NULL AND vtxo_id = ?1)
+                          OR (?2 IS NOT NULL AND txid = ?2))
+             OR EXISTS(SELECT 1 FROM unmatched_payments
+                       WHERE (?1 IS NOT NULL AND vtxo_id = ?1)
+                          OR (?2 IS NOT NULL AND txid = ?2))",
+        params![vtxo_id, txid],
+        |row| row.get(0),
+    )?;
+    Ok(held)
+}
+
 /// Store the Lightning invoice issued for a checkout invoice (Phase 1).
 pub fn set_lightning_invoice(
     conn: &Connection,
@@ -533,6 +719,13 @@ pub fn set_lightning_invoice(
             bolt11 = excluded.bolt11,
             identifier = excluded.identifier",
         params![invoice_id, bolt11, identifier, now_unix()],
+    )?;
+    // Kept for good: a payment to this Lightning invoice after a fresh one
+    // replaced it must still find its payment request.
+    conn.execute(
+        "INSERT OR IGNORE INTO ln_invoice_history (bolt11, invoice_id, created_at)
+         VALUES (?1, ?2, ?3)",
+        params![bolt11, invoice_id, now_unix()],
     )?;
     Ok(())
 }
@@ -589,7 +782,11 @@ mod test_mode_tests {
 pub struct ObservedPayment {
     pub invoice_id: String,
     pub rail: String,
+    /// What is credited to the order.
     pub amount_sats: i64,
+    /// What the wallet reported receiving, when that is known. It can differ
+    /// from `amount_sats` by a few sats on Lightning (see the watcher).
+    pub received_sats: Option<i64>,
     pub vtxo_id: Option<String>,
     pub txid: Option<String>,
     pub detected_at: i64,
@@ -609,6 +806,7 @@ pub fn record_payment(
         invoice_id,
         rail,
         amount_sats,
+        received_sats,
         vtxo_id,
         txid,
         detected_at,
@@ -636,21 +834,47 @@ pub fn record_payment(
         return Ok(None);
     };
 
-    if !matches!(
-        current.status,
-        InvoiceStatus::Pending | InvoiceStatus::Underpaid
-    ) {
+    // A payment already written down under Alerts (for example a top-up that
+    // came after its window closed) is never also counted on the order: that
+    // would be the same money in two places. The mirror of the check in
+    // `record_unmatched`.
+    let parked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM unmatched_payments
+                       WHERE (?1 IS NOT NULL AND vtxo_id = ?1)
+                          OR (?2 IS NOT NULL AND txid = ?2))",
+        params![vtxo_id, txid],
+        |r| r.get(0),
+    )?;
+    if parked {
         return Ok(None);
     }
 
+    // An expired invoice is revived only by a full Ark/Lightning payment
+    // inside the late window; anything else on it stays parked by the watcher.
+    // The decision itself is `credit_rule::admit`, checked for every input by the prover.
+    let revived = match crate::credit_rule::admit(
+        current.status.into(),
+        current.amount_sats,
+        current.paid_sats,
+        current.expires_at,
+        rail.as_str() == "onchain",
+        amount_sats,
+        detected_at,
+    ) {
+        crate::credit_rule::Admit::No => return Ok(None),
+        crate::credit_rule::Admit::Open => false,
+        crate::credit_rule::Admit::Late => true,
+    };
+
     let insert = tx.execute(
-        "INSERT INTO payments (id, invoice_id, rail, amount_sats, vtxo_id, txid, detected_at, confirmed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO payments (id, invoice_id, rail, amount_sats, received_sats, vtxo_id, txid, detected_at, confirmed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             new_id("pay"),
             invoice_id,
             rail,
             amount_sats,
+            received_sats,
             vtxo_id,
             txid,
             detected_at,
@@ -666,18 +890,28 @@ pub fn record_payment(
         return Err(err.into());
     }
 
-    let paid_total = current
-        .paid_sats
-        .checked_add(amount_sats)
-        .ok_or_else(|| AppError::BadRequest("payment amount overflows the invoice total".into()))?;
-    let next = status_after_payment(paid_total, current.amount_sats);
-
-    if !current.status.can_transition_to(next) {
-        return Err(AppError::Conflict(format!(
-            "illegal invoice transition {} -> {}",
-            current.status, next
-        )));
-    }
+    let (paid_total, next) = match crate::credit_rule::apply(
+        current.status.into(),
+        current.paid_sats,
+        current.amount_sats,
+        amount_sats,
+    ) {
+        crate::credit_rule::Applied::Done { paid_total, next } => {
+            (paid_total, InvoiceStatus::from(next))
+        }
+        crate::credit_rule::Applied::Overflow => {
+            return Err(AppError::BadRequest(
+                "payment amount overflows the invoice total".into(),
+            ))
+        }
+        crate::credit_rule::Applied::Illegal(next) => {
+            return Err(AppError::Conflict(format!(
+                "illegal invoice transition {} -> {}",
+                current.status,
+                InvoiceStatus::from(next)
+            )))
+        }
+    };
 
     let paid_at = next.is_settled().then(now_unix);
 
@@ -695,9 +929,16 @@ pub fn record_payment(
     )?;
     if changed == 0 {
         // Raced with a concurrent transition (possible once Db ever swaps
-        // its single Mutex connection for a pool). Treat as a no-op: the
-        // payment row is already durably recorded above.
-        return Ok(None);
+        // its single Mutex connection for a pool). The payment row inserted
+        // above is NOT saved: returning here drops the transaction, which
+        // rolls it back. So this must be an error, never "nothing to do":
+        // the watcher stops this tick and looks at the payment again on the
+        // next one, when the invoice's new state is read. (Before, this
+        // returned `Ok(None)` under a comment claiming the row was safe, which
+        // would have lost the payment from the books.)
+        return Err(AppError::Unavailable(
+            "the invoice changed while a payment was being recorded; the payment is looked at again shortly".into(),
+        ));
     }
 
     let updated = tx.query_row(
@@ -705,6 +946,15 @@ pub fn record_payment(
         params![invoice_id],
         row_to_invoice,
     )?;
+
+    if revived {
+        crate::audit::record(
+            &tx,
+            &updated.store_id,
+            "invoice.paid_late",
+            Some(invoice_id),
+        )?;
+    }
 
     tx.commit()?;
 
@@ -719,7 +969,7 @@ fn is_unique_violation(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn row_to_invoice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Invoice> {
+pub(crate) fn row_to_invoice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Invoice> {
     let status_raw: String = row.get("status")?;
     let status = InvoiceStatus::from_str(&status_raw).map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -744,7 +994,6 @@ fn row_to_invoice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Invoice> {
         rate_source: row.get("rate_source")?,
         rate_locked_at: row.get("rate_locked_at")?,
         ark_address: row.get("ark_address")?,
-        onchain_address: row.get("onchain_address")?,
         expires_at: row.get("expires_at")?,
         paid_at: row.get("paid_at")?,
         paid_sats: row.get("paid_sats")?,
@@ -769,6 +1018,7 @@ mod tests {
             invoice_id: invoice_id.to_string(),
             rail: rail.to_string(),
             amount_sats,
+            received_sats: None,
             vtxo_id: vtxo_id.map(str::to_string),
             txid: None,
             detected_at: now_unix(),
@@ -800,11 +1050,72 @@ mod tests {
             rate_source: Some("static(config)".to_string()),
             rate_locked_at: Some(now_unix()),
             ark_address: format!("ark1q{id}"),
-            onchain_address: format!("bc1q{id}"),
             expires_at: now_unix() + 1200,
             confs_required: 1,
             metadata_json: "{}".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_payment_written_down_under_alerts_is_never_also_counted() {
+        let (db, store_id) = setup().await;
+        db.call(move |conn| {
+            insert(conn, &new_invoice(&store_id, "inv_p", 1000))?;
+            conn.execute(
+                "INSERT INTO unmatched_payments (id, address, invoice_id, rail, amount_sats, vtxo_id, reason, detected_at, created_at)
+                 VALUES ('u_p', 'ark1qinv_p', 'inv_p', 'ark', 1000, 'v_parked', 'topup_window_closed', 1, 1)",
+                [],
+            )?;
+            assert!(record_payment(conn, &obs("inv_p", "ark", 1000, Some("v_parked")))?.is_none());
+            let inv = get(conn, &store_id, "inv_p")?.unwrap();
+            assert_eq!((inv.status, inv.paid_sats), (InvoiceStatus::Pending, 0));
+            // A different payment still counts.
+            assert!(record_payment(conn, &obs("inv_p", "ark", 1000, Some("v_new")))?.is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_whole_money_supply_is_the_largest_invoice() {
+        // Found by mutation testing (26 November 2026).
+        let (db, store_id) = setup().await;
+        db.call(move |conn| {
+            assert!(insert(conn, &new_invoice(&store_id, "inv_max", MAX_INVOICE_SATS)).is_ok());
+            assert!(insert(
+                conn,
+                &new_invoice(&store_id, "inv_over", MAX_INVOICE_SATS + 1)
+            )
+            .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_expiry_sweep_returns_what_it_expired() {
+        // The watcher sends "invoice.expired" for exactly these.
+        let (db, store_id) = setup().await;
+        db.call(move |conn| {
+            let mut due = new_invoice(&store_id, "inv_due", 1000);
+            due.expires_at = now_unix() - 5;
+            insert(conn, &due)?;
+            let mut later = new_invoice(&store_id, "inv_later", 1000);
+            later.ark_address = "ark1qinv_later".into();
+            insert(conn, &later)?;
+            let out = expire_due(conn)?;
+            assert_eq!(
+                out.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+                vec!["inv_due"]
+            );
+            assert_eq!(out[0].status, InvoiceStatus::Expired);
+            assert!(expire_due(conn)?.is_empty(), "nothing twice");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -905,6 +1216,46 @@ mod tests {
         assert!(invoice.paid_at.is_some());
     }
 
+    /// The payments export reports what the wallet received, which can differ
+    /// from what was credited to the order by a few sats on Lightning. Older
+    /// payments (no figure kept) fall back to what was credited.
+    #[tokio::test]
+    async fn the_amount_the_wallet_received_is_kept_next_to_what_was_credited() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        let sid2 = store_id.clone();
+        db.call(move |conn| {
+            insert(conn, &new_invoice(&sid, "inv_ln", 1000))?;
+            insert(conn, &new_invoice(&sid2, "inv_old", 500))
+        })
+        .await
+        .unwrap();
+
+        // Lightning: 1,000 credited to the order, 996 actually received.
+        let mut lightning = obs("inv_ln", "lightning", 1000, Some("vtxo_ln"));
+        lightning.received_sats = Some(996);
+        let (invoice, _) = db
+            .call(move |conn| record_payment(conn, &lightning))
+            .await
+            .unwrap()
+            .expect("payment applied");
+        assert_eq!(invoice.paid_sats, 1000, "the order is paid in full");
+
+        // A payment recorded without the wallet's figure.
+        db.call(|conn| record_payment(conn, &obs("inv_old", "ark", 500, Some("vtxo_old"))))
+            .await
+            .unwrap()
+            .expect("payment applied");
+
+        let received = db
+            .call(move |conn| received_by_invoice(conn, &store_id))
+            .await
+            .unwrap();
+        assert_eq!(received.get("inv_ln"), Some(&996));
+        assert_eq!(received.get("inv_old"), Some(&500));
+        assert_eq!(received.get("nothing"), None);
+    }
+
     #[tokio::test]
     async fn overpayment_is_marked_overpaid() {
         let (db, store_id) = setup().await;
@@ -921,6 +1272,170 @@ mod tests {
 
         assert_eq!(status, InvoiceStatus::Overpaid);
         assert_eq!(invoice.paid_sats, 1500);
+    }
+
+    #[tokio::test]
+    async fn a_lost_race_is_an_error_and_the_payment_is_recorded_on_the_retry() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        db.call(move |conn| insert(conn, &new_invoice(&sid, "inv_1", 1000)))
+            .await
+            .unwrap();
+        // Make the invoice update change nothing, as a lost race would.
+        db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_update BEFORE UPDATE ON invoices BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let err = db
+            .call(|conn| record_payment(conn, &obs("inv_1", "ark", 1000, Some("vtxo_1"))))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Unavailable(_)), "{err:?}");
+        let rows: i64 = db
+            .call(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM payments", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "the half-done payment must not be left behind");
+
+        // The race is over: the same payment, seen again, is recorded.
+        db.call(|conn| {
+            conn.execute_batch("DROP TRIGGER no_update;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (invoice, status) = db
+            .call(|conn| record_payment(conn, &obs("inv_1", "ark", 1000, Some("vtxo_1"))))
+            .await
+            .unwrap()
+            .expect("payment applied on the retry");
+        assert_eq!(status, InvoiceStatus::Paid);
+        assert_eq!(invoice.paid_sats, 1000);
+    }
+
+    #[tokio::test]
+    async fn an_underpaid_invoice_is_still_the_open_one_for_its_order() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        let mut one = new_invoice(&sid, "inv_1", 1000);
+        one.order_id = Some("wc-5".to_string());
+        db.call(move |conn| insert(conn, &one)).await.unwrap();
+        db.call(|conn| record_payment(conn, &obs("inv_1", "ark", 400, Some("vtxo_1"))))
+            .await
+            .unwrap();
+        let sid = store_id.clone();
+        let found = db
+            .call(move |conn| find_open_by_order_id(conn, &sid, "wc-5"))
+            .await
+            .unwrap()
+            .expect("the part-paid invoice is found");
+        assert_eq!(found.id, "inv_1");
+        assert_eq!(found.status, InvoiceStatus::Underpaid);
+        // Once it is paid in full it is no longer "open".
+        db.call(|conn| record_payment(conn, &obs("inv_1", "ark", 600, Some("vtxo_2"))))
+            .await
+            .unwrap();
+        let none = db
+            .call(move |conn| find_open_by_order_id(conn, &store_id, "wc-5"))
+            .await
+            .unwrap();
+        assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_part_paid_invoice_is_handed_back_only_while_it_still_accepts_a_top_up() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        let mut one = new_invoice(&sid, "inv_1", 1000);
+        one.order_id = Some("wc-7".to_string());
+        db.call(move |conn| insert(conn, &one)).await.unwrap();
+        db.call(|conn| record_payment(conn, &obs("inv_1", "ark", 400, Some("vtxo_1"))))
+            .await
+            .unwrap();
+        let find = |db: Db, sid: String| async move {
+            db.call(move |conn| find_open_by_order_id(conn, &sid, "wc-7"))
+                .await
+                .unwrap()
+        };
+        // Inside the window: handed back.
+        assert!(find(db.clone(), store_id.clone()).await.is_some());
+        // The first payment is now older than the top-up window (the invoice
+        // itself has not expired yet): a retry must not get it back.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE payments SET detected_at = ?1 WHERE invoice_id = 'inv_1'",
+                [now_unix() - TOPUP_WINDOW_SECS - 60],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(find(db.clone(), store_id.clone()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_open_invoice_cap_counts_pending_and_underpaid_and_refuses_the_next() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        db.call(move |conn| {
+            insert_with_cap(conn, &new_invoice(&sid, "inv_1", 1000), 2, 100)?;
+            insert_with_cap(conn, &new_invoice(&sid, "inv_2", 1000), 2, 100)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // One of the two becomes underpaid: still open, still counted.
+        db.call(|conn| record_payment(conn, &obs("inv_1", "ark", 400, Some("vtxo_1"))))
+            .await
+            .unwrap();
+        let sid = store_id.clone();
+        let err = db
+            .call(move |conn| insert_with_cap(conn, &new_invoice(&sid, "inv_3", 1000), 2, 100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::TooManyRequests(_)), "{err:?}");
+        // Paying one in full frees a place.
+        db.call(|conn| record_payment(conn, &obs("inv_2", "ark", 1000, Some("vtxo_2"))))
+            .await
+            .unwrap();
+        db.call(move |conn| insert_with_cap(conn, &new_invoice(&store_id, "inv_3", 1000), 2, 100))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_shop_hitting_its_own_cap_does_not_block_another_shop() {
+        let (db, store_id) = setup().await;
+        let other_id = db
+            .call(|conn| Ok(store::create(conn, "Other Shop", None)?.0.id))
+            .await
+            .unwrap();
+        let (a, b) = (store_id.clone(), other_id.clone());
+        db.call(move |conn| {
+            insert_with_cap(conn, &new_invoice(&a, "inv_a1", 1000), 100, 2)?;
+            insert_with_cap(conn, &new_invoice(&a, "inv_a2", 1000), 100, 2)?;
+            // The third for the same shop is refused with the shop-specific message...
+            let err = insert_with_cap(conn, &new_invoice(&a, "inv_a3", 1000), 100, 2).unwrap_err();
+            assert!(
+                matches!(&err, AppError::TooManyRequests(m) if m.contains("This shop")),
+                "{err:?}"
+            );
+            // ...while the other shop still has room.
+            insert_with_cap(conn, &new_invoice(&b, "inv_b1", 1000), 100, 2)?;
+            // The server-wide limit still applies on top.
+            let err = insert_with_cap(conn, &new_invoice(&b, "inv_b2", 1000), 3, 2).unwrap_err();
+            assert!(
+                matches!(&err, AppError::TooManyRequests(m) if m.starts_with("Too many")),
+                "{err:?}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -997,6 +1512,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn topup_closes_at_is_none_until_paid_then_first_payment_plus_window() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        let inv = db
+            .call(move |conn| insert(conn, &new_invoice(&sid, "inv_1", 1000)))
+            .await
+            .unwrap();
+        let i2 = inv.clone();
+        assert_eq!(
+            db.call(move |conn| topup_closes_at(conn, &i2))
+                .await
+                .unwrap(),
+            None
+        );
+        let first = obs("inv_1", "ark", 400, Some("vtxo_1"));
+        let at = first.detected_at;
+        db.call(move |conn| record_payment(conn, &first))
+            .await
+            .unwrap();
+        let got = db
+            .call(move |conn| topup_closes_at(conn, &inv))
+            .await
+            .unwrap()
+            .unwrap();
+        // The window is the first payment + 15 minutes, but never past expiry.
+        assert!(got <= at + TOPUP_WINDOW_SECS);
+        assert!(got > at);
+    }
+
+    #[tokio::test]
     async fn duplicate_vtxo_is_ignored() {
         let (db, store_id) = setup().await;
         let sid = store_id.clone();
@@ -1056,7 +1601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_pending_by_address_matches_both_rails() {
+    async fn find_pending_by_address_matches_ark_only_and_never_an_empty_address() {
         let (db, store_id) = setup().await;
         let sid = store_id.clone();
         db.call(move |conn| insert(conn, &new_invoice(&sid, "inv_1", 1000)))
@@ -1069,11 +1614,19 @@ mod tests {
             .unwrap();
         assert_eq!(by_ark.map(|i| i.id), Some("inv_1".to_string()));
 
+        // On-chain addresses are no longer a way to pay, so nothing matches one.
         let by_chain = db
             .call(|conn| find_pending_by_address(conn, "bc1qinv_1"))
             .await
             .unwrap();
-        assert_eq!(by_chain.map(|i| i.id), Some("inv_1".to_string()));
+        assert!(by_chain.is_none());
+
+        // Invoices store an empty on-chain address now; "" must never match an order.
+        let by_empty = db
+            .call(|conn| find_pending_by_address(conn, ""))
+            .await
+            .unwrap();
+        assert!(by_empty.is_none());
 
         let missing = db
             .call(|conn| find_pending_by_address(conn, "ark1qunknown"))
@@ -1167,7 +1720,7 @@ mod tests {
             .unwrap();
         assert!(!again, "re-delivery must not duplicate the row");
 
-        // Addresses that belong to no invoice are not recorded.
+        // Money at an address of no invoice is recorded once, with no invoice.
         let unknown = db
             .call(|conn| {
                 record_unmatched(
@@ -1185,7 +1738,55 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!unknown);
+        assert!(unknown, "money from elsewhere is written down");
+        let (inv, reason, handled) = db
+            .call(|conn| {
+                Ok(conn.query_row(
+                    "SELECT invoice_id, reason, resolved_at IS NOT NULL FROM unmatched_payments
+                      WHERE address = 'ark1qnobody'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (inv, reason.as_str(), handled),
+            (None, "unknown_address", false)
+        );
+        // The emergency fee address is named, and needs nothing from the owner.
+        let fees = db
+            .call(|conn| {
+                remember_own_address(conn, "bc1qfees", "exit_fees")?;
+                let input = |txid| UnmatchedInput {
+                    address: "bc1qfees",
+                    rail: "onchain",
+                    amount_sats: 6000,
+                    vtxo_id: None,
+                    txid,
+                    detected_at: 6,
+                    reason_override: None,
+                };
+                let first = record_unmatched(conn, &input(Some("tx_fee")))?;
+                let again = record_unmatched(conn, &input(Some("tx_fee")))?;
+                // No dedupe key: not written (it would repeat every check).
+                let keyless = record_unmatched(conn, &input(None))?;
+                let row: (String, bool) = conn.query_row(
+                    "SELECT reason, resolved_at IS NOT NULL FROM unmatched_payments WHERE txid = 'tx_fee'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((first, again, keyless, row))
+            })
+            .await
+            .unwrap();
+        assert_eq!(fees, (true, false, false, ("exit_fees".to_string(), true)));
     }
 
     #[tokio::test]
@@ -1246,10 +1847,55 @@ mod tests {
         .unwrap();
 
         let pending = db
-            .call(move |conn| list(conn, &store_id, Some(InvoiceStatus::Pending), None, 50))
+            .call(move |conn| list(conn, &store_id, Some(InvoiceStatus::Pending), None, 50, 0))
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, "inv_1");
+    }
+
+    #[tokio::test]
+    async fn list_pages_without_gaps_or_repeats_and_export_has_everything() {
+        let (db, store_id) = setup().await;
+        let sid = store_id.clone();
+        db.call(move |conn| {
+            for i in 0..25 {
+                insert(conn, &new_invoice(&sid, &format!("inv_{i:02}"), 1000 + i))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let sid = store_id.clone();
+        let (p1, p2, p3, p4, all) = db
+            .call(move |conn| {
+                Ok((
+                    list(conn, &sid, None, None, 10, 0)?,
+                    list(conn, &sid, None, None, 10, 10)?,
+                    list(conn, &sid, None, None, 10, 20)?,
+                    list(conn, &sid, None, None, 10, 30)?,
+                    export_all(conn, &sid)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!((p1.len(), p2.len(), p3.len(), p4.len()), (10, 10, 5, 0));
+        let mut ids: Vec<String> = p1
+            .iter()
+            .chain(&p2)
+            .chain(&p3)
+            .map(|i| i.id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 25, "no row repeated or missed across pages");
+        assert_eq!(all.len(), 25);
+        // A negative offset is treated as the first page.
+        let sid = store_id.clone();
+        let neg = db
+            .call(move |conn| list(conn, &sid, None, None, 10, -5))
+            .await
+            .unwrap();
+        assert_eq!(neg.len(), 10);
     }
 }

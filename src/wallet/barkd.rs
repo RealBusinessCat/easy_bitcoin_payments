@@ -64,8 +64,8 @@ use crate::error::AppError;
 use crate::models::Rail;
 
 use super::{
-    AspStatus, LightningInvoice, OnchainObservation, ReceiveAddresses, WalletAdapter, WalletError,
-    WalletHealth, WalletPayment, WalletVtxo,
+    AspStatus, LightningInvoice, ReceiveAddresses, WalletAdapter, WalletError, WalletHealth,
+    WalletPayment, WalletVtxo,
 };
 
 // ---------------------------------------------------------------------------
@@ -80,7 +80,8 @@ use super::{
 const PATH_CREATE_WALLET: &str = "/wallet/create";
 /// Fresh Ark receive address. POST.
 const PATH_ADDRESS_NEXT: &str = "/wallet/addresses/next";
-/// Fresh on-chain receive address. POST.
+/// Fresh on-chain address, used only to show where to send emergency-exit fee
+/// money (EBP never gives it to a customer). POST.
 const PATH_ONCHAIN_ADDRESS_NEXT: &str = "/onchain/addresses/next";
 /// On-chain and off-chain balances. GET. VERIFIED (barkd 0.8.0, signet,
 /// live wizard VERIFY pass) empty-wallet shape: `{"spendable_sat": 0,
@@ -92,27 +93,55 @@ const PATH_ONCHAIN_ADDRESS_NEXT: &str = "/onchain/addresses/next";
 const PATH_BALANCE: &str = "/wallet/balance";
 /// Confirmed on-chain balance — the emergency-exit reserve. GET.
 const PATH_ONCHAIN_BALANCE: &str = "/onchain/balance";
-// Pinned OpenAPI: GET /fees/onchain -> {fast,regular,slow}_sat_per_vb.
+/// On-chain fee rates ({fast,regular,slow}_sat_per_vb). GET.
 const PATH_FEES_ONCHAIN: &str = "/fees/onchain";
 /// VTXO list with per-VTXO expiry. GET. VERIFIED (same pass) empty
 /// shape: a bare JSON array `[]` — no wrapper object.
 const PATH_VTXOS: &str = "/wallet/vtxos";
 /// Cursored wallet history (the watcher's payment source). GET.
 const PATH_HISTORY: &str = "/history";
+/// Long-poll for wallet notifications (a movement created or updated). GET,
+/// optional `since` (the `last_pushed_at` of the previous answer). Used only to
+/// wake the payment watcher early; nothing is credited from it.
+const PATH_NOTIFICATIONS_WAIT: &str = "/notifications/wait";
+/// barkd holds a notifications request open until something happens; allow
+/// longer than the usual whole-request timeout for that one call.
+const NOTIFICATIONS_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Chain tip (height + timestamp) for expiry-height conversion. GET.
-const PATH_ONCHAIN_TRANSACTIONS: &str = "/onchain/transactions";
 const PATH_BITCOIN_TIP: &str = "/bitcoin/tip";
 /// Ark send (settlement sweep to a same-ASP destination). POST.
 const PATH_ARK_SEND: &str = "/wallet/send";
 /// Cooperative on-chain withdrawal of the whole Ark balance. POST.
 const PATH_OFFBOARD_ALL: &str = "/wallet/offboard/all";
 /// Offboard a chosen set of VTXOs (pinned OpenAPI OffboardVtxosRequest:
-/// required `vtxos`, optional `address`).
+/// required `vtxos`, optional `address`). POST.
 const PATH_OFFBOARD_VTXOS: &str = "/wallet/offboard/vtxos";
 /// Refresh every spendable VTXO in the next round. POST.
 const PATH_REFRESH_ALL: &str = "/wallet/refresh/all";
 /// Refresh specific VTXOs in the next round. POST.
 const PATH_REFRESH_VTXOS: &str = "/wallet/refresh/vtxos";
+/// Active round participations (coins registered for a refresh and the
+/// round they wait for), kept until the round confirms. Read-only. GET.
+const PATH_ROUNDS: &str = "/wallet/rounds";
+/// When the Ark server's next round starts (read-only, shown on Home). GET.
+const PATH_NEXT_ROUND: &str = "/wallet/next-round";
+/// Emergency-exit fee estimate (broadcast and claim legs). Read-only. GET.
+const PATH_EXITS_FEE: &str = "/exits/fee";
+/// Register every coin for an emergency (unilateral) exit. POST.
+const PATH_EXITS_START_ALL: &str = "/exits/start/all";
+/// Exits still progressing, with their state. GET.
+const PATH_EXITS_LIVE: &str = "/exits/status/live";
+/// Stop one coin's exit, allowed until its last transaction is broadcast. POST.
+const PATH_EXITS_CANCEL: &str = "/exits/cancel/{vtxo_id}";
+/// Claim every claimable exit output to one on-chain address. POST.
+const PATH_EXITS_CLAIM_ALL: &str = "/exits/claim/all";
+/// Sync the on-chain wallet with the chain. POST.
+const PATH_ONCHAIN_SYNC: &str = "/onchain/sync";
+/// Send the whole on-chain balance to one address. POST.
+const PATH_ONCHAIN_DRAIN: &str = "/onchain/drain";
+/// Send a chosen amount of the on-chain balance to one address; the fee comes
+/// on top, out of what stays (`{"destination", "amount_sat"}` in, `{"txid"}` out). POST.
+const PATH_ONCHAIN_SEND: &str = "/onchain/send";
 /// Lightning invoice via the ASP gateway. POST.
 const PATH_LN_INVOICE: &str = "/lightning/receives/invoice";
 /// Whether the wallet is connected to its ASP. GET.
@@ -120,7 +149,7 @@ const PATH_LN_INVOICE: &str = "/lightning/receives/invoice";
 /// is `{"connected": true}` — a bare boolean under `connected`, no
 /// wrapper object.
 const PATH_CONNECTED: &str = "/wallet/connected";
-/// The Ark server's terms (coin lifetime, refresh pricing). Read-only.
+/// The Ark server's terms (coin lifetime, refresh pricing). GET.
 const PATH_ARK_INFO: &str = "/wallet/ark-info";
 /// The wallet's recovery words. GET. VERIFIED (same pass): answers
 /// `{"mnemonic": "<12 words, space-separated>"}` — a single string
@@ -442,6 +471,9 @@ impl BarkdClient {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let excerpt: String = body.trim().chars().take(256).collect();
+        // barkd words amounts in BTC decimals ("0.00004000 BTC"); the
+        // merchant sees sats everywhere else, so translate before display.
+        let excerpt = btc_amounts_to_sats(&excerpt);
         let detail = if excerpt.is_empty() {
             format!("HTTP {status}")
         } else {
@@ -523,7 +555,9 @@ impl BarkdClient {
         })
     }
 
-    /// Fresh on-chain receive address.
+    /// A fresh on-chain address of the server wallet, for the emergency exit's
+    /// fee money only (the merchant sends it from their own wallet). Never
+    /// shown to a customer: EBP takes no on-chain payments.
     // Shape pinned by docs/barkd-openapi.json (CI-checked); live-confirm in the signet drill.
     pub async fn onchain_address(&self) -> Result<String, WalletError> {
         let v: Json = self
@@ -536,14 +570,10 @@ impl BarkdClient {
         })
     }
 
-    /// Fresh receive pair for an invoice (Ark + on-chain fallback).
+    /// Fresh receive address for an invoice (Ark only: EBP takes no on-chain payments).
     pub async fn receive_addresses(&self) -> Result<ReceiveAddresses, WalletError> {
         let ark_address = self.ark_address().await?;
-        let onchain_address = self.onchain_address().await?;
-        Ok(ReceiveAddresses {
-            ark_address,
-            onchain_address,
-        })
+        Ok(ReceiveAddresses { ark_address })
     }
 
     // -- Balances / VTXOs ---------------------------------------------------
@@ -634,9 +664,16 @@ impl BarkdClient {
                 .map(str::to_string);
             // barkd 0.8.0 names the amount `amount_sat`; the serde alias on
             // Vtxo.amount_sats covers it — no manual injection needed.
-            let vtxo = serde_json::from_value(item).map_err(|e| {
-                WalletError::Rejected(format!("unparseable vtxo entry: {e} (VERIFIED shape)"))
-            })?;
+            // One coin we cannot read must not stop the others from being
+            // renewed (that would let every coin run towards expiry). It is
+            // skipped loudly; it stays in the wallet, untouched.
+            let vtxo: Vtxo = match serde_json::from_value(item) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(error = %e, "a coin in the wallet's list could not be read; skipped (the others carry on)");
+                    continue;
+                }
+            };
             match state.as_deref() {
                 Some("spendable") => spendable.push(vtxo),
                 Some("spent") => {}      // history, not a live VTXO
@@ -701,57 +738,6 @@ impl BarkdClient {
         })
     }
 
-    /// Outputs paying any of `watch` (on-chain addresses), from
-    /// `GET /onchain/transactions` (WalletTxInfo: `txid`, raw `tx` hex,
-    /// `confirmation` = `{height, hash}` or null while in the mempool).
-    /// Confirmations = tip - height + 1. Fail closed: if the tip cannot be
-    /// read, nothing is reported rather than guessing a depth.
-    // VERIFY: live shape against signet (the pinned OpenAPI documents it).
-    pub async fn onchain_observations(
-        &self,
-        watch: &[String],
-    ) -> Result<Vec<super::OnchainObservation>, WalletError> {
-        let scripts: Vec<(&String, Vec<u8>)> = watch
-            .iter()
-            .filter_map(|a| crate::onchain::script_pubkey(a).map(|s| (a, s)))
-            .collect();
-        if scripts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let txs: Json = self.get(PATH_ONCHAIN_TRANSACTIONS).await?;
-        let tip = self.bitcoin_tip().await?.height;
-        let mut out = Vec::new();
-        for t in txs.as_array().map(Vec::as_slice).unwrap_or_default() {
-            let (Some(txid), Some(raw)) = (
-                t.get("txid").and_then(Json::as_str),
-                t.get("tx").and_then(Json::as_str),
-            ) else {
-                continue;
-            };
-            let Some(outputs) = crate::onchain::tx_outputs(raw) else {
-                continue;
-            };
-            let confirmations = t
-                .get("confirmation")
-                .and_then(|c| c.get("height"))
-                .and_then(Json::as_i64)
-                .map(|h| (tip - h + 1).max(0))
-                .unwrap_or(0);
-            for (vout, (amount, script)) in outputs.iter().enumerate() {
-                if let Some((addr, _)) = scripts.iter().find(|(_, s)| s == script) {
-                    out.push(super::OnchainObservation {
-                        address: (*addr).clone(),
-                        txid: txid.to_string(),
-                        vout: vout as u32,
-                        amount_sats: *amount as i64,
-                        confirmations,
-                    });
-                }
-            }
-        }
-        Ok(out)
-    }
-
     // -- Payment history ----------------------------------------------------
 
     /// The full wallet history (`GET /api/v1/history`, newest first).
@@ -764,6 +750,34 @@ impl BarkdClient {
     pub async fn history(&self) -> Result<HistoryPage, WalletError> {
         let v: Json = self.get(PATH_HISTORY).await?;
         parse_history_page(v)
+    }
+
+    /// Wait for wallet notifications (barkd long-poll). Returns how many arrived and
+    /// the `last_pushed_at` mark to pass as `since` next time. The notifications
+    /// themselves are not read: they only wake the watcher, which then reads the
+    /// history as always, so a strange or missing notification can delay a payment
+    /// by one timer interval at most and can never credit one.
+    pub async fn wait_notifications(
+        &self,
+        since: Option<&str>,
+    ) -> Result<(usize, Option<String>), WalletError> {
+        let mut req = self
+            .http
+            .get(self.url(PATH_NOTIFICATIONS_WAIT))
+            .timeout(NOTIFICATIONS_WAIT_TIMEOUT);
+        if let Some(s) = since {
+            req = req.query(&[("since", s)]);
+        }
+        let v: Json = self.send_json(req).await?;
+        let count = v
+            .get("notifications")
+            .and_then(Json::as_array)
+            .map_or(0, Vec::len);
+        let last = v
+            .get("last_pushed_at")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+        Ok((count, last))
     }
 
     /// All history entries. `_since` is accepted for the `WalletAdapter`
@@ -783,7 +797,14 @@ impl BarkdClient {
     pub async fn ark_send(&self, destination: &str, amount_sats: i64) -> Result<Json, WalletError> {
         // Shape pinned by docs/barkd-openapi.json for /wallet/send (checked in CI by scripts/check_barkd_contract.py); live-confirm in the signet drill; destination/amount_sats is our best-effort model.
         // Pinned OpenAPI SendRequest: `amount_sat` (NOT `amount_sats`).
-        let body = serde_json::json!({ "destination": destination, "amount_sat": amount_sats });
+        // `"method": "ark"` names the rail: with no method the wallet picks Ark, then Lightning,
+        // then on-chain (and from 0.8.1 pays a bare bitcoin address on-chain), so a refused Ark
+        // payment must never turn into a different rail with different fees.
+        let body = serde_json::json!({
+            "destination": destination,
+            "amount_sat": amount_sats,
+            "method": "ark",
+        });
         self.post(PATH_ARK_SEND, &body).await
     }
 
@@ -819,6 +840,104 @@ impl BarkdClient {
         // Pinned OpenAPI RefreshRequest: required `vtxos` (array of VTXO ids).
         let body = serde_json::json!({ "vtxos": vtxo_ids });
         self.post(PATH_REFRESH_VTXOS, &body).await
+    }
+
+    /// Round participations barkd is still working on (pinned OpenAPI
+    /// `PendingRoundInfo`: `state` plus `participation.inputs`, the coins
+    /// being refreshed). Entries are removed once the round confirms or
+    /// fails. Odd entries are skipped, never an error.
+    pub async fn round_participations(&self) -> Result<Vec<RoundParticipation>, WalletError> {
+        let v: Json = self.get(PATH_ROUNDS).await?;
+        Ok(parse_round_participations(&v))
+    }
+
+    /// When the Ark server's next round starts, as Unix seconds (`start_time`
+    /// on the pinned `NextRoundStart`). A renewal waits for this. Only shown
+    /// to the owner, so an odd answer is `None`, never an error.
+    pub async fn next_round_unix(&self) -> Result<Option<i64>, WalletError> {
+        let v: Json = self.get(PATH_NEXT_ROUND).await?;
+        Ok(parse_next_round(&v))
+    }
+
+    // -- Emergency exit (never automatic; see crate::emergency_exit) -------
+
+    /// Fee estimate for exiting every coin. `destination` (the claim
+    /// address) makes the claim leg exact; barkd's default fee margin (1.2)
+    /// applies to the broadcast leg.
+    pub async fn exit_fee(&self, destination: Option<&str>) -> Result<Json, WalletError> {
+        let query: Vec<(&str, String)> = destination
+            .map(|d| vec![("destination", d.to_string())])
+            .unwrap_or_default();
+        self.get_query(PATH_EXITS_FEE, &query).await
+    }
+
+    /// Register every coin for an emergency exit. barkd then broadcasts the
+    /// exit transactions by itself over time.
+    pub async fn start_exit_all(&self) -> Result<Json, WalletError> {
+        self.post(PATH_EXITS_START_ALL, &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn exits_live(&self) -> Result<Json, WalletError> {
+        self.get(PATH_EXITS_LIVE).await
+    }
+
+    pub async fn cancel_exit(&self, vtxo_id: &str) -> Result<Json, WalletError> {
+        if vtxo_id.is_empty() || vtxo_id.contains(['/', '?', '#']) {
+            return Err(WalletError::Rejected("not a coin id".into()));
+        }
+        let path = PATH_EXITS_CANCEL.replace("{vtxo_id}", vtxo_id);
+        self.post(&path, &serde_json::json!({})).await
+    }
+
+    pub async fn claim_exits(&self, destination: &str) -> Result<Json, WalletError> {
+        self.post(
+            PATH_EXITS_CLAIM_ALL,
+            &serde_json::json!({ "destination": destination }),
+        )
+        .await
+    }
+
+    /// Ask the on-chain wallet to catch up with the chain (so a deposit
+    /// shows up). Its answer carries nothing we use.
+    pub async fn onchain_sync(&self) -> Result<(), WalletError> {
+        let _: Json = self.post(PATH_ONCHAIN_SYNC, &serde_json::json!({})).await?;
+        Ok(())
+    }
+
+    /// Send the whole on-chain balance (left-over exit fee money) to an
+    /// address. Returns barkd's answer (`txid`).
+    pub async fn onchain_drain(&self, destination: &str) -> Result<Json, WalletError> {
+        self.post(
+            PATH_ONCHAIN_DRAIN,
+            &serde_json::json!({ "destination": destination }),
+        )
+        .await
+    }
+
+    /// Send `amount_sats` of the on-chain balance to `destination` (the network fee
+    /// is paid on top, from what stays in the wallet).
+    pub async fn onchain_send(
+        &self,
+        destination: &str,
+        amount_sats: i64,
+    ) -> Result<Json, WalletError> {
+        self.post(
+            PATH_ONCHAIN_SEND,
+            &serde_json::json!({ "destination": destination, "amount_sat": amount_sats }),
+        )
+        .await
+    }
+
+    /// The raw on-chain balance answer (confirmed and pending split out).
+    pub async fn onchain_balance_raw(&self) -> Result<Json, WalletError> {
+        self.get(PATH_ONCHAIN_BALANCE).await
+    }
+
+    /// The server's exit delta in blocks (`vtxo_exit_delta` in ark-info).
+    pub async fn exit_delta_blocks(&self) -> Result<Option<i64>, WalletError> {
+        let v: Json = self.get(PATH_ARK_INFO).await?;
+        Ok(flex::i64_field(&v, &["vtxo_exit_delta"]).filter(|n| *n >= 0))
     }
 
     // -- Lightning ----------------------------------------------------------
@@ -870,6 +989,22 @@ impl BarkdClient {
     pub async fn ark_terms(&self) -> Result<ArkTerms, WalletError> {
         let v: Json = self.get(PATH_ARK_INFO).await?;
         Ok(parse_ark_terms(&v))
+    }
+
+    /// The Bitcoin network of the wallet's Ark server (`network` in
+    /// ark-info), lowercased. Mainnet answers `"bitcoin"` (captured from
+    /// `ark.second.tech` with barkd 0.8.0 on 12 Nov 2026), signet `"signet"`.
+    pub async fn ark_network(&self) -> Result<Option<String>, WalletError> {
+        let v: Json = self.get(PATH_ARK_INFO).await?;
+        Ok(flex::str_field(&v, &["network"]).map(|n| n.to_lowercase()))
+    }
+
+    /// The Ark server's public key (`server_pubkey` in ark-info), hex. The
+    /// first 4 bytes of its SHA-256 appear in every Ark address made for that
+    /// server (see `payout::ark_server_tag`).
+    pub async fn ark_server_pubkey(&self) -> Result<Option<String>, WalletError> {
+        let v: Json = self.get(PATH_ARK_INFO).await?;
+        Ok(flex::str_field(&v, &["server_pubkey"]).map(|k| k.trim().to_lowercase()))
     }
 
     /// Whether the wallet is connected to its ASP (health endpoint).
@@ -1094,7 +1229,7 @@ impl HistoryEntry {
     /// The watcher's cursor timestamp: `time.completed_at` first (pinned
     /// live, RFC 3339), then updated_at / created_at, then an entry-level
     /// unix `detected_at` (defensive for non-live shapes).
-    fn detected_at_unix(&self) -> Option<i64> {
+    pub fn detected_at_unix(&self) -> Option<i64> {
         let from_time = self.time.as_ref().and_then(|t| {
             ["completed_at", "updated_at", "created_at"]
                 .iter()
@@ -1108,6 +1243,41 @@ impl HistoryEntry {
         from_time.or(self.detected_at)
     }
 
+    /// How many sats this movement took out of the wallet, when it is an
+    /// outbound one (pinned live: `intended_balance_sat` is negative on
+    /// outbound). `None` for receives and for entries without that field.
+    pub fn outbound_sats(&self) -> Option<i64> {
+        self.intended_balance_sat.filter(|n| *n < 0).map(|n| -n)
+    }
+
+    /// The addresses in this movement's `sent_to` list, lower-cased. `None`
+    /// when the list is missing or has a shape we do not know.
+    pub fn sent_to_destinations(&self) -> Option<Vec<String>> {
+        self.sent_to
+            .as_ref()?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                let d = item.get("destination").unwrap_or(item);
+                d.get("value")
+                    .and_then(Json::as_str)
+                    .or_else(|| d.as_str())
+                    .map(|a| a.trim().to_lowercase())
+            })
+            .collect()
+    }
+
+    /// Does this movement's `sent_to` list name exactly `address`? Used to
+    /// find our own send again after a timeout or restart. A whole-address
+    /// match only (never part of another value).
+    pub fn sent_to_contains(&self, address: &str) -> bool {
+        let want = address.trim().to_lowercase();
+        !want.is_empty()
+            && self
+                .sent_to_destinations()
+                .is_some_and(|all| all.contains(&want))
+    }
+
     /// The dedupe key for a receive entry: the HTLC outpoint(s) (pinned on
     /// LN receives), else the first output vtxo, else an entry-level
     /// vtxo_id. Payments without ANY of these cannot be deduped and are
@@ -1119,13 +1289,14 @@ impl HistoryEntry {
             .and_then(Json::as_array)
             .and_then(|a| a.first())
             .and_then(Json::as_str)
+            .filter(|k| !k.trim().is_empty())
             .map(str::to_string)
             // NO fallback to the destination value (a bolt11): that is
             // unique per INVOICE, not per payment — an MPP split (two HTLCs
             // paying one invoice) would dedupe-swallow the second payment.
             // No htlc/output key means we cannot dedupe safely: fail closed.
-            .or_else(|| self.vtxo_id.clone())
-            .or_else(|| self.txid.clone())
+            .or_else(|| self.vtxo_id.clone().filter(|k| !k.trim().is_empty()))
+            .or_else(|| self.txid.clone().filter(|k| !k.trim().is_empty()))
             // A plain Ark-address receive carries no HTLC metadata and (per
             // the pinned OpenAPI) no entry-level vtxo_id/txid; the VTXO it
             // created is unique per payment and survives a wallet restore.
@@ -1133,7 +1304,7 @@ impl HistoryEntry {
                 self.output_vtxos
                     .as_ref()
                     .and_then(|o| o.first())
-                    .filter(|o| !o.is_empty())
+                    .filter(|o| !o.trim().is_empty())
                     .cloned()
             })
     }
@@ -1350,6 +1521,88 @@ pub fn vtxo_expiry_unix(v: &Vtxo, tip: Option<&Tip>) -> Option<i64> {
     }
 }
 
+/// One entry of `GET /wallet/rounds`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundParticipation {
+    /// `delegated-pending`, `pending`, `ongoing`, `awaiting-confirmations`,
+    /// `failed` or `canceled` (pinned `RoundFlowState`).
+    pub state: String,
+    /// Ids of the coins this participation spends.
+    pub inputs: Vec<String>,
+}
+
+impl RoundParticipation {
+    /// Still holding its coins: everything except a failed or canceled
+    /// participation. An unknown state counts as active, so a coin is never
+    /// asked for twice because of a name we have not seen before.
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state.as_str(), "failed" | "canceled" | "cancelled")
+    }
+}
+
+pub fn parse_round_participations(v: &Json) -> Vec<RoundParticipation> {
+    let Some(rows) = v.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let state = row.get("state")?.as_str()?.to_lowercase();
+            let inputs = row
+                .get("participation")
+                .and_then(|p| p.get("inputs"))
+                .and_then(Json::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(RoundParticipation { state, inputs })
+        })
+        .collect()
+}
+
+/// A duration as the Ark server writes it in ark-info (`"5m"`, `"1h"`,
+/// `"1h30m"`, `"30s"`, `"2d"`), or a bare number of seconds. `None` when it
+/// cannot be read.
+pub fn parse_duration_secs(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return (n > 0).then_some(n);
+    }
+    let (mut total, mut number) = (0i64, String::new());
+    for c in t.chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3_600,
+            'd' => 86_400,
+            _ => return None,
+        };
+        let n: i64 = number.parse().ok()?;
+        total = total.checked_add(n.checked_mul(unit)?)?;
+        number.clear();
+    }
+    if !number.is_empty() || total <= 0 {
+        return None;
+    }
+    Some(total)
+}
+
+/// Is this ark-info `network` name real Bitcoin? barkd says `"bitcoin"` for
+/// mainnet; `"mainnet"` is accepted too in case a later version renames it.
+pub fn is_mainnet_network(name: &str) -> bool {
+    matches!(name.trim().to_lowercase().as_str(), "bitcoin" | "mainnet")
+}
+
 /// The parts of `GET /wallet/ark-info` that decide when to refresh coins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArkTerms {
@@ -1359,11 +1612,22 @@ pub struct ArkTerms {
     /// (the first tier of the server's refresh price table that costs
     /// something). `None`: no free tier is known, or everything is free.
     pub free_refresh_below_blocks: Option<i64>,
+    /// How often the server runs a round (`round_interval`), in seconds. A
+    /// refresh waits for the next round.
+    pub round_interval_secs: Option<i64>,
 }
 
 /// Read the terms out of the ark-info answer. Missing or odd fields give
 /// `None` for that part, never an error: the caller then keeps the safe,
 /// older rule for it.
+/// `{"start_time": "<RFC 3339>"}` as Unix seconds.
+pub fn parse_next_round(v: &Json) -> Option<i64> {
+    let t = v.get("start_time")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(t)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
 pub fn parse_ark_terms(v: &Json) -> ArkTerms {
     let lifetime = flex::i64_field(v, &["vtxo_lifetime", "vtxo_expiry_delta"]).filter(|n| *n > 0);
     let refresh = v.get("fees").and_then(|f| f.get("refresh"));
@@ -1392,6 +1656,11 @@ pub fn parse_ark_terms(v: &Json) -> ArkTerms {
         } else {
             free_refresh_boundary(&table)
         },
+        round_interval_secs: v.get("round_interval").and_then(|r| match r {
+            Json::String(s) => parse_duration_secs(s),
+            Json::Number(n) => n.as_i64().filter(|n| *n > 0),
+            _ => None,
+        }),
     }
 }
 
@@ -1669,12 +1938,6 @@ impl WalletAdapter for BarkdWallet {
             .collect())
     }
 
-    fn poll_onchain(&self, watch: &[String]) -> Result<Vec<OnchainObservation>, WalletError> {
-        let client = self.client.clone();
-        let watch = watch.to_vec();
-        self.block_on(async move { client.onchain_observations(&watch).await })
-    }
-
     fn health(&self) -> WalletHealth {
         let client = self.client.clone();
         match self.block_on(async move { client.connected().await }) {
@@ -1876,10 +2139,112 @@ pub(crate) mod mock {
     }
 }
 
+/// Parse a plain BTC decimal such as `0.00004000` or `0` into whole sats.
+/// Integer arithmetic only (no floats); more than 8 decimals, signs,
+/// exponents or overflow all return `None` so odd text is left untouched.
+fn btc_decimal_to_sats(token: &str) -> Option<i64> {
+    let (whole, frac) = match token.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (token, ""),
+    };
+    if whole.is_empty() || frac.len() > 8 {
+        return None;
+    }
+    if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: i64 = whole.parse().ok()?;
+    let frac_padded = format!("{frac:0<8}");
+    let frac: i64 = frac_padded.parse().ok()?;
+    whole.checked_mul(100_000_000)?.checked_add(frac)
+}
+
+/// Rewrite every "`<btc-decimal> BTC`" in barkd error text as "`<n> sats`"
+/// (e.g. `Needed 0.00000900 BTC but 0 BTC is available` becomes
+/// `Needed 900 sats but 0 sats is available`). Display only: it never
+/// feeds a decision, and text it does not recognise passes through as is.
+pub(crate) fn btc_amounts_to_sats(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        if let Some(unit) = words.get(i + 1).and_then(|u| u.strip_prefix("BTC")) {
+            let (lead, number) = match word.strip_prefix('(') {
+                Some(rest) => ("(", rest),
+                None => ("", word),
+            };
+            if let Some(sats) = btc_decimal_to_sats(number) {
+                out.push(format!("{lead}{sats} sats{unit}"));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(word.to_string());
+        i += 1;
+    }
+    out.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::mock;
     use super::*;
+
+    #[test]
+    fn btc_error_amounts_become_sats() {
+        // Observed on mainnet (barkd 0.8.0 drill, F10).
+        assert_eq!(
+            btc_amounts_to_sats(
+                "Insufficient money available. Needed 0.00999999 BTC but 0.00004000 BTC is available"
+            ),
+            "Insufficient money available. Needed 999999 sats but 4000 sats is available"
+        );
+        assert_eq!(
+            btc_amounts_to_sats("Needed 0.00000900 BTC but 0 BTC is available"),
+            "Needed 900 sats but 0 sats is available"
+        );
+        assert_eq!(
+            btc_amounts_to_sats(
+                "board amount is less than minimum board amount required by server (0.00050000 BTC)"
+            ),
+            "board amount is less than minimum board amount required by server (50000 sats)"
+        );
+    }
+
+    #[test]
+    fn btc_rewriter_leaves_other_text_alone() {
+        for text in [
+            "",
+            "HTTP 400: invalid destination",
+            "missing field `destination` at line 1 column 2",
+            "see BTC price",
+            "-1 BTC",
+            "1e3 BTC",
+            "0.123456789 BTC",
+            "x.5 BTC",
+        ] {
+            assert_eq!(btc_amounts_to_sats(text), text, "{text}");
+        }
+        assert_eq!(btc_amounts_to_sats("1 BTC"), "100000000 sats");
+        assert_eq!(btc_decimal_to_sats("99999999999999999999"), None);
+    }
+
+    #[tokio::test]
+    async fn rejected_error_shows_sats_not_btc() {
+        let (base, _) = mock::spawn(|_| {
+            (
+                500,
+                r#"{"message": "Insufficient money available. Needed 0.00000900 BTC but 0 BTC is available"}"#.to_string(),
+            )
+        });
+        let err = match client(&base).balances().await {
+            Ok(_) => panic!("a 500 must be an error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Needed 900 sats but 0 sats"), "{err}");
+        assert!(!err.contains("BTC"), "{err}");
+    }
 
     fn client(base: &str) -> BarkdClient {
         BarkdClient::new(BarkdConfig::new(base, "test-token")).expect("client")
@@ -2014,31 +2379,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onchain_observations_match_outputs_and_count_confirmations() {
-        const TX: &str = "010000000107070707070707070707070707070707070707070707070707070707070707070000000000ffffffff02c409000000000000160014751e76e8199196d454941c45d1b3a323f1433bd66300000000000000016a00000000";
-        let addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-        let body = format!(
-            r#"[{{"txid": "aa", "tx": "{TX}", "balance_change_sat": 2500, "is_cpfp": false, "confirmation": {{"height": 798, "hash": "h"}}}},
-               {{"txid": "bb", "tx": "{TX}", "balance_change_sat": 2500, "is_cpfp": false, "confirmation": null}}]"#
-        );
-        let (base, _) = mock::spawn(move |req| match req.route() {
-            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
-            _ => (200, body.clone()),
-        });
-        let obs = client(&base)
-            .onchain_observations(&[addr.to_string(), "not-an-address".to_string()])
-            .await
-            .unwrap();
-        assert_eq!(obs.len(), 2);
-        assert_eq!(
-            (obs[0].txid.as_str(), obs[0].vout, obs[0].amount_sats),
-            ("aa", 0, 2500)
-        );
-        assert_eq!(obs[0].confirmations, 3, "tip 800, mined at 798");
-        assert_eq!(obs[1].confirmations, 0, "mempool = zero confirmations");
-    }
-
-    #[tokio::test]
     async fn parses_vtxos_in_both_shapes() {
         let split = r#"[{"id": "a", "amount_sat": 100, "expires_at": 1750000000, "state": {"type": "spendable"}}, {"id": "b", "amount_sat": 50, "expiry_height": 900, "state": {"type": "locked", "movement_id": 1}}]"#;
         let (base, _) = mock::spawn(move |_| (200, split.to_string()));
@@ -2089,6 +2429,138 @@ mod tests {
         let all = recorded.lock().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].path, "/api/v1/history");
+    }
+
+    #[tokio::test]
+    async fn notifications_are_counted_and_the_mark_is_passed_back() {
+        let body = r#"{"notifications": [{"type": "movement-created", "movement": {}}, {"type": "channel-lagging"}], "last_pushed_at": "2026-11-28T20:00:01Z"}"#;
+        let (base, recorded) = mock::spawn(move |_| (200, body.to_string()));
+        let c = client(&base);
+        let (count, last) = c.wait_notifications(None).await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(last.as_deref(), Some("2026-11-28T20:00:01Z"));
+        c.wait_notifications(last.as_deref()).await.unwrap();
+        let all = recorded.lock().unwrap();
+        assert_eq!(
+            all[0].path, "/api/v1/notifications/wait",
+            "no since the first time"
+        );
+        assert_eq!(all[1].route(), "/api/v1/notifications/wait");
+        assert!(
+            all[1].path.contains("since=2026-11-28T20%3A00%3A01Z"),
+            "{}",
+            all[1].path
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_odd_notifications_answer_counts_as_nothing() {
+        let (base, _) = mock::spawn(|_| (200, r#"{"notifications": []}"#.to_string()));
+        assert_eq!(
+            client(&base).wait_notifications(None).await.unwrap(),
+            (0, None)
+        );
+        let (base, _) = mock::spawn(|_| (200, "{}".to_string()));
+        assert_eq!(
+            client(&base).wait_notifications(None).await.unwrap(),
+            (0, None)
+        );
+        let (base, _) = mock::spawn(|_| (404, "not found".to_string()));
+        assert!(client(&base).wait_notifications(None).await.is_err());
+    }
+
+    /// A random JSON value shaped roughly like a barkd history page, with the
+    /// field names the parser looks for and broken values in them.
+    fn random_history_json(rng: &mut crate::fuzz::Rng, depth: u32) -> Json {
+        const KEYS: [&str; 22] = [
+            "history",
+            "id",
+            "status",
+            "subsystem",
+            "name",
+            "kind",
+            "received_on",
+            "destination",
+            "type",
+            "value",
+            "amount_sat",
+            "metadata",
+            "htlc_vtxos",
+            "time",
+            "created_at",
+            "updated_at",
+            "address",
+            "amount_sats",
+            "vtxo_id",
+            "txid",
+            "detected_at",
+            "direction",
+        ];
+        let leaf = |rng: &mut crate::fuzz::Rng| -> Json {
+            match rng.below(9) {
+                0 => Json::Null,
+                1 => Json::Bool(rng.below(2) == 0),
+                2 => Json::from(rng.next() as i64),
+                3 => Json::from(-(rng.below(1_000_000) as i64)),
+                4 => Json::from(rng.below(100_000_000) as i64),
+                5 => Json::from("receive"),
+                6 => Json::from("2026-11-28T20:00:01Z"),
+                7 => Json::from(
+                    [
+                        "ark1qx",
+                        "lnbc1",
+                        "successful",
+                        "invoice",
+                        "address",
+                        "",
+                        "lightning",
+                    ][rng.below(7) as usize],
+                ),
+                _ => Json::from(String::from_utf8_lossy(&rng.bytes(12)).to_string()),
+            }
+        };
+        if depth == 0 {
+            return leaf(rng);
+        }
+        match rng.below(4) {
+            0 => {
+                let n = rng.below(4);
+                Json::Array(
+                    (0..n)
+                        .map(|_| random_history_json(rng, depth - 1))
+                        .collect(),
+                )
+            }
+            1 | 2 => {
+                let mut m = serde_json::Map::new();
+                for _ in 0..rng.below(7) {
+                    let k = KEYS[rng.below(KEYS.len() as u64) as usize];
+                    m.insert(k.to_string(), random_history_json(rng, depth - 1));
+                }
+                Json::Object(m)
+            }
+            _ => leaf(rng),
+        }
+    }
+
+    #[test]
+    fn fuzz_broken_wallet_history_never_crashes_and_never_yields_a_payment_without_a_key() {
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x4157, case);
+            let page = random_history_json(&mut rng, 5);
+            let Ok(parsed) = parse_history_page(page.clone()) else {
+                continue;
+            };
+            for entry in parsed.entries {
+                for p in entry.into_wallet_payments().unwrap_or_default() {
+                    // Without a coin id or transaction id a payment could be counted twice.
+                    assert!(
+                        p.vtxo_id.is_some() || p.txid.is_some(),
+                        "case {case}: a payment without a key from {page}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2178,6 +2650,23 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&all[0].body).unwrap();
         assert_eq!(body["destination"], "ark1merchant");
         assert_eq!(body["amount_sat"], 50_000);
+        // The rail is named, so a refused Ark send can never become a different kind of payment.
+        assert_eq!(body["method"], "ark");
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_coin_does_not_hide_the_others() {
+        let (base, _r) = mock::spawn(|_| {
+            (
+                200,
+                r#"[{"id": "bad", "amount_sat": "lots", "state": {"type": "spendable"}},
+                    {"id": "good", "amount_sat": 5000, "expires_at": 9999999999, "state": {"type": "spendable"}}]"#
+                    .to_string(),
+            )
+        });
+        let set = client(&base).vtxos().await.unwrap();
+        assert_eq!(set.spendable.len(), 1);
+        assert_eq!(set.spendable[0].id, "good");
     }
 
     #[tokio::test]
@@ -2506,186 +2995,6 @@ mod tests {
         assert_eq!(health.asp, AspStatus::Unknown);
     }
 
-    // -- End to end: real barkd client over a mock daemon -> watcher -> invoice --
-
-    const E2E_TX: &str = "010000000107070707070707070707070707070707070707070707070707070707070707070000000000ffffffff02c409000000000000160014751e76e8199196d454941c45d1b3a323f1433bd66300000000000000016a00000000";
-    const E2E_ADDR: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-
-    async fn e2e_db(amount_sats: i64) -> (crate::db::Db, String) {
-        use crate::invoice::{self, NewInvoice};
-        let db = crate::db::Db::open(":memory:").unwrap();
-        let (store, _, _) = db
-            .call(|c| crate::store::create(c, "Shop", None))
-            .await
-            .unwrap();
-        let sid = store.id.clone();
-        db.call(move |c| {
-            invoice::insert(
-                c,
-                &NewInvoice {
-                    id: "inv_e2e".to_string(),
-                    store_id: sid,
-                    order_id: Some("o-1".to_string()),
-                    amount_sats,
-                    fiat_currency: None,
-                    fiat_amount: None,
-                    rate: None,
-                    rate_source: None,
-                    rate_locked_at: None,
-                    ark_address: "ark1qe2e".to_string(),
-                    onchain_address: E2E_ADDR.to_string(),
-                    expires_at: crate::util::now_unix() + 1200,
-                    confs_required: 1,
-                    metadata_json: "{}".to_string(),
-                },
-            )
-        })
-        .await
-        .unwrap();
-        (db, store.id)
-    }
-
-    fn e2e_watcher(base: String, db: &crate::db::Db) -> crate::watcher::PollingWatcher {
-        let wallet = BarkdWallet::new(BarkdConfig::new(base, "t")).unwrap();
-        crate::watcher::PollingWatcher::new(
-            std::sync::Arc::new(wallet),
-            db.clone(),
-            std::sync::Arc::new(crate::webhook::WebhookEmitter::new(1)),
-            std::time::Duration::from_secs(1),
-            604_800,
-        )
-        .with_onchain_rail(true)
-        .with_onchain_min_confirmations(1)
-    }
-
-    fn e2e_tx_list(entries: &[(&str, Option<i64>)]) -> String {
-        let items: Vec<String> = entries
-            .iter()
-            .map(|(txid, height)| {
-                let conf = match height {
-                    Some(h) => format!(r#"{{"height": {h}, "hash": "h"}}"#),
-                    None => "null".to_string(),
-                };
-                format!(
-                    r#"{{"txid": "{txid}", "tx": "{E2E_TX}", "balance_change_sat": 2500, "is_cpfp": false, "confirmation": {conf}}}"#
-                )
-            })
-            .collect();
-        format!("[{}]", items.join(","))
-    }
-
-    async fn e2e_invoice(
-        db: &crate::db::Db,
-        store_id: &str,
-    ) -> (crate::models::InvoiceStatus, i64) {
-        let sid = store_id.to_string();
-        let inv = db
-            .call(move |c| crate::invoice::get(c, &sid, "inv_e2e"))
-            .await
-            .unwrap()
-            .unwrap();
-        (inv.status, inv.paid_sats)
-    }
-
-    #[tokio::test]
-    async fn e2e_mempool_then_confirmed_credits_exactly_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let phase = std::sync::Arc::new(AtomicUsize::new(0));
-        let p = phase.clone();
-        let (base, _) = mock::spawn(move |req| match req.route() {
-            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
-            _ => match p.load(Ordering::SeqCst) {
-                0 => (200, e2e_tx_list(&[("aa", None)])),
-                _ => (200, e2e_tx_list(&[("aa", Some(800))])),
-            },
-        });
-        let (db, sid) = e2e_db(2500).await;
-        let w = e2e_watcher(base, &db);
-        assert_eq!(w.tick().await.unwrap(), 0, "mempool is not money");
-        assert_eq!(
-            e2e_invoice(&db, &sid).await.0,
-            crate::models::InvoiceStatus::Pending
-        );
-        phase.store(1, Ordering::SeqCst);
-        assert_eq!(w.tick().await.unwrap(), 1);
-        assert_eq!(w.tick().await.unwrap(), 0, "never credited twice");
-        assert_eq!(
-            e2e_invoice(&db, &sid).await,
-            (crate::models::InvoiceStatus::Paid, 2500)
-        );
-    }
-
-    #[tokio::test]
-    async fn e2e_rbf_replacement_is_credited_once_not_twice() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let phase = std::sync::Arc::new(AtomicUsize::new(0));
-        let p = phase.clone();
-        let (base, _) = mock::spawn(move |req| match req.route() {
-            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
-            _ => match p.load(Ordering::SeqCst) {
-                // The sender first broadcasts "aa" ...
-                0 => (200, e2e_tx_list(&[("aa", None)])),
-                // ... then replaces it with "bb", which confirms; "aa" is gone.
-                _ => (200, e2e_tx_list(&[("bb", Some(800))])),
-            },
-        });
-        let (db, sid) = e2e_db(2500).await;
-        let w = e2e_watcher(base, &db);
-        assert_eq!(w.tick().await.unwrap(), 0);
-        phase.store(1, Ordering::SeqCst);
-        w.tick().await.unwrap();
-        w.tick().await.unwrap();
-        assert_eq!(
-            e2e_invoice(&db, &sid).await,
-            (crate::models::InvoiceStatus::Paid, 2500),
-            "the replacement counts once; the dropped original never counts"
-        );
-    }
-
-    #[tokio::test]
-    async fn e2e_barkd_outage_fails_closed_then_recovers() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let phase = std::sync::Arc::new(AtomicUsize::new(0));
-        let p = phase.clone();
-        let (base, _) = mock::spawn(move |req| match (req.route(), p.load(Ordering::SeqCst)) {
-            (_, 0) => (500, r#"{"error":"boom"}"#.to_string()),
-            ("/api/v1/bitcoin/tip", _) => (200, r#"{"tip_height": 800}"#.to_string()),
-            _ => (200, e2e_tx_list(&[("aa", Some(790))])),
-        });
-        let (db, sid) = e2e_db(2500).await;
-        let w = e2e_watcher(base, &db);
-        // A full outage makes the whole tick fail (the run loop logs and retries).
-        assert!(
-            w.tick().await.is_err(),
-            "outage is surfaced, never swallowed as success"
-        );
-        assert_eq!(
-            e2e_invoice(&db, &sid).await.0,
-            crate::models::InvoiceStatus::Pending
-        );
-        phase.store(1, Ordering::SeqCst);
-        assert_eq!(w.tick().await.unwrap(), 1, "recovers on the next poll");
-        assert_eq!(
-            e2e_invoice(&db, &sid).await.0,
-            crate::models::InvoiceStatus::Paid
-        );
-    }
-
-    #[tokio::test]
-    async fn e2e_underpayment_is_not_marked_paid() {
-        let (base, _) = mock::spawn(move |req| match req.route() {
-            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
-            _ => (200, e2e_tx_list(&[("aa", Some(800))])),
-        });
-        // The invoice asks for 5000 sats; the chain shows 2500.
-        let (db, sid) = e2e_db(5000).await;
-        let w = e2e_watcher(base, &db);
-        w.tick().await.unwrap();
-        let (status, paid) = e2e_invoice(&db, &sid).await;
-        assert_ne!(status, crate::models::InvoiceStatus::Paid);
-        assert_eq!(paid, 2500);
-    }
-
     #[test]
     fn plain_ark_address_receive_is_credited_using_its_output_vtxo_as_the_dedupe_key() {
         // Spec shape of a plain Ark-address receive: no HTLC metadata and no
@@ -2731,9 +3040,87 @@ mod ark_terms_tests {
             parse_ark_terms(&v),
             ArkTerms {
                 vtxo_lifetime_blocks: Some(144),
-                free_refresh_below_blocks: Some(288)
+                free_refresh_below_blocks: Some(288),
+                round_interval_secs: Some(300),
             }
         );
+    }
+
+    /// The full real answer from Second's MAINNET Ark server
+    /// (`ark.second.tech`), read by the pinned barkd 0.8.0 for a throwaway
+    /// empty wallet in the `mainnet-compat-check` workflow (run 43126312755,
+    /// 12 Nov 2026 UTC). Note `network` is `"bitcoin"`, not `"mainnet"`.
+    const MAINNET: &str = r#"{"network":"bitcoin","server_pubkey":"0375b2e4f6abe5b00736359de211c35d9e72b615e5fd424d8ad1e68a8b300b97b5","mailbox_pubkey":"037bb26bfe7a819c2285f4cfdba63e1d806cb37d04915f17447c76140c34cf73a9","round_interval":"1h","nb_round_nonces":10,"vtxo_exit_delta":144,"vtxo_lifetime":4032,"htlc_send_expiry_delta":1008,"htlc_expiry_delta":12,"max_vtxo_amount":10000000,"required_board_confirmations":2,"max_user_invoice_cltv_delta":250,"min_board_amount_sat":50000,"offboard_feerate_sat_per_kvb":124,"ln_receive_anti_dos_required":false,"fees":{"board":{"min_fee_sat":0,"base_fee_sat":0,"ppm":0},"offboard":{"base_fee_sat":0,"fixed_additional_vb":389,"ppm_expiry_table":[{"expiry_blocks_threshold":0,"ppm":2000},{"expiry_blocks_threshold":1008,"ppm":4000},{"expiry_blocks_threshold":2016,"ppm":5000}]},"refresh":{"base_fee_sat":0,"ppm_expiry_table":[{"expiry_blocks_threshold":0,"ppm":0},{"expiry_blocks_threshold":288,"ppm":2000},{"expiry_blocks_threshold":1008,"ppm":4000},{"expiry_blocks_threshold":2016,"ppm":5000}]},"lightning_receive":{"base_fee_sat":0,"ppm":0},"lightning_send":{"min_fee_sat":20,"base_fee_sat":0,"ppm_expiry_table":[{"expiry_blocks_threshold":0,"ppm":2000},{"expiry_blocks_threshold":1008,"ppm":4000},{"expiry_blocks_threshold":2016,"ppm":5000}]}},"max_vtxo_exit_depth":100,"tos_link":"https://second.tech/terms","max_offboard_inputs":100,"vtxo_expiry_delta":4032}"#;
+
+    #[test]
+    fn real_mainnet_answer_gives_28_day_coins_a_288_block_free_window_and_says_bitcoin() {
+        let v: Json = serde_json::from_str(MAINNET).unwrap();
+        assert_eq!(
+            parse_ark_terms(&v),
+            ArkTerms {
+                vtxo_lifetime_blocks: Some(4032),
+                free_refresh_below_blocks: Some(288),
+                round_interval_secs: Some(3600),
+            }
+        );
+        let net = flex::str_field(&v, &["network"]).unwrap();
+        assert!(is_mainnet_network(&net));
+        let signet: Json = serde_json::from_str(SIGNET).unwrap();
+        assert!(!is_mainnet_network(
+            &flex::str_field(&signet, &["network"]).unwrap()
+        ));
+        assert!(!is_mainnet_network("regtest"));
+    }
+
+    #[test]
+    fn the_next_round_time_is_read_and_odd_answers_are_ignored() {
+        let v: Json = serde_json::from_str(r#"{"start_time":"2026-11-21T22:00:00Z"}"#).unwrap();
+        assert_eq!(parse_next_round(&v), Some(1_795_298_400));
+        let off: Json =
+            serde_json::from_str(r#"{"start_time":"2026-11-21T23:00:00+01:00"}"#).unwrap();
+        assert_eq!(parse_next_round(&off), Some(1_795_298_400));
+        for bad in [r#"{}"#, r#"{"start_time":5}"#, r#"{"start_time":"soon"}"#] {
+            let b: Json = serde_json::from_str(bad).unwrap();
+            assert_eq!(parse_next_round(&b), None);
+        }
+    }
+
+    #[test]
+    fn round_intervals_are_read_in_the_servers_format() {
+        assert_eq!(parse_duration_secs("5m"), Some(300));
+        assert_eq!(parse_duration_secs("1h"), Some(3_600));
+        assert_eq!(parse_duration_secs("1h30m"), Some(5_400));
+        assert_eq!(parse_duration_secs("30s"), Some(30));
+        assert_eq!(parse_duration_secs("2d"), Some(172_800));
+        assert_eq!(parse_duration_secs("90"), Some(90));
+        for bad in ["", "h", "5x", "-5m", "0", "0m", "m5", "5m3"] {
+            assert_eq!(parse_duration_secs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn round_participations_list_the_coins_they_hold() {
+        let v: Json = serde_json::from_str(
+            r#"[
+              {"id": 7, "status": {"status": "pending"}, "state": "pending",
+               "participation": {"inputs": ["a:0", "b:1"], "outputs": []},
+               "unlock_hash": null, "funding_txid": null},
+              {"id": 6, "status": {"status": "failed", "error": "x"}, "state": "failed",
+               "participation": {"inputs": ["c:0"], "outputs": []},
+               "unlock_hash": null, "funding_txid": null},
+              {"id": 5, "state": "awaiting-confirmations",
+               "participation": {"inputs": ["d:0"], "outputs": []}},
+              {"no": "state"}
+            ]"#,
+        )
+        .unwrap();
+        let r = parse_round_participations(&v);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].inputs, vec!["a:0", "b:1"]);
+        assert!(r[0].is_active());
+        assert!(!r[1].is_active());
+        assert!(r[2].is_active());
+        assert!(parse_round_participations(&serde_json::json!({"x": 1})).is_empty());
     }
 
     #[test]
@@ -2767,7 +3154,8 @@ mod ark_terms_tests {
             parse_ark_terms(&empty),
             ArkTerms {
                 vtxo_lifetime_blocks: None,
-                free_refresh_below_blocks: None
+                free_refresh_below_blocks: None,
+                round_interval_secs: None,
             }
         );
         // Garbage values are ignored, not trusted.

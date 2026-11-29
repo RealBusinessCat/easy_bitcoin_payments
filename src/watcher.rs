@@ -34,8 +34,108 @@ use crate::webhook::WebhookEmitter;
 /// watcher is visible to monitoring (beta hardening).
 pub static LAST_TICK_UNIX: AtomicI64 = AtomicI64::new(0);
 
+/// Did the late payment just written for `address` belong to an invoice made
+/// on the Invoices tab?
+fn late_payment_is_for_manual_invoice(
+    conn: &rusqlite::Connection,
+    address: &str,
+    amount_sats: i64,
+    detected_at: i64,
+) -> Result<bool, AppError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM unmatched_payments u
+                         JOIN invoices i ON i.id = u.invoice_id
+                        WHERE u.address = ?1 AND u.amount_sats = ?2
+                          AND u.detected_at = ?3 AND i.source = 'manual')",
+        rusqlite::params![address, amount_sats, detected_at],
+        |r| r.get(0),
+    )?)
+}
+
+/// How long a remembered-as-handled wallet entry is trusted before the
+/// watcher forgets everything and reads the whole history again. The database
+/// guards are the real protection; this is only the safety net for the
+/// shortcut below.
+const HANDLED_FULL_PASS_SECS: i64 = 3_600;
+
+/// Time to look at every wallet entry again (once an hour, or when the
+/// "already handled" memory grows too big)? Skipping only saves work: the
+/// database's unique checks keep every payment single either way.
+fn full_pass_due(now: i64, last_full_pass: i64, remembered: usize) -> bool {
+    now - last_full_pass >= HANDLED_FULL_PASS_SECS || remembered > HANDLED_MAX
+}
+
+/// Upper bound on remembered entries (about 100 bytes each). Past it the set is
+/// emptied and refilled by the next pass.
+const HANDLED_MAX: usize = 50_000;
+
 /// `settings` key holding the persisted history cursor (UNIX seconds).
 const HISTORY_CURSOR_KEY: &str = "watcher.history_cursor";
+
+/// When the watcher first failed to save a payment it could see in the wallet
+/// (unix seconds; empty or 0 = no trouble). Cleared by the next clean tick.
+pub const SAVE_TROUBLE_KEY: &str = "payment_save_trouble_at";
+/// Set once the phone alert for the current trouble has been queued, so a long
+/// outage sends one alert, not one per retry.
+const SAVE_TROUBLE_ALERTED_KEY: &str = "payment_save_trouble_alerted";
+/// The latest failure (unix seconds), refreshed on every failure, so Home keeps
+/// showing the line for as long as the trouble lasts, not 24 hours from its start.
+const SAVE_TROUBLE_SEEN_KEY: &str = "payment_save_trouble_seen";
+/// A short hiccup (a busy moment, a restart) is not worth a phone alert.
+pub const SAVE_TROUBLE_ALERT_AFTER_SECS: i64 = 300;
+/// Home stops showing the line after this long without a fresh failure, in
+/// case the watcher itself stopped and can no longer clear it.
+const SAVE_TROUBLE_SHOW_SECS: i64 = 86_400;
+
+fn save_trouble_at(conn: &Connection) -> i64 {
+    crate::settings::get(conn, SAVE_TROUBLE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// A payment the wallet shows could not be saved. Remember since when, and
+/// queue ONE phone alert once it has lasted [`SAVE_TROUBLE_ALERT_AFTER_SECS`].
+/// The payment is not lost: the watcher tries it again every tick.
+pub fn note_save_trouble(conn: &Connection, now: i64) -> Result<(), AppError> {
+    let mut since = save_trouble_at(conn);
+    if since <= 0 {
+        since = now;
+        crate::settings::set(conn, SAVE_TROUBLE_KEY, &now.to_string())?;
+        crate::settings::set(conn, SAVE_TROUBLE_ALERTED_KEY, "")?;
+    }
+    crate::settings::set(conn, SAVE_TROUBLE_SEEN_KEY, &now.to_string())?;
+    let alerted = crate::settings::get(conn, SAVE_TROUBLE_ALERTED_KEY)?
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !alerted && now - since >= SAVE_TROUBLE_ALERT_AFTER_SECS {
+        crate::alerts::queue_notice(conn, "payment_not_saved")?;
+        crate::settings::set(conn, SAVE_TROUBLE_ALERTED_KEY, "1")?;
+    }
+    Ok(())
+}
+
+/// Every payment the wallet showed was saved: the trouble is over.
+pub fn clear_save_trouble(conn: &Connection) -> Result<(), AppError> {
+    if save_trouble_at(conn) > 0 {
+        crate::settings::set(conn, SAVE_TROUBLE_KEY, "")?;
+        crate::settings::set(conn, SAVE_TROUBLE_ALERTED_KEY, "")?;
+        crate::settings::set(conn, SAVE_TROUBLE_SEEN_KEY, "")?;
+    }
+    Ok(())
+}
+
+/// Home should show the red "a payment could not be saved yet" line.
+pub fn save_trouble_showing(conn: &Connection, now: i64) -> bool {
+    let at = save_trouble_at(conn);
+    let seen = crate::settings::get(conn, SAVE_TROUBLE_SEEN_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(at);
+    at > 0 && now - seen < SAVE_TROUBLE_SHOW_SECS
+}
 
 pub struct PollingWatcher {
     wallet: Arc<dyn WalletAdapter>,
@@ -50,13 +150,32 @@ pub struct PollingWatcher {
     /// Renewal lead time in seconds; each expiry-queue row's `renew_by` is
     /// its per-VTXO expiry minus this.
     renewal_lead_secs: i64,
-    /// Credit on-chain-rail payments? Set from `config.onchain_rail_enabled`
-    /// via [`PollingWatcher::with_onchain_rail`]; `new()` defaults to true so
-    /// existing tests keep their behaviour. When false, on-chain payments are
-    /// parked in `unmatched_payments` instead of crediting an invoice.
-    onchain_rail_enabled: bool,
-    /// Block confirmations an on-chain payment needs before it is credited.
-    onchain_min_confirmations: i64,
+    /// Wallet history entries the database already holds (in `payments` or
+    /// `unmatched_payments`), with the time the set was last emptied. The
+    /// wallet sends its whole history every tick; these are skipped instead of
+    /// being looked up again. Only entries found in the database are added, so
+    /// a failed write is retried on the next tick. In memory only: a restart
+    /// does one full pass.
+    handled: Mutex<(HashSet<String>, i64)>,
+}
+
+/// What identifies one wallet history entry for the "already handled" set. Two
+/// entries that differ in anything that could matter (address, amount, rail,
+/// confirmed or not) get different keys, so a changed entry is looked at again.
+/// An entry with neither a VTXO id nor a txid is never skipped.
+fn handled_key(p: &WalletPayment) -> Option<String> {
+    if p.vtxo_id.is_none() && p.txid.is_none() {
+        return None;
+    }
+    Some(format!(
+        "{}|{}|{}|{}|{}|{}",
+        p.rail.as_str(),
+        p.address,
+        p.amount_sats,
+        p.vtxo_id.as_deref().unwrap_or(""),
+        p.txid.as_deref().unwrap_or(""),
+        p.confirmed_at.is_some()
+    ))
 }
 
 impl PollingWatcher {
@@ -74,72 +193,8 @@ impl PollingWatcher {
             interval,
             cursor: Mutex::new(0),
             renewal_lead_secs,
-            onchain_rail_enabled: true,
-            onchain_min_confirmations: 1,
+            handled: Mutex::new((HashSet::new(), 0)),
         }
-    }
-
-    /// Builder: enable/disable crediting of on-chain-rail payments.
-    pub fn with_onchain_rail(mut self, enabled: bool) -> Self {
-        self.onchain_rail_enabled = enabled;
-        self
-    }
-
-    /// Builder: confirmations an on-chain payment needs (minimum 1).
-    pub fn with_onchain_min_confirmations(mut self, n: i64) -> Self {
-        self.onchain_min_confirmations = n.max(1);
-        self
-    }
-
-    /// On-chain outputs that reached the required depth, as payments.
-    ///
-    /// Zero-confirmation (mempool) outputs are recorded as "seen" but never
-    /// returned: the sender can replace them via RBF. `detected_at` is the
-    /// time EBP FIRST saw the output, so a payment broadcast before the
-    /// deadline that confirms after it is not treated as late.
-    async fn confirmed_onchain(&self) -> Result<Vec<WalletPayment>, AppError> {
-        let watch = self
-            .db
-            .call(|c| invoice::onchain_watch_addresses(c))
-            .await?;
-        if watch.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wallet = Arc::clone(&self.wallet);
-        let observed = tokio::task::spawn_blocking(move || wallet.poll_onchain(&watch))
-            .await
-            .map_err(|e| AppError::Internal(format!("on-chain poll task failed: {e}")))?;
-        let observed = match observed {
-            Ok(o) => o,
-            Err(err) => {
-                // Fail closed: nothing is credited, the Ark path still runs.
-                tracing::warn!(error = %err, "on-chain poll failed; no on-chain payment credited this tick");
-                return Ok(Vec::new());
-            }
-        };
-        let mut out = Vec::new();
-        for o in observed {
-            let seen = o.clone();
-            let Some(first_seen) = self
-                .db
-                .call(move |c| invoice::note_onchain_seen(c, &seen))
-                .await?
-            else {
-                continue;
-            };
-            if o.confirmations >= self.onchain_min_confirmations {
-                out.push(WalletPayment {
-                    address: o.address,
-                    rail: crate::models::Rail::Onchain,
-                    amount_sats: o.amount_sats,
-                    vtxo_id: None,
-                    txid: Some(format!("{}:{}", o.txid, o.vout)),
-                    detected_at: first_seen,
-                    confirmed_at: Some(now_unix()),
-                });
-            }
-        }
-        Ok(out)
     }
 
     /// Run forever, polling on the configured interval.
@@ -177,7 +232,14 @@ impl PollingWatcher {
         // instead of silently ending payment detection until a restart.
         let this = Arc::new(self);
         loop {
-            ticker.tick().await;
+            // The timer, or a wake-up from the wallet (a barkd notification:
+            // see `crate::wallet::notifications`), whichever comes first. The
+            // timer stays as the safety net: a missed wake-up only costs the
+            // old delay.
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = crate::wake::watcher().notified() => {}
+            }
             let worker = Arc::clone(&this);
             match tokio::spawn(async move { worker.tick().await }).await {
                 Ok(Ok(applied)) => {
@@ -210,167 +272,84 @@ impl PollingWatcher {
             .map_err(|e| AppError::Internal(format!("wallet poll task failed: {e}")))?
             .map_err(|e| AppError::Internal(format!("wallet poll failed: {e}")))?;
 
-        // On-chain receipts are NEVER credited from the history feed (it may
-        // report them before they are mined, and an unconfirmed transaction
-        // can be replaced by its sender). With the rail on they come from the
-        // confirmation-gated path instead; with it off they are parked below.
-        if self.onchain_rail_enabled {
-            payments.retain(|p| !matches!(p.rail, crate::models::Rail::Onchain));
-            payments.extend(self.confirmed_onchain().await?);
-        }
-
         let mut applied = 0usize;
         let mut newest = since;
+        // The cursor follows everything the wallet reported, skipped or not.
+        for p in &payments {
+            newest = newest.max(p.detected_at);
+        }
 
+        // Skip entries the database already holds. Everything is looked at
+        // again once an hour, and after every restart.
+        {
+            let mut guard = self.handled.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_unix();
+            if full_pass_due(now, guard.1, guard.0.len()) {
+                guard.0.clear();
+                guard.1 = now;
+            }
+            if !guard.0.is_empty() {
+                payments.retain(|p| match handled_key(p) {
+                    Some(k) => !guard.0.contains(&k),
+                    None => true,
+                });
+            }
+        }
+        let looked_at = payments.clone();
+
+        // One payment that cannot be saved must not hold up the others (a
+        // persistent error on one row would otherwise stall every customer's
+        // payment and every expiry). Each is handled on its own; the first
+        // error is kept and returned at the end, and the cursor does not
+        // advance while any payment is unsaved, so it is tried again.
+        let mut first_error: Option<AppError> = None;
         for payment in payments {
             newest = newest.max(payment.detected_at);
-
-            // On-chain rail switched off (default): never auto-credit it. The
-            // on-chain receive shape is unpinned, so we park the payment for
-            // the merchant instead of risking a wrong credit.
-            if matches!(payment.rail, crate::models::Rail::Onchain) && !self.onchain_rail_enabled {
-                let (addr, rail) = (payment.address.clone(), payment.rail.as_str().to_string());
-                let (vtxo, txid) = (payment.vtxo_id.clone(), payment.txid.clone());
-                let (amount, seen) = (payment.amount_sats, payment.detected_at);
-                let is_new = self
-                    .db
-                    .call(move |conn| {
-                        invoice::record_unmatched(
-                            conn,
-                            &invoice::UnmatchedInput {
-                                address: &addr,
-                                rail: &rail,
-                                amount_sats: amount,
-                                vtxo_id: vtxo.as_deref(),
-                                txid: txid.as_deref(),
-                                detected_at: seen,
-                                reason_override: Some("onchain_rail_disabled"),
-                            },
-                        )
-                    })
-                    .await?;
-                if is_new {
-                    tracing::warn!(
-                        amount_sats = payment.amount_sats,
-                        "on-chain payment seen while the on-chain rail is disabled; parked in unmatched_payments"
+            let wallet_seen_at = payment.detected_at;
+            match self.handle_payment(payment).await {
+                Ok(true) => {
+                    applied += 1;
+                    // Checkout pages waiting for this invoice, and the shop
+                    // notification, go out now rather than on their timers.
+                    crate::wake::invoice_changed();
+                    // How long from the wallet's own timestamp to credited (for
+                    // measuring checkout speed; whole seconds, wallet clock).
+                    tracing::info!(
+                        lag_secs = now_unix().saturating_sub(wallet_seen_at),
+                        "payment credited"
                     );
                 }
-                continue;
-            }
-
-            let address = payment.address.clone();
-            let invoice = self
-                .db
-                .call(move |conn| invoice::find_pending_by_address(conn, &address))
-                .await?;
-            // R6: completed after the invoice's deadline (plus skew grace)?
-            // Then it is a late payment even though `expire_due` has not
-            // flipped the invoice yet; deterministic on the wallet's time.
-            let mut late_reason: Option<&'static str> = None;
-            let invoice = invoice.filter(|i| {
-                if payment.detected_at > i.expires_at + invoice::LATE_PAYMENT_GRACE_SECS {
-                    late_reason = Some("paid_after_expiry");
-                    false
-                } else {
-                    true
-                }
-            });
-            // An underpaid invoice accepts a top-up only inside the short
-            // window after its first partial payment.
-            let invoice = match invoice {
-                Some(i) if i.status == crate::models::InvoiceStatus::Underpaid => {
-                    let (id, seen) = (i.id.clone(), payment.detected_at);
-                    let closed = self
-                        .db
-                        .call(move |conn| invoice::topup_window_closed(conn, &id, seen))
-                        .await?;
-                    if closed {
-                        late_reason = Some("topup_window_closed");
-                        None
-                    } else {
-                        Some(i)
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "a payment could not be saved; carrying on with the others");
+                    let now = now_unix();
+                    if let Err(note_err) =
+                        self.db.call(move |conn| note_save_trouble(conn, now)).await
+                    {
+                        tracing::warn!(error = %note_err, "could not note the payment-save trouble");
                     }
+                    first_error.get_or_insert(err);
                 }
-                other => other,
-            };
+            }
+        }
 
-            let Some(invoice) = invoice else {
-                // BETA-HARDENING: no PENDING invoice owns this address. If it
-                // belongs to an expired/closed invoice, the funds are in the
-                // till and MUST be recorded (late payment) rather than
-                // dropped. Unknown addresses (e.g. reserve funding) are
-                // ignored by `record_unmatched`.
-                let (addr, rail) = (payment.address.clone(), payment.rail.as_str().to_string());
-                let (vtxo, txid) = (payment.vtxo_id.clone(), payment.txid.clone());
-                let (amount, seen) = (payment.amount_sats, payment.detected_at);
-                let is_new = self
-                    .db
-                    .call(move |conn| {
-                        invoice::record_unmatched(
-                            conn,
-                            &invoice::UnmatchedInput {
-                                address: &addr,
-                                rail: &rail,
-                                amount_sats: amount,
-                                vtxo_id: vtxo.as_deref(),
-                                txid: txid.as_deref(),
-                                detected_at: seen,
-                                reason_override: late_reason,
-                            },
-                        )
-                    })
-                    .await?;
-                if is_new {
-                    tracing::warn!(
-                        amount_sats = payment.amount_sats,
-                        "late/unmatched payment recorded in unmatched_payments; merchant must reconcile"
-                    );
-                }
-                continue;
-            };
-
-            let store_id = invoice.store_id.clone();
-            let observed = invoice::ObservedPayment {
-                invoice_id: invoice.id.clone(),
-                rail: payment.rail.as_str().to_string(),
-                amount_sats: credited_amount(&payment, &invoice),
-                vtxo_id: payment.vtxo_id.clone(),
-                txid: payment.txid.clone(),
-                detected_at: payment.detected_at,
-                confirmed_at: payment.confirmed_at,
-            };
-
-            // A determinically-rejected payment (amount <= 0, or an illegal
-            // transition) can never succeed: log it and move on so the
-            // cursor advances past it. Aborting the tick here would freeze
-            // the cursor on the same batch forever — a silent,
-            // permanent payment-processing outage on one bad entry.
-            let outcome = match self
+        // Remember the entries that the database now provably holds. An entry
+        // that was ignored or whose write failed is not remembered, so it is
+        // looked at again next tick.
+        for p in looked_at {
+            let Some(key) = handled_key(&p) else { continue };
+            let (vtxo, txid) = (p.vtxo_id.clone(), p.txid.clone());
+            let held = self
                 .db
-                .call(move |conn| invoice::record_payment(conn, &observed))
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(err @ AppError::BadRequest(_)) | Err(err @ AppError::Conflict(_)) => {
-                    tracing::warn!(error = %err, "payment rejected as permanently unrecordable; skipping it");
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-
-            let Some((updated, status)) = outcome else {
-                continue;
-            };
-
-            applied += 1;
-            tracing::info!(
-                invoice_id = %updated.id,
-                status = %status,
-                amount_sats = updated.paid_sats,
-                "payment applied"
-            );
-
-            self.emit_invoice_event(&store_id, &updated, status).await;
+                .call(move |conn| invoice::already_recorded(conn, vtxo.as_deref(), txid.as_deref()))
+                .await?;
+            if held {
+                self.handled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+                    .insert(key);
+            }
         }
 
         // Advance and persist the cursor. Persisting after applying means a
@@ -382,7 +361,7 @@ impl PollingWatcher {
         // clocks, and a capped/truncated page must never let the cursor
         // jump past entries it never saw.
         let next_cursor = newest;
-        if next_cursor > since {
+        if first_error.is_none() && next_cursor > since {
             if let Ok(mut cursor) = self.cursor.lock() {
                 *cursor = next_cursor;
             }
@@ -416,11 +395,268 @@ impl PollingWatcher {
         let expired = self.db.call(invoice::expire_due).await?;
         for invoice in expired {
             tracing::info!(invoice_id = %invoice.id, "invoice expired");
-            self.emit_invoice_event(&invoice.store_id, &invoice, InvoiceStatus::Expired)
+            self.emit_invoice_event(&invoice.store_id, &invoice, InvoiceStatus::Expired, false)
                 .await;
         }
 
+        // Fill any gap in the shop's events (idempotent: an event already
+        // queued is not queued again). Two days is far inside how long
+        // delivered events are kept, so nothing is ever sent twice.
+        let recent = self
+            .db
+            .call(|conn| invoice::recently_finished(conn, 2 * 86_400, 200))
+            .await?;
+        for invoice in recent {
+            let store_id = invoice.store_id.clone();
+            self.emit_invoice_event(&store_id, &invoice, invoice.status, false)
+                .await;
+        }
+
+        // A payment that could not be saved: the rest of this check is done,
+        // and the error is reported (the cursor did not move, so it is retried).
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+
+        // Every payment the wallet showed is now saved (or parked).
+        self.db.call(|conn| clear_save_trouble(conn)).await?;
+
         Ok(applied)
+    }
+
+    /// Handle one payment the wallet showed. `Ok(true)` = credited to an
+    /// order, `Ok(false)` = nothing to credit (parked, ignored or already
+    /// held). An error means THIS payment could not be saved right now; the
+    /// caller carries on with the others and tries this one again next tick.
+    async fn handle_payment(&self, payment: WalletPayment) -> Result<bool, AppError> {
+        // EBP takes no regular (on-chain) Bitcoin payments. Money that still
+        // arrives that way (for example sent to an old invoice address) is
+        // never credited to an order: it is parked for the merchant to see.
+        if matches!(payment.rail, crate::models::Rail::Onchain) {
+            let (addr, rail) = (payment.address.clone(), payment.rail.as_str().to_string());
+            let (vtxo, txid) = (payment.vtxo_id.clone(), payment.txid.clone());
+            let (amount, seen) = (payment.amount_sats, payment.detected_at);
+            let is_new = self
+                .db
+                .call(move |conn| {
+                    invoice::record_unmatched(
+                        conn,
+                        &invoice::UnmatchedInput {
+                            address: &addr,
+                            rail: &rail,
+                            amount_sats: amount,
+                            vtxo_id: vtxo.as_deref(),
+                            txid: txid.as_deref(),
+                            detected_at: seen,
+                            reason_override: Some("onchain_rail_disabled"),
+                        },
+                    )
+                })
+                .await?;
+            if is_new {
+                tracing::warn!(
+                    amount_sats = payment.amount_sats,
+                    "on-chain payment seen; EBP does not take on-chain payments, so it is parked in unmatched_payments"
+                );
+            }
+            return Ok(false);
+        }
+
+        let address = payment.address.clone();
+        let seen_at = payment.detected_at;
+        let invoice = self
+            .db
+            .call(move |conn| invoice::find_creditable_by_address(conn, &address, seen_at))
+            .await?;
+        // R6: completed after the invoice's deadline (plus skew grace)?
+        // Then it is a late payment even though `expire_due` has not
+        // flipped the invoice yet; deterministic on the wallet's time.
+        let mut late_reason: Option<&'static str> = None;
+        // A payment that covers the whole invoice on an instant rail
+        // (Ark, Lightning) still completes it for a few hours after the
+        // deadline: the ASP honours Lightning invoices for 3 hours.
+        let invoice = invoice.filter(|i| {
+            if payment.detected_at > i.expires_at + invoice::LATE_PAYMENT_GRACE_SECS {
+                let ok = invoice::late_full_payment_ok(
+                    i,
+                    payment.rail.as_str(),
+                    credited_amount(&payment, i),
+                    payment.detected_at,
+                );
+                if ok {
+                    tracing::info!(
+                        invoice_id = %i.id,
+                        "full payment arrived after the deadline; completing the order"
+                    );
+                } else {
+                    late_reason = Some("paid_after_expiry");
+                }
+                ok
+            } else {
+                true
+            }
+        });
+        // An underpaid invoice accepts a top-up only inside the short
+        // window after its first partial payment. The same holds once such an
+        // invoice has expired: a late "full" payment never bypasses the window.
+        // (`topup_window_closed` is false while nothing has been paid yet, so
+        // checking every invoice is the same as checking only part-paid ones.)
+        let invoice = match invoice {
+            Some(i) => {
+                let (id, seen) = (i.id.clone(), payment.detected_at);
+                let closed = self
+                    .db
+                    .call(move |conn| invoice::topup_window_closed(conn, &id, seen))
+                    .await?;
+                if closed {
+                    late_reason = Some("topup_window_closed");
+                    None
+                } else {
+                    Some(i)
+                }
+            }
+            None => None,
+        };
+
+        let Some(invoice) = invoice else {
+            // BETA-HARDENING: no PENDING invoice owns this address. If it
+            // belongs to an expired/closed invoice, the funds are in the
+            // till and MUST be recorded (late payment) rather than
+            // dropped. Money at an address of no payment request is
+            // recorded too ("Money from elsewhere"), see `record_unmatched`.
+            self.park(&payment, late_reason).await?;
+            return Ok(false);
+        };
+
+        let store_id = invoice.store_id.clone();
+        let observed = invoice::ObservedPayment {
+            invoice_id: invoice.id.clone(),
+            rail: payment.rail.as_str().to_string(),
+            amount_sats: credited_amount(&payment, &invoice),
+            received_sats: Some(payment.amount_sats),
+            vtxo_id: payment.vtxo_id.clone(),
+            txid: payment.txid.clone(),
+            detected_at: payment.detected_at,
+            confirmed_at: payment.confirmed_at,
+        };
+
+        // A determinically-rejected payment (amount <= 0, or an illegal
+        // transition) can never succeed: log it and move on so the
+        // cursor advances past it. Aborting the tick here would freeze
+        // the cursor on the same batch forever — a silent,
+        // permanent payment-processing outage on one bad entry.
+        let outcome = match self
+            .db
+            .call(move |conn| invoice::record_payment(conn, &observed))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err @ AppError::BadRequest(_)) | Err(err @ AppError::Conflict(_)) => {
+                // This payment can never be credited to its order. Do not
+                // lose sight of it: park it under Alerts so the owner sees
+                // it and can refund or fulfil by hand.
+                tracing::warn!(error = %err, "payment rejected as permanently unrecordable; parking it under Alerts");
+                let (addr, rail) = (payment.address.clone(), payment.rail.as_str().to_string());
+                let (vtxo, txid) = (payment.vtxo_id.clone(), payment.txid.clone());
+                let (amount, seen) = (payment.amount_sats, payment.detected_at);
+                self.db
+                    .call(move |conn| {
+                        invoice::record_unmatched(
+                            conn,
+                            &invoice::UnmatchedInput {
+                                address: &addr,
+                                rail: &rail,
+                                amount_sats: amount,
+                                vtxo_id: vtxo.as_deref(),
+                                txid: txid.as_deref(),
+                                detected_at: seen,
+                                reason_override: Some("could_not_be_recorded"),
+                            },
+                        )
+                    })
+                    .await?;
+                return Ok(false);
+            }
+            Err(err) => {
+                // Not a verdict on the payment: something on our side failed (a
+                // busy database, a lost race). The caller notes the trouble; the
+                // cursor stays put and the payment is tried again next tick.
+                return Err(err);
+            }
+        };
+
+        let Some((updated, status)) = outcome else {
+            // Not counted. Either the database already holds this payment (a
+            // repeat), or the invoice would not take it: for example a part
+            // payment that reached an invoice which expired in the meantime.
+            // The money is in the wallet either way, so it is written down
+            // under Alerts unless it is already held somewhere. (Before, this
+            // returned quietly and such a payment was never recorded.)
+            let (vtxo, txid) = (payment.vtxo_id.clone(), payment.txid.clone());
+            let held = self
+                .db
+                .call(move |conn| invoice::already_recorded(conn, vtxo.as_deref(), txid.as_deref()))
+                .await?;
+            if !held {
+                self.park(&payment, late_reason.or(Some("paid_after_expiry")))
+                    .await?;
+            }
+            return Ok(false);
+        };
+
+        tracing::info!(
+            invoice_id = %updated.id,
+            status = %status,
+            amount_sats = updated.paid_sats,
+            "payment applied"
+        );
+
+        self.emit_invoice_event(&store_id, &updated, status, true)
+            .await;
+        Ok(true)
+    }
+
+    /// Write a payment that is not counted to an order down under Alerts
+    /// (`unmatched_payments`), so money in the wallet is never unexplained.
+    async fn park(
+        &self,
+        payment: &WalletPayment,
+        reason: Option<&'static str>,
+    ) -> Result<(), AppError> {
+        let (addr, rail) = (payment.address.clone(), payment.rail.as_str().to_string());
+        let (vtxo, txid) = (payment.vtxo_id.clone(), payment.txid.clone());
+        let (amount, seen) = (payment.amount_sats, payment.detected_at);
+        let is_new = self
+            .db
+            .call(move |conn| {
+                let is_new = invoice::record_unmatched(
+                    conn,
+                    &invoice::UnmatchedInput {
+                        address: &addr,
+                        rail: &rail,
+                        amount_sats: amount,
+                        vtxo_id: vtxo.as_deref(),
+                        txid: txid.as_deref(),
+                        detected_at: seen,
+                        reason_override: reason,
+                    },
+                )?;
+                // Money for an invoice from the Invoices tab that arrived after it
+                // stopped taking payments: one phone notice, the first time only
+                // (no amount, number or name, like every alert).
+                if is_new && late_payment_is_for_manual_invoice(conn, &addr, amount, seen)? {
+                    crate::alerts::queue_notice(conn, "invoice_paid_late")?;
+                }
+                Ok(is_new)
+            })
+            .await?;
+        if is_new {
+            tracing::warn!(
+                amount_sats = payment.amount_sats,
+                "late/unmatched payment recorded in unmatched_payments; merchant must reconcile"
+            );
+        }
+        Ok(())
     }
 
     async fn emit_invoice_event(
@@ -428,7 +664,37 @@ impl PollingWatcher {
         store_id: &str,
         invoice: &crate::models::Invoice,
         status: InvoiceStatus,
+        // True only right after a payment was saved. The gap-filling pass over
+        // recently finished invoices calls this every check; shop events are
+        // de-duplicated by the outbox, but the phone notice is not, so it is
+        // only queued here (it repeated every minute in 0.3.3-rc2/rc3).
+        new_payment: bool,
     ) {
+        // An invoice the owner made on the Invoices tab is not a shop order:
+        // no shop webhook. A payment that makes it paid queues one phone
+        // notice instead (no amount, number or name, like every alert).
+        let (inv_id, paid) = (
+            invoice.id.clone(),
+            new_payment && matches!(status, InvoiceStatus::Paid | InvoiceStatus::Overpaid),
+        );
+        match self
+            .db
+            .call(move |conn| {
+                let manual = crate::manual_invoice::is_manual(conn, &inv_id)?;
+                if manual && paid {
+                    crate::alerts::queue_notice(conn, "invoice_paid")?;
+                }
+                Ok(manual)
+            })
+            .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "could not check the invoice's source; no webhook queued");
+                return;
+            }
+        }
         let store_id = store_id.to_string();
         let store = match self.db.call(move |conn| store::get(conn, &store_id)).await {
             Ok(Some(store)) => store,
@@ -590,6 +856,9 @@ fn upsert_vtxo_expiry(
 }
 
 #[cfg(test)]
+mod simulation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::invoice::NewInvoice;
@@ -605,7 +874,6 @@ mod tests {
         fn receive_addresses(&self, invoice_id: &str) -> Result<ReceiveAddresses, WalletError> {
             Ok(ReceiveAddresses {
                 ark_address: format!("ark1q{invoice_id}"),
-                onchain_address: format!("bc1q{invoice_id}"),
             })
         }
 
@@ -653,7 +921,6 @@ mod tests {
                     rate_source: None,
                     rate_locked_at: None,
                     ark_address: "ark1qinv_1".to_string(),
-                    onchain_address: "bc1qinv_1".to_string(),
                     expires_at: now_unix() + 1200,
                     confs_required: 1,
                     metadata_json: "{}".to_string(),
@@ -708,6 +975,45 @@ mod tests {
             .unwrap();
         assert_eq!(invoice.status, InvoiceStatus::Paid);
         assert_eq!(invoice.paid_sats, 1000);
+    }
+
+    #[tokio::test]
+    async fn a_payment_to_a_replaced_lightning_invoice_still_finds_its_order() {
+        // A fresh Lightning invoice replaced the first one, but the customer
+        // paid the first: the Ark server can accept it a while after its
+        // written end. It must count toward the same order, not go missing.
+        let (db, store_id) = setup(vec![]).await;
+        db.call(|c| {
+            invoice::set_lightning_invoice(c, "inv_1", "lntbs10030n1pold", None)?;
+            invoice::set_lightning_invoice(c, "inv_1", "lntbs10030n1pnew", None)
+        })
+        .await
+        .unwrap();
+        let watcher = PollingWatcher::new(
+            Arc::new(FakeWallet {
+                payments: vec![WalletPayment {
+                    address: "lntbs10030n1pold".to_string(),
+                    rail: Rail::Ark,
+                    amount_sats: 1000,
+                    vtxo_id: Some("ln_old:0".to_string()),
+                    txid: None,
+                    detected_at: now_unix(),
+                    confirmed_at: None,
+                }],
+                vtxos: vec![],
+            }),
+            db.clone(),
+            Arc::new(WebhookEmitter::new(1)),
+            Duration::from_secs(1),
+            604_800,
+        );
+        assert_eq!(watcher.tick().await.unwrap(), 1, "credited to its order");
+        let invoice = db
+            .call(move |conn| invoice::get(conn, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(invoice.status, InvoiceStatus::Paid);
     }
 
     #[tokio::test]
@@ -778,7 +1084,6 @@ mod tests {
             rate_source: None,
             rate_locked_at: None,
             ark_address: String::new(),
-            onchain_address: String::new(),
             expires_at: 0,
             paid_at: None,
             paid_sats: 0,
@@ -836,8 +1141,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onchain_payment_is_parked_not_credited_when_the_rail_is_disabled() {
+    async fn money_that_arrives_on_chain_is_parked_never_credited() {
+        // EBP takes no on-chain payments. An old invoice may still hold the
+        // on-chain address it was given earlier; money sent there must be shown
+        // to the merchant, not credited.
         let (db, store_id) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET onchain_address = 'bc1qinv_1' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
         let watcher = PollingWatcher::new(
             Arc::new(FakeWallet {
                 payments: vec![onchain_payment()],
@@ -847,8 +1164,7 @@ mod tests {
             Arc::new(WebhookEmitter::new(1)),
             Duration::from_secs(1),
             604_800,
-        )
-        .with_onchain_rail(false);
+        );
 
         assert_eq!(watcher.tick().await.unwrap(), 0, "must not credit");
 
@@ -873,22 +1189,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onchain_history_entries_are_never_credited_directly() {
-        // Even with the rail on, a history-feed on-chain receipt (possibly
-        // unconfirmed, replaceable) must not credit the invoice.
+    async fn on_chain_money_to_an_address_no_invoice_owns_is_written_down_not_credited() {
+        // For example money sent to an address of this server outside any
+        // invoice: nothing is credited, and it is written down once as money
+        // from elsewhere so the owner can see where it came from.
         let (db, store_id) = setup(vec![]).await;
+        let mut stray = onchain_payment();
+        stray.address = "bc1qsomeoneelse".to_string();
         let watcher = PollingWatcher::new(
             Arc::new(FakeWallet {
-                payments: vec![onchain_payment()],
+                payments: vec![stray],
                 vtxos: vec![],
             }),
             db.clone(),
             Arc::new(WebhookEmitter::new(1)),
             Duration::from_secs(1),
             604_800,
-        )
-        .with_onchain_rail(true);
-
+        );
         assert_eq!(watcher.tick().await.unwrap(), 0);
         let invoice = db
             .call(move |conn| invoice::get(conn, &store_id, "inv_1"))
@@ -896,199 +1213,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(invoice.status, InvoiceStatus::Pending);
-    }
-
-    /// Wallet whose on-chain view is scripted by the test.
-    struct ChainWallet {
-        confirmations: std::sync::atomic::AtomicI64,
-    }
-
-    impl WalletAdapter for ChainWallet {
-        fn receive_addresses(&self, id: &str) -> Result<ReceiveAddresses, WalletError> {
-            FakeWallet {
-                payments: vec![],
-                vtxos: vec![],
-            }
-            .receive_addresses(id)
-        }
-        fn balance_sats(&self) -> Result<i64, WalletError> {
-            Ok(0)
-        }
-        fn poll_payments(&self, _since: i64) -> Result<Vec<WalletPayment>, WalletError> {
-            Ok(vec![])
-        }
-        fn poll_onchain(
-            &self,
-            watch: &[String],
-        ) -> Result<Vec<crate::wallet::OnchainObservation>, WalletError> {
-            let c = self.confirmations.load(std::sync::atomic::Ordering::SeqCst);
-            Ok(watch
-                .iter()
-                .filter(|a| a.as_str() == "bc1qinv_1")
-                .map(|a| crate::wallet::OnchainObservation {
-                    address: a.clone(),
-                    txid: "tx1".into(),
-                    vout: 0,
-                    amount_sats: 1000,
-                    confirmations: c,
-                })
-                .collect())
-        }
-        fn health(&self) -> WalletHealth {
-            FakeWallet {
-                payments: vec![],
-                vtxos: vec![],
-            }
-            .health()
-        }
-    }
-
-    fn chain_watcher(db: &Db, wallet: Arc<ChainWallet>, min: i64) -> PollingWatcher {
-        PollingWatcher::new(
-            wallet,
-            db.clone(),
-            Arc::new(WebhookEmitter::new(1)),
-            Duration::from_secs(1),
-            604_800,
-        )
-        .with_onchain_rail(true)
-        .with_onchain_min_confirmations(min)
-    }
-
-    #[tokio::test]
-    async fn onchain_payment_credits_only_once_confirmed() {
-        let (db, store_id) = setup(vec![]).await;
-        let wallet = Arc::new(ChainWallet {
-            confirmations: std::sync::atomic::AtomicI64::new(0),
-        });
-        let watcher = chain_watcher(&db, Arc::clone(&wallet), 1);
-
-        // In the mempool: seen, not credited (RBF-replaceable).
-        assert_eq!(watcher.tick().await.unwrap(), 0);
-        let sid = store_id.clone();
-        let inv = db
-            .call(move |c| invoice::get(c, &sid, "inv_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(inv.status, InvoiceStatus::Pending);
-        let depth = db
-            .call(|c| invoice::onchain_seen_depth(c, "inv_1"))
+        let parked: (i64, String) = db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*), MAX(reason) FROM unmatched_payments WHERE invoice_id IS NULL",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
             .await
             .unwrap();
-        assert_eq!(depth, Some(0));
-
-        // One block later: credited exactly once.
-        wallet
-            .confirmations
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(watcher.tick().await.unwrap(), 1);
-        assert_eq!(watcher.tick().await.unwrap(), 0);
-        let inv = db
-            .call(move |c| invoice::get(c, &store_id, "inv_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(inv.status, InvoiceStatus::Paid);
-        assert_eq!(inv.paid_sats, 1000);
-    }
-
-    #[tokio::test]
-    async fn min_confirmations_is_respected() {
-        let (db, store_id) = setup(vec![]).await;
-        let wallet = Arc::new(ChainWallet {
-            confirmations: std::sync::atomic::AtomicI64::new(1),
-        });
-        let watcher = chain_watcher(&db, Arc::clone(&wallet), 3);
-        assert_eq!(watcher.tick().await.unwrap(), 0);
-        wallet
-            .confirmations
-            .store(3, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(watcher.tick().await.unwrap(), 1);
-        let inv = db
-            .call(move |c| invoice::get(c, &store_id, "inv_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(inv.status, InvoiceStatus::Paid);
-    }
-
-    #[tokio::test]
-    async fn invoice_with_a_seen_onchain_payment_is_held_past_its_deadline() {
-        let (db, store_id) = setup(vec![]).await;
-        let wallet = Arc::new(ChainWallet {
-            confirmations: std::sync::atomic::AtomicI64::new(0),
-        });
-        let watcher = chain_watcher(&db, Arc::clone(&wallet), 1);
-        assert_eq!(watcher.tick().await.unwrap(), 0); // seen, unconfirmed
-
-        // The deadline passes while the payment is still in the mempool.
-        db.call(|c| {
-            c.execute(
-                "UPDATE invoices SET expires_at = ?1 WHERE id = 'inv_1'",
-                [now_unix() - 60],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert_eq!(watcher.tick().await.unwrap(), 0);
-        let sid = store_id.clone();
-        let inv = db
-            .call(move |c| invoice::get(c, &sid, "inv_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(inv.status, InvoiceStatus::Pending, "held open, not expired");
-
-        // It confirms after the deadline: still credited (first seen in time).
-        wallet
-            .confirmations
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(watcher.tick().await.unwrap(), 1);
-        let inv = db
-            .call(move |c| invoice::get(c, &store_id, "inv_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(inv.status, InvoiceStatus::Paid);
-    }
-
-    #[tokio::test]
-    async fn unseen_expired_invoice_is_not_held_and_late_confirmation_is_parked() {
-        let (db, store_id) = setup(vec![]).await;
-        let wallet = Arc::new(ChainWallet {
-            confirmations: std::sync::atomic::AtomicI64::new(0),
-        });
-        let watcher = chain_watcher(&db, Arc::clone(&wallet), 1);
-        // Deadline passes BEFORE anything is seen: the invoice expires.
-        db.call(|c| {
-            c.execute(
-                "UPDATE invoices SET expires_at = ?1 WHERE id = 'inv_1'",
-                [now_unix() - 600],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        wallet
-            .confirmations
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        watcher.tick().await.unwrap();
-        let inv = db
-            .call(move |c| invoice::get(c, &store_id, "inv_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(inv.status, InvoiceStatus::Paid);
-        let parked: i64 = db
-            .call(|c| Ok(c.query_row("SELECT COUNT(*) FROM unmatched_payments", [], |r| r.get(0))?))
-            .await
-            .unwrap();
-        assert_eq!(
-            parked, 1,
-            "late money is parked for the merchant, never lost"
-        );
+        assert_eq!(parked, (1, "unknown_address".to_string()));
     }
 
     #[tokio::test]
@@ -1161,9 +1296,969 @@ mod tests {
         assert_eq!(reason, "paid_after_expiry");
     }
 
+    async fn queued_notices(db: &Db) -> String {
+        db.call(|c| Ok(crate::settings::get(c, "alert_notices")?.unwrap_or_default()))
+            .await
+            .unwrap()
+    }
+
+    async fn trouble_showing(db: &Db) -> bool {
+        db.call(|c| Ok(save_trouble_showing(c, now_unix())))
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn tick_ignores_unknown_addresses() {
+    async fn a_payment_that_cannot_be_saved_shows_trouble_alerts_once_and_clears_when_saved() {
+        let (db, store_id) = setup(vec![]).await;
+        let watcher = late_watcher(&db, vec![ark_payment("vtxo_a", 1000)]);
+        // Make the invoice update change nothing, as a lost race would.
+        db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_update BEFORE UPDATE ON invoices BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // First failure: trouble shows on Home, but no phone alert yet.
+        assert!(watcher.tick().await.is_err());
+        assert!(trouble_showing(&db).await);
+        assert_eq!(queued_notices(&db).await, "");
+
+        // Still failing after five minutes: exactly one phone alert.
+        db.call(|c| crate::settings::set(c, SAVE_TROUBLE_KEY, &(now_unix() - 400).to_string()))
+            .await
+            .unwrap();
+        assert!(watcher.tick().await.is_err());
+        assert!(watcher.tick().await.is_err());
+        assert_eq!(queued_notices(&db).await, "payment_not_saved");
+        db.call(|c| crate::settings::set(c, "alert_notices", ""))
+            .await
+            .unwrap();
+        assert!(watcher.tick().await.is_err());
+        assert_eq!(queued_notices(&db).await, "", "no repeat alert");
+
+        // The cause goes away: the payment is saved and the trouble clears.
+        db.call(|conn| {
+            conn.execute_batch("DROP TRIGGER no_update;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(watcher.tick().await.unwrap(), 1);
+        assert!(!trouble_showing(&db).await);
+        let invoice = db
+            .call(move |conn| invoice::get(conn, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(invoice.status, InvoiceStatus::Paid);
+    }
+
+    fn extra_invoice(store_id: &str, id: &str, expires_in: i64) -> NewInvoice {
+        NewInvoice {
+            id: id.to_string(),
+            store_id: store_id.to_string(),
+            order_id: Some(format!("wc-{id}")),
+            amount_sats: 1000,
+            fiat_currency: None,
+            fiat_amount: None,
+            rate: None,
+            rate_source: None,
+            rate_locked_at: None,
+            ark_address: format!("ark1q{id}"),
+            expires_at: now_unix() + expires_in,
+            confs_required: 1,
+            metadata_json: "{}".to_string(),
+        }
+    }
+
+    async fn status_of(db: &Db, store_id: &str, id: &str) -> InvoiceStatus {
+        let (store_id, id) = (store_id.to_string(), id.to_string());
+        db.call(move |conn| invoice::get(conn, &store_id, &id))
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    #[tokio::test]
+    async fn one_payment_that_cannot_be_saved_does_not_hold_up_the_others() {
+        let (db, store_id) = setup(vec![]).await;
+        let sid = store_id.clone();
+        db.call(move |conn| {
+            invoice::insert(conn, &extra_invoice(&sid, "inv_2", 1200))?;
+            invoice::insert(conn, &extra_invoice(&sid, "inv_3", -10))
+        })
+        .await
+        .unwrap();
+        let mut second = ark_payment("vtxo_b", 1000);
+        second.address = "ark1qinv_2".to_string();
+        let watcher = late_watcher(&db, vec![ark_payment("vtxo_a", 1000), second]);
+        // Only inv_1's update fails (as a lost race would).
+        db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_update_1 BEFORE UPDATE ON invoices WHEN NEW.id = 'inv_1' BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            watcher.tick().await.is_err(),
+            "the unsaved payment is still reported"
+        );
+        assert_eq!(
+            status_of(&db, &store_id, "inv_2").await,
+            InvoiceStatus::Paid
+        );
+        assert_eq!(
+            status_of(&db, &store_id, "inv_1").await,
+            InvoiceStatus::Pending
+        );
+        // Expiry still ran in the same check.
+        assert_eq!(
+            status_of(&db, &store_id, "inv_3").await,
+            InvoiceStatus::Expired
+        );
+        assert!(trouble_showing(&db).await);
+        // The cursor did not move past the unsaved payment.
+        let cursor = db
+            .call(|c| crate::db::get_setting(c, HISTORY_CURSOR_KEY))
+            .await
+            .unwrap();
+        assert!(
+            cursor.is_none(),
+            "cursor stays put while a payment is unsaved"
+        );
+
+        // The cause goes away: the unsaved one is saved, the saved one is not doubled.
+        db.call(|conn| {
+            conn.execute_batch("DROP TRIGGER no_update_1;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(watcher.tick().await.unwrap(), 1);
+        assert_eq!(
+            status_of(&db, &store_id, "inv_1").await,
+            InvoiceStatus::Paid
+        );
+        let paid: i64 = db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT paid_sats FROM invoices WHERE id = 'inv_2'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(paid, 1000, "not credited twice");
+        assert!(!trouble_showing(&db).await);
+    }
+
+    #[tokio::test]
+    async fn the_unsaved_payment_line_stays_for_as_long_as_the_trouble_does() {
         let (db, _) = setup(vec![]).await;
+        // The trouble began two days ago and is still happening now.
+        db.call(|c| {
+            crate::settings::set(c, SAVE_TROUBLE_KEY, &(now_unix() - 172_800).to_string())?;
+            note_save_trouble(c, now_unix())
+        })
+        .await
+        .unwrap();
+        assert!(trouble_showing(&db).await);
+        // If it stopped being refreshed (the watcher itself is gone) it expires.
+        db.call(|c| {
+            crate::settings::set(
+                c,
+                SAVE_TROUBLE_SEEN_KEY,
+                &(now_unix() - 172_800).to_string(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!trouble_showing(&db).await);
+    }
+
+    #[tokio::test]
+    async fn a_short_hiccup_clears_without_any_phone_alert() {
+        let (db, _) = setup(vec![]).await;
+        let watcher = late_watcher(&db, vec![ark_payment("vtxo_a", 1000)]);
+        db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_update BEFORE UPDATE ON invoices BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(watcher.tick().await.is_err());
+        db.call(|conn| {
+            conn.execute_batch("DROP TRIGGER no_update;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(watcher.tick().await.unwrap(), 1);
+        assert!(!trouble_showing(&db).await);
+        assert_eq!(queued_notices(&db).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_payment_that_can_never_be_counted_is_parked_under_alerts_not_skipped() {
+        let (db, _) = setup(vec![]).await;
+        // A zero-sat entry on an open invoice's address is refused for good.
+        let watcher = late_watcher(&db, vec![ark_payment("vtxo_zero", 0)]);
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        let reason: String = db
+            .call(|conn| {
+                Ok(conn.query_row("SELECT reason FROM unmatched_payments", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reason, "could_not_be_recorded");
+        assert!(!trouble_showing(&db).await, "a verdict is not trouble");
+    }
+
+    /// Expire `inv_1` as if its 20-minute countdown ended `ago` seconds back.
+    async fn expire_inv_1(db: &Db, ago: i64) {
+        db.call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'expired', expires_at = ?1 WHERE id = 'inv_1'",
+                [now_unix() - ago],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    fn late_watcher(db: &Db, payments: Vec<WalletPayment>) -> PollingWatcher {
+        PollingWatcher::new(
+            Arc::new(FakeWallet {
+                payments,
+                vtxos: vec![],
+            }),
+            db.clone(),
+            Arc::new(WebhookEmitter::new(1)),
+            Duration::from_secs(1),
+            604_800,
+        )
+    }
+
+    fn ark_payment(vtxo: &str, sats: i64) -> WalletPayment {
+        WalletPayment {
+            address: "ark1qinv_1".to_string(),
+            rail: Rail::Ark,
+            amount_sats: sats,
+            vtxo_id: Some(vtxo.to_string()),
+            txid: None,
+            detected_at: now_unix(),
+            confirmed_at: None,
+        }
+    }
+
+    async fn count(db: &Db, sql: &'static str) -> i64 {
+        db.call(move |c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .await
+            .unwrap()
+    }
+
+    /// Fuzz: random streams of wallet history, as the watcher really sees it, across
+    /// several invoices at once. Payments to each invoice (part, exact, over), money to
+    /// addresses nobody issued, the same coin reported again (with the same or a
+    /// different amount or address), entries in a new order on every read, and server
+    /// restarts between reads. Whatever happens:
+    /// - a coin is counted at most once, anywhere;
+    /// - it is counted only to the invoice whose address it was sent to, and only with an
+    ///   amount the wallet reported for it;
+    /// - no coin is lost: each one is either counted or written down for the owner;
+    /// - each invoice's received total is exactly the sum of what was counted to it, and
+    ///   its status follows that total.
+    #[tokio::test]
+    async fn fuzz_payment_streams_are_counted_once_and_only_to_their_own_invoice() {
+        // Each case runs a whole little shop, so the long run is capped.
+        for case in 0..crate::fuzz::cases(60).min(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x9E37_79B9_7F4A_7C15, case);
+            let db = Db::open(":memory:").unwrap();
+            let (store, _, _) = db
+                .call(|conn| store::create(conn, "Shop", None))
+                .await
+                .unwrap();
+            let n_inv = 2 + rng.below(4) as usize;
+            let mut amounts = Vec::new();
+            for i in 0..n_inv {
+                let amount = 1_000 + rng.below(49_000) as i64;
+                amounts.push(amount);
+                let store_id = store.id.clone();
+                db.call(move |conn| {
+                    invoice::insert(
+                        conn,
+                        &NewInvoice {
+                            id: format!("inv_{i}"),
+                            store_id,
+                            order_id: Some(format!("wc-{i}")),
+                            amount_sats: amount,
+                            fiat_currency: None,
+                            fiat_amount: None,
+                            rate: None,
+                            rate_source: None,
+                            rate_locked_at: None,
+                            ark_address: format!("ark1qinv_{i}"),
+                            expires_at: now_unix() + 1200,
+                            confs_required: 1,
+                            metadata_json: "{}".to_string(),
+                        },
+                    )
+                })
+                .await
+                .unwrap();
+            }
+            let mut history: Vec<WalletPayment> = Vec::new();
+            let mut watcher = late_watcher(&db, vec![]);
+            let steps = 3 + rng.below(25);
+            for step in 0..steps {
+                let pick = rng.below(10);
+                let entry = if pick < 5 || history.is_empty() {
+                    // A payment to one of the invoices: part, exact or over.
+                    let i = rng.below(n_inv as u64) as usize;
+                    let sats = match rng.below(3) {
+                        0 => 1 + rng.below(amounts[i] as u64) as i64,
+                        1 => amounts[i],
+                        _ => amounts[i] + 1 + rng.below(5_000) as i64,
+                    };
+                    WalletPayment {
+                        address: format!("ark1qinv_{i}"),
+                        rail: Rail::Ark,
+                        amount_sats: sats,
+                        vtxo_id: Some(format!("v{case}_{step}")),
+                        txid: None,
+                        detected_at: now_unix(),
+                        confirmed_at: None,
+                    }
+                } else if pick < 7 {
+                    // Money to an address no invoice has.
+                    WalletPayment {
+                        address: format!("ark1qstranger{}", rng.below(3)),
+                        rail: Rail::Ark,
+                        amount_sats: 1 + rng.below(10_000) as i64,
+                        vtxo_id: Some(format!("v{case}_{step}")),
+                        txid: None,
+                        detected_at: now_unix(),
+                        confirmed_at: None,
+                    }
+                } else {
+                    // The same coin reported again, maybe with a changed amount or address.
+                    let mut again = history[rng.below(history.len() as u64) as usize].clone();
+                    if rng.below(2) == 0 {
+                        again.amount_sats = 1 + rng.below(60_000) as i64;
+                    }
+                    if rng.below(3) == 0 {
+                        again.address = format!("ark1qinv_{}", rng.below(n_inv as u64));
+                    }
+                    again
+                };
+                history.push(entry);
+                // Every read may list the history in another order.
+                for k in (1..history.len()).rev() {
+                    history.swap(k, rng.below(k as u64 + 1) as usize);
+                }
+                if rng.below(4) == 0 {
+                    // A restart: a new watcher on the same database.
+                    watcher = late_watcher(&db, history.clone());
+                } else {
+                    watcher = PollingWatcher {
+                        wallet: Arc::new(FakeWallet {
+                            payments: history.clone(),
+                            vtxos: vec![],
+                        }),
+                        ..watcher
+                    };
+                }
+                let _ = watcher.tick().await;
+            }
+
+            let rows: Vec<(String, String, i64)> = db
+                .call(|c| {
+                    let mut st = c.prepare(
+                        "SELECT p.vtxo_id, i.ark_address, p.amount_sats
+                         FROM payments p JOIN invoices i ON i.id = p.invoice_id",
+                    )?;
+                    let v = st
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(v)
+                })
+                .await
+                .unwrap();
+            let parked: Vec<String> = db
+                .call(|c| {
+                    let mut st = c.prepare(
+                        "SELECT vtxo_id FROM unmatched_payments WHERE vtxo_id IS NOT NULL",
+                    )?;
+                    let v = st
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(v)
+                })
+                .await
+                .unwrap();
+            let ctx = format!("case {case} (EBP_FUZZ_CASES to repeat), history {history:?}");
+            let mut counted = std::collections::HashSet::new();
+            for (vtxo, addr, sats) in &rows {
+                assert!(
+                    counted.insert(vtxo.clone()),
+                    "coin {vtxo} counted twice: {ctx}"
+                );
+                assert!(
+                    history.iter().any(|h| h.vtxo_id.as_deref() == Some(vtxo.as_str())
+                        && &h.address == addr
+                        && h.amount_sats == *sats),
+                    "coin {vtxo} counted to {addr} with {sats} sats, which the wallet never reported: {ctx}"
+                );
+                assert!(
+                    !addr.contains("stranger"),
+                    "a stranger's coin was counted: {ctx}"
+                );
+                assert!(
+                    !parked.contains(vtxo),
+                    "coin {vtxo} was both counted and written down as not counted: {ctx}"
+                );
+            }
+            for h in &history {
+                let v = h.vtxo_id.clone().unwrap();
+                assert!(
+                    counted.contains(&v) || parked.contains(&v),
+                    "coin {v} was neither counted nor written down: {ctx}"
+                );
+            }
+            for (i, amount) in amounts.iter().enumerate() {
+                let id = format!("inv_{i}");
+                let (paid, status): (i64, String) = db
+                    .call(move |c| {
+                        Ok(c.query_row(
+                            "SELECT paid_sats, status FROM invoices WHERE id = ?1",
+                            [&id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?)
+                    })
+                    .await
+                    .unwrap();
+                let addr = format!("ark1qinv_{i}");
+                let sum: i64 = rows.iter().filter(|r| r.1 == addr).map(|r| r.2).sum();
+                assert_eq!(
+                    paid, sum,
+                    "invoice {i}: received total vs counted coins: {ctx}"
+                );
+                let want = if sum == 0 {
+                    "pending"
+                } else {
+                    invoice::status_after_payment(sum, *amount).as_str()
+                };
+                assert_eq!(
+                    status, want,
+                    "invoice {i} status for {sum} of {amount}: {ctx}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_missed_earlier_is_queued_once_by_the_next_check() {
+        let (db, store_id) = setup(vec![]).await;
+        db.call(move |c| {
+            store::set_webhook(c, &store_id, Some("https://shop.example.com/hook"), true)
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+        // Expired by a page view (no event queued), as `expire_if_due` does.
+        expire_inv_1(&db, 600).await;
+        let watcher = late_watcher(&db, vec![]);
+        watcher.tick().await.unwrap();
+        watcher.tick().await.unwrap();
+        let sql = "SELECT COUNT(*) FROM webhook_deliveries WHERE event = 'invoice.expired'";
+        assert_eq!(count(&db, sql).await, 1, "queued once, never twice");
+    }
+
+    async fn status_and_paid(db: &Db) -> (String, i64) {
+        db.call(|c| {
+            Ok(c.query_row(
+                "SELECT status, paid_sats FROM invoices WHERE id = 'inv_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_part_payment_reaching_an_invoice_that_just_expired_is_written_down() {
+        // Found by review (26 November 2026): a part payment seen inside the
+        // 2-minute grace, or even before the deadline, on an invoice that had
+        // already been flipped to expired, was refused by record_payment and
+        // then dropped without a trace, every tick, forever.
+        let (db, _) = setup(vec![]).await;
+        expire_inv_1(&db, 30).await;
+        let mut before_deadline = ark_payment("v_part_a", 300);
+        before_deadline.detected_at = now_unix() - 60;
+        let in_grace = ark_payment("v_part_b", 400);
+        let watcher = late_watcher(&db, vec![before_deadline, in_grace]);
+        assert_eq!(
+            watcher.tick().await.unwrap(),
+            0,
+            "a part payment never revives an expired invoice"
+        );
+        let parked = "SELECT COUNT(*) FROM unmatched_payments WHERE invoice_id = 'inv_1' AND reason = 'paid_after_expiry'";
+        assert_eq!(
+            count(&db, parked).await,
+            2,
+            "both are written down with their invoice"
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM payments").await,
+            0,
+            "and not counted"
+        );
+        // Remembered: written once, and the next check skips them.
+        watcher.tick().await.unwrap();
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            2
+        );
+        assert_eq!(status_and_paid(&db).await, ("expired".to_string(), 0));
+    }
+
+    /// `inv_1` (1,000 sats) got a first part payment of 400 sats 20 minutes ago.
+    async fn part_paid_20_minutes_ago(db: &Db) {
+        db.call(|c| {
+            let first = invoice::ObservedPayment {
+                invoice_id: "inv_1".into(),
+                rail: "ark".into(),
+                amount_sats: 400,
+                received_sats: Some(400),
+                vtxo_id: Some("v_first".into()),
+                txid: None,
+                detected_at: now_unix() - 1_200,
+                confirmed_at: None,
+            };
+            invoice::record_payment(c, &first)?.expect("counted");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_top_up_written_down_as_too_late_is_never_also_counted_after_expiry() {
+        // Found by review (26 November 2026): after the invoice expired and the
+        // hourly full pass (or a restart) looked at the parked top-up again, it
+        // counted as a "full late payment" too: the same money in two places.
+        let (db, _) = setup(vec![]).await;
+        part_paid_20_minutes_ago(&db).await;
+        let mut top_up = ark_payment("v_rest", 600);
+        top_up.detected_at = now_unix() - 120; // 18 minutes after the first: window closed
+        let watcher = late_watcher(&db, vec![top_up]);
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        let parked = "SELECT COUNT(*) FROM unmatched_payments WHERE reason = 'topup_window_closed'";
+        assert_eq!(count(&db, parked).await, 1);
+        // The invoice expires; then everything is looked at again.
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET status = 'expired', expires_at = ?1 WHERE id = 'inv_1'",
+                [now_unix() - 30],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        watcher.handled.lock().unwrap().1 = 1;
+        assert_eq!(
+            watcher.tick().await.unwrap(),
+            0,
+            "not counted on the second look"
+        );
+        assert_eq!(status_and_paid(&db).await, ("expired".to_string(), 400));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM payments").await, 1);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_top_up_first_seen_after_expiry_still_respects_the_window() {
+        let (db, _) = setup(vec![]).await;
+        part_paid_20_minutes_ago(&db).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET status = 'expired', expires_at = ?1 WHERE id = 'inv_1'",
+                [now_unix() - 30],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mut top_up = ark_payment("v_rest", 600);
+        top_up.detected_at = now_unix() - 120;
+        let watcher = late_watcher(&db, vec![top_up]);
+        assert_eq!(
+            watcher.tick().await.unwrap(),
+            0,
+            "the top-up window applies after expiry too"
+        );
+        let parked = "SELECT COUNT(*) FROM unmatched_payments WHERE reason = 'topup_window_closed'";
+        assert_eq!(count(&db, parked).await, 1);
+        assert_eq!(status_and_paid(&db).await, ("expired".to_string(), 400));
+    }
+
+    #[tokio::test]
+    async fn a_full_payment_just_after_the_deadline_still_completes_the_order() {
+        // The fixes above must not stop the rule that a full payment inside
+        // the late window completes an expired invoice.
+        let (db, _) = setup(vec![]).await;
+        expire_inv_1(&db, 30).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_full", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1);
+        assert_eq!(status_and_paid(&db).await, ("paid".to_string(), 1000));
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            0
+        );
+    }
+
+    // Found by mutation testing (26 November 2026): the exact lengths of the
+    // late window, the top-up window and the clock-skew grace.
+    #[tokio::test]
+    async fn a_full_payment_two_hours_late_still_completes_the_order() {
+        let (db, _) = setup(vec![]).await;
+        expire_inv_1(&db, 2 * 3_600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_2h", 1000)]);
+        assert_eq!(
+            watcher.tick().await.unwrap(),
+            1,
+            "the late window is 3 hours"
+        );
+        assert_eq!(status_and_paid(&db).await, ("paid".to_string(), 1000));
+    }
+
+    #[tokio::test]
+    async fn a_top_up_five_minutes_after_the_first_payment_is_counted() {
+        let (db, _) = setup(vec![]).await;
+        db.call(|c| {
+            let first = invoice::ObservedPayment {
+                invoice_id: "inv_1".into(),
+                rail: "ark".into(),
+                amount_sats: 400,
+                received_sats: Some(400),
+                vtxo_id: Some("v_first".into()),
+                txid: None,
+                detected_at: now_unix() - 300,
+                confirmed_at: None,
+            };
+            invoice::record_payment(c, &first)?.expect("counted");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let watcher = late_watcher(&db, vec![ark_payment("v_rest", 600)]);
+        assert_eq!(
+            watcher.tick().await.unwrap(),
+            1,
+            "the top-up window is 15 minutes"
+        );
+        assert_eq!(status_and_paid(&db).await, ("paid".to_string(), 1000));
+    }
+
+    #[tokio::test]
+    async fn a_part_payment_a_minute_after_the_deadline_counts_while_the_invoice_is_open() {
+        // Inside the 2-minute clock-skew grace, before the sweep marked it expired.
+        let (db, _) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET expires_at = ?1 WHERE id = 'inv_1'",
+                [now_unix() - 60],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let watcher = late_watcher(&db, vec![ark_payment("v_skew", 400)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1, "counted on the invoice");
+        // The same check then expires it (its time has run out); the 400 sats stay counted.
+        assert_eq!(status_and_paid(&db).await, ("expired".to_string(), 400));
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn the_late_invoice_notice_is_not_repeated_when_everything_is_looked_at_again() {
+        let (db, _) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET source = 'manual' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        expire_inv_1(&db, crate::invoice::LATE_FULL_PAYMENT_SECS + 3_600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_late2", 1000)]);
+        watcher.tick().await.unwrap();
+        db.call(|c| crate::settings::set(c, "alert_notices", ""))
+            .await
+            .unwrap();
+        watcher.handled.lock().unwrap().1 = 1; // the hourly full pass
+        watcher.tick().await.unwrap();
+        let notices = db
+            .call(|c| crate::settings::get(c, "alert_notices"))
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(notices, "", "one notice per payment, ever");
+    }
+
+    #[tokio::test]
+    async fn a_late_payment_for_an_invoice_from_the_invoices_tab_notifies_once() {
+        let (db, _store_id) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET source = 'manual' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Long past the late window: parked under Alerts, not counted.
+        expire_inv_1(&db, crate::invoice::LATE_FULL_PAYMENT_SECS + 3_600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_late", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 0, "not counted");
+        let notices = || {
+            let db = db.clone();
+            async move {
+                db.call(|c| crate::settings::get(c, "alert_notices"))
+                    .await
+                    .unwrap()
+                    .unwrap_or_default()
+            }
+        };
+        assert_eq!(notices().await, "invoice_paid_late");
+        let sql = "SELECT COUNT(*) FROM unmatched_payments WHERE invoice_id = 'inv_1'";
+        assert_eq!(count(&db, sql).await, 1, "written down with the invoice");
+        db.call(|c| crate::settings::set(c, "alert_notices", ""))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            watcher.tick().await.unwrap();
+        }
+        assert_eq!(notices().await, "", "never queued again");
+    }
+
+    #[tokio::test]
+    async fn a_full_payment_within_the_late_window_completes_an_invoice_from_the_invoices_tab() {
+        // Owner decision, 28 November 2026: up to 3 hours after the deadline a
+        // payment that covers the whole amount still counts, as for shop orders.
+        let (db, _store_id) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET source = 'manual' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        expire_inv_1(&db, crate::invoice::LATE_FULL_PAYMENT_SECS - 600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_inwindow", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1, "counted");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM invoices WHERE id = 'inv_1' AND status = 'paid'"
+            )
+            .await,
+            1,
+            "the invoice is paid"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM unmatched_payments WHERE invoice_id = 'inv_1'"
+            )
+            .await,
+            0,
+            "nothing parked under Alerts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paid_invoice_from_the_invoices_tab_notifies_the_phone_once() {
+        let (db, _store_id) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET source = 'manual' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let notices = |db: Db| async move {
+            db.call(|c| crate::settings::get(c, "alert_notices"))
+                .await
+                .unwrap()
+                .unwrap_or_default()
+        };
+        let watcher = late_watcher(&db, vec![ark_payment("v_inv", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1, "credited");
+        assert_eq!(
+            notices(db.clone()).await,
+            "invoice_paid",
+            "one notice queued"
+        );
+        // The alert check takes the notice; later checks must not queue it again.
+        db.call(|c| crate::settings::set(c, "alert_notices", ""))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            watcher.tick().await.unwrap();
+        }
+        assert_eq!(notices(db.clone()).await, "", "never queued again");
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM webhook_deliveries").await,
+            0,
+            "no shop event for an invoice made by hand"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_payment_after_expiry_completes_the_order() {
+        let (db, store_id) = setup(vec![]).await;
+        expire_inv_1(&db, 600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_late", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1, "credited");
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Paid);
+        assert_eq!(inv.paid_sats, 1000);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            0
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'invoice.paid_late'"
+            )
+            .await,
+            1
+        );
+        // Polling the same history again changes nothing.
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn part_payment_after_expiry_is_still_parked() {
+        let (db, store_id) = setup(vec![]).await;
+        expire_inv_1(&db, 600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_part", 400)]);
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Expired);
+        assert_eq!(inv.paid_sats, 0);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn full_payment_long_after_expiry_is_parked() {
+        let (db, store_id) = setup(vec![]).await;
+        expire_inv_1(&db, 4 * 3600).await; // past the 3-hour late window
+        let watcher = late_watcher(&db, vec![ark_payment("v_vlate", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Expired);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn second_full_payment_after_a_late_completion_is_parked_as_extra() {
+        let (db, store_id) = setup(vec![]).await;
+        expire_inv_1(&db, 600).await;
+        let watcher = late_watcher(
+            &db,
+            vec![ark_payment("v_one", 1000), ark_payment("v_two", 1000)],
+        );
+        assert_eq!(watcher.tick().await.unwrap(), 1, "only the first counts");
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Paid);
+        assert_eq!(inv.paid_sats, 1000, "never credited twice");
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_invoice_is_never_revived() {
+        let (db, store_id) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET status = 'cancelled' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let watcher = late_watcher(&db, vec![ark_payment("v_c", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Cancelled);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM unmatched_payments").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_records_money_from_elsewhere_without_crediting() {
+        let (db, _) = setup(vec![]).await;
+        let db2 = db.clone();
         let watcher = PollingWatcher::new(
             Arc::new(FakeWallet {
                 payments: vec![WalletPayment {
@@ -1183,7 +2278,11 @@ mod tests {
             604_800,
         );
 
-        assert_eq!(watcher.tick().await.unwrap(), 0);
+        assert_eq!(watcher.tick().await.unwrap(), 0, "credits nothing");
+        watcher.tick().await.unwrap();
+        let sql = "SELECT COUNT(*) FROM unmatched_payments
+                   WHERE invoice_id IS NULL AND reason = 'unknown_address'";
+        assert_eq!(count(&db2, sql).await, 1, "written down once, under Alerts");
     }
 
     #[tokio::test]
@@ -1212,6 +2311,116 @@ mod tests {
 
         assert_eq!(watcher.tick().await.unwrap(), 1);
         assert_eq!(watcher.tick().await.unwrap(), 0);
+    }
+
+    fn quiet_watcher(db: Db, payments: Vec<WalletPayment>) -> PollingWatcher {
+        PollingWatcher::new(
+            Arc::new(FakeWallet {
+                payments,
+                vtxos: vec![],
+            }),
+            db,
+            Arc::new(WebhookEmitter::new(1)),
+            Duration::from_secs(1),
+            604_800,
+        )
+    }
+
+    fn remembered(w: &PollingWatcher) -> usize {
+        w.handled.lock().unwrap().0.len()
+    }
+
+    #[tokio::test]
+    async fn an_entry_the_database_holds_is_remembered_and_then_skipped() {
+        let (db, _) = setup(vec![]).await;
+        let payment = WalletPayment {
+            address: "ark1qinv_1".to_string(),
+            rail: Rail::Ark,
+            amount_sats: 1000,
+            vtxo_id: Some("vtxo_1".to_string()),
+            txid: None,
+            detected_at: now_unix(),
+            confirmed_at: None,
+        };
+        let watcher = quiet_watcher(db.clone(), vec![payment]);
+        assert_eq!(remembered(&watcher), 0);
+        assert_eq!(watcher.tick().await.unwrap(), 1);
+        assert_eq!(remembered(&watcher), 1, "recorded, so remembered");
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        assert_eq!(remembered(&watcher), 1);
+    }
+
+    #[tokio::test]
+    async fn an_entry_the_database_does_not_hold_is_never_remembered() {
+        let (db, _) = setup(vec![]).await;
+        // Money at an address of no payment request with no VTXO id or txid:
+        // it cannot be written down safely (it would repeat), so it is not.
+        let stranger = WalletPayment {
+            address: "ark1qsomeone_else".to_string(),
+            rail: Rail::Ark,
+            amount_sats: 5000,
+            vtxo_id: None,
+            txid: None,
+            detected_at: now_unix(),
+            confirmed_at: None,
+        };
+        let watcher = quiet_watcher(db, vec![stranger]);
+        for _ in 0..3 {
+            assert_eq!(watcher.tick().await.unwrap(), 0);
+        }
+        assert_eq!(
+            remembered(&watcher),
+            0,
+            "entries not in the database are looked at every time"
+        );
+    }
+
+    #[tokio::test]
+    async fn money_from_elsewhere_is_written_down_and_then_remembered() {
+        let (db, _) = setup(vec![]).await;
+        let stranger = WalletPayment {
+            address: "ark1qsomeone_else".to_string(),
+            rail: Rail::Ark,
+            amount_sats: 5000,
+            vtxo_id: Some("vtxo_x".to_string()),
+            txid: None,
+            detected_at: now_unix(),
+            confirmed_at: None,
+        };
+        let watcher = quiet_watcher(db.clone(), vec![stranger]);
+        for _ in 0..3 {
+            assert_eq!(watcher.tick().await.unwrap(), 0, "never credited");
+        }
+        assert_eq!(
+            remembered(&watcher),
+            1,
+            "held in the database, so skipped next time"
+        );
+        let sql = "SELECT COUNT(*) FROM unmatched_payments WHERE reason = 'unknown_address'";
+        assert_eq!(count(&db, sql).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_remembered_set_is_emptied_for_a_full_pass_after_an_hour() {
+        let (db, _) = setup(vec![]).await;
+        let payment = WalletPayment {
+            address: "ark1qinv_1".to_string(),
+            rail: Rail::Ark,
+            amount_sats: 1000,
+            vtxo_id: Some("vtxo_1".to_string()),
+            txid: None,
+            detected_at: now_unix(),
+            confirmed_at: None,
+        };
+        let watcher = quiet_watcher(db, vec![payment]);
+        watcher.tick().await.unwrap();
+        assert_eq!(remembered(&watcher), 1);
+        // Pretend the last full pass was long ago: the next tick forgets,
+        // reads everything again (a harmless no-op) and remembers it afresh.
+        watcher.handled.lock().unwrap().1 = 1;
+        assert_eq!(watcher.tick().await.unwrap(), 0);
+        assert_eq!(remembered(&watcher), 1);
+        assert!(watcher.handled.lock().unwrap().1 > 1_000_000);
     }
 
     #[tokio::test]

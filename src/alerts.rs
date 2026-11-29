@@ -95,9 +95,61 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
             "Your payout address is being changed",
             "Someone asked to change where your money is sent. It takes effect after the safety delay. If this was not you, open Settings now, cancel the change, and change your admin password.",
         )),
+        "payout_dropped" => Some((
+            "A payout address change was not applied",
+            "The new payout address no longer passes this server's checks (for example it is for a different network), so your current address stays. Open Settings to choose a new one.",
+        )),
         "payout_changed" => Some((
             "Your payout address was changed",
             "The payout address change has taken effect. If you did not ask for it, pause payments in Settings and follow If something looks wrong.",
+        )),
+        "wallet_update_needed" => Some((
+            "Your wallet software needs an update",
+            "The Ark server will not take payments from this old wallet software, so transfers to your payout address are paused. Your money is safe and you can still receive payments. Open your dashboard, Home, and install the update.",
+        )),
+        "transfer_unknown" => Some((
+            "A transfer may or may not have gone out",
+            "A transfer to your payout address was interrupted before the server heard back. Your money is safe. No more transfers are made until this is cleared. Check your payout wallet, then open your dashboard, Home, and tell the server whether it arrived.",
+        )),
+        "payment_not_saved" => Some((
+            "A payment could not be saved yet",
+            "The wallet shows a payment, but your payment server could not write it down for the last few minutes. The money is safe in your wallet and the server keeps trying. Open your dashboard, Home. If this stays, restart the server or ask for help.",
+        )),
+        "invoice_paid" => Some((
+            "An invoice was paid",
+            "One of the invoices you made on the Invoices tab has been paid. Open your dashboard, Invoices, to see which one.",
+        )),
+        "own_address_problem" => Some((
+            "Your own address is not working",
+            "Your server could not reach itself at your own address with a valid padlock certificate. Your backup address still works. Open your dashboard, Settings, Your address: you can go back to the backup with one tap, then check your domain's DNS record.",
+        )),
+        "own_address_backup_soon" => Some((
+            "Your backup address will be given up in 3 days",
+            "Your own address has worked for weeks, so the free sslip.io backup address will be given up in 3 days. Nothing else changes. To keep it a little longer, open your dashboard, Settings, Your address.",
+        )),
+        "own_address_backup_retired" => Some((
+            "Your backup address was given up",
+            "Your own address has worked for 30 days, so the free sslip.io backup address was given up. Your shop and admin page use your own address.",
+        )),
+        "invoice_paid_late" => Some((
+            "An invoice was paid late",
+            "Money arrived for one of the invoices you made on the Invoices tab after it stopped taking payments. It is in your wallet. Open your dashboard, Invoices or Alerts, to see which one.",
+        )),
+        "exit_started" => Some((
+            "An emergency withdrawal was started",
+            "Someone started taking the money on your payment server out without the Ark server. If this was not you, open Settings, Emergency, now, press Stop, and change your admin password.",
+        )),
+        "exit_claimed" => Some((
+            "The emergency withdrawal was claimed",
+            "The money was sent to the address chosen when the withdrawal was started.",
+        )),
+        "exit_claimed_new_address" => Some((
+            "The emergency withdrawal was claimed to a newly typed address",
+            "No address had been saved for this withdrawal, so the one typed at the claim was used. If this was not you, change your admin password and follow If something looks wrong.",
+        )),
+        "exit_leftover_sent" => Some((
+            "Left-over on-chain money was sent from your payment server",
+            "The server's own Bitcoin balance was sent out from Settings, Emergency. If this was not you, change your admin password and follow If something looks wrong.",
         )),
         _ => None,
     }
@@ -129,11 +181,14 @@ pub struct Observation {
     /// Seconds the wallet has been unreachable (`None` = reachable).
     pub wallet_down_for_secs: Option<i64>,
     /// Coins that are close to expiring and still not refreshed.
-    pub coins_near_expiry: usize,
+    /// `None` when the wallet could not be asked: nothing is said either way.
+    pub coins_near_expiry: Option<usize>,
     /// The latest automatic withdrawal attempt failed.
     pub last_sweep_failed: bool,
     /// Payments that arrived but could not be matched to an order.
     pub unresolved_payments: i64,
+    /// An emergency withdrawal is ready to claim (needs the owner).
+    pub exit_claimable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +209,9 @@ pub struct Decision {
 
 struct Rule {
     key: &'static str,
+    /// False when this could not be checked just now: no alert and no
+    /// "all good again" either.
+    known: bool,
     active: bool,
     title: &'static str,
     body: &'static str,
@@ -163,6 +221,7 @@ struct Rule {
 fn rules(o: &Observation) -> Vec<Rule> {
     vec![
         Rule {
+            known: true,
             key: "wallet_down",
             active: o
                 .wallet_down_for_secs
@@ -172,13 +231,15 @@ fn rules(o: &Observation) -> Vec<Rule> {
             good: "The wallet connection is back.",
         },
         Rule {
+            known: o.coins_near_expiry.is_some(),
             key: "coins_expiring",
-            active: o.coins_near_expiry > 0,
+            active: o.coins_near_expiry.is_some_and(|n| n > 0),
             title: "Some coins are close to expiring",
             body: "They should have been renewed automatically but were not. Open your dashboard to check.",
             good: "Coin renewal is working again.",
         },
         Rule {
+            known: true,
             key: "sweep_failed",
             active: o.last_sweep_failed,
             title: "An automatic withdrawal failed",
@@ -186,6 +247,15 @@ fn rules(o: &Observation) -> Vec<Rule> {
             good: "Withdrawals to your payout address are working again.",
         },
         Rule {
+            known: true,
+            key: "exit_claimable",
+            active: o.exit_claimable,
+            title: "Your emergency withdrawal is ready to claim",
+            body: "Open your dashboard, Settings, Emergency, and press Send to my address. Nothing moves until you do.",
+            good: "The emergency withdrawal has been claimed.",
+        },
+        Rule {
+            known: true,
             key: "unmatched",
             active: o.unresolved_payments > 0,
             title: "A payment needs your attention",
@@ -199,7 +269,7 @@ fn rules(o: &Observation) -> Vec<Rule> {
 /// (missing or `<= 0` means not currently announced).
 pub fn evaluate(o: &Observation, announced: &HashMap<String, i64>, now: i64) -> Vec<Decision> {
     let mut out = Vec::new();
-    for r in rules(o) {
+    for r in rules(o).into_iter().filter(|r| r.known) {
         let last = announced.get(r.key).copied().unwrap_or(0);
         if r.active {
             let kind = if last <= 0 {
@@ -413,12 +483,19 @@ pub async fn send(
     body: &str,
     urgent: bool,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         // Never follow a redirect: it could lead somewhere validate_server refused.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+        .redirect(reqwest::redirect::Policy::none());
+    // Look the name up again when connecting and use public addresses only, so
+    // a name that was public when saved cannot later point at the server's own
+    // network (the same guard as webhooks; EBP_WEBHOOK_ALLOW_PRIVATE=1 turns it off).
+    if !crate::webhook::allow_private_from_env() {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
     let resp = client
         .post(format!("{}/{}", server.trim_end_matches('/'), topic))
         .header("Title", title)
@@ -434,7 +511,7 @@ pub async fn send(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::webhook::transport_reason(&e))?;
     if resp.status().is_success() {
         Ok(())
     } else {
@@ -465,8 +542,8 @@ fn observe_db(conn: &Connection, now: i64) -> Result<(bool, i64), AppError> {
     let failed: bool = conn
         .query_row(
             "SELECT status = 'failed' FROM settlements
-             WHERE kind IN ('sweep_ark','sweep_onchain')
-             ORDER BY created_at DESC LIMIT 1",
+             WHERE kind IN ('sweep_ark','sweep_onchain','sweep_refused')
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
             [],
             |r| r.get(0),
         )
@@ -532,9 +609,9 @@ async fn tick(
                     .filter(|x| x.expires_at > 0 && x.expires_at - now < warn_secs)
                     .count()
             })
-            .unwrap_or(0)
+            .ok()
     } else {
-        0
+        None
     };
 
     let ds = *down_since;
@@ -546,6 +623,9 @@ async fn tick(
                 coins_near_expiry: near,
                 last_sweep_failed: failed,
                 unresolved_payments: unresolved,
+                exit_claimable: settings::get(c, crate::emergency_exit::EXIT_CLAIMABLE_KEY)?
+                    .as_deref()
+                    == Some("true"),
             };
             let d = evaluate(&obs, &load_announced(c)?, now);
             Ok((d, validate_server(&server(c)?), topic(c)?))
@@ -702,7 +782,7 @@ mod tests {
     #[test]
     fn a_problem_is_announced_once_then_repeats_daily() {
         let o = Observation {
-            coins_near_expiry: 2,
+            coins_near_expiry: Some(2),
             ..Default::default()
         };
         let mut a = none();
@@ -723,6 +803,22 @@ mod tests {
         assert!(!d[0].urgent);
         a.insert("sweep_failed".into(), 0);
         assert!(evaluate(&Observation::default(), &a, 7_000).is_empty());
+    }
+
+    #[test]
+    fn coins_that_could_not_be_checked_are_neither_a_problem_nor_recovered() {
+        let mut a = none();
+        a.insert("coins_expiring".into(), 5_000);
+        // The wallet could not be asked: no "renewal is working again".
+        let unknown = Observation::default();
+        assert!(unknown.coins_near_expiry.is_none());
+        assert!(evaluate(&unknown, &a, 6_000).is_empty());
+        // Checked and fine: now it is announced as recovered.
+        let fine = Observation {
+            coins_near_expiry: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(evaluate(&fine, &a, 6_000)[0].kind, Kind::Recovered);
     }
 
     #[test]
@@ -763,15 +859,39 @@ mod tests {
     fn messages_never_carry_amounts_or_addresses() {
         let o = Observation {
             wallet_down_for_secs: Some(10_000),
-            coins_near_expiry: 3,
+            coins_near_expiry: Some(3),
             last_sweep_failed: true,
             unresolved_payments: 4,
+            exit_claimable: true,
         };
         for d in evaluate(&o, &none(), 1) {
             let t = format!("{} {}", d.title, d.body).to_lowercase();
             assert!(!t.contains("sats") && !t.contains("bc1") && !t.contains("ark1"));
             assert!(!t.chars().any(|c| c.is_ascii_digit()), "no numbers: {t}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_payout_address_raises_the_withdrawal_alert_until_a_sweep_works() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|c| {
+            let row = |id: &str, kind: &str, status: &str, at: i64| {
+                c.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+                     VALUES (?1, ?2, 5000, 'dest', ?3, 'why', ?4)",
+                    rusqlite::params![id, kind, status, at],
+                )
+                .unwrap();
+            };
+            assert!(!observe_db(c, 0)?.0);
+            row("a", "sweep_refused", "failed", 100);
+            assert!(observe_db(c, 0)?.0, "a refusal is a failure");
+            row("b", "sweep_ark", "completed", 200);
+            assert!(!observe_db(c, 0)?.0, "a later good sweep clears it");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

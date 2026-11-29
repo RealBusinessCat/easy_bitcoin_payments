@@ -82,7 +82,7 @@ pub fn validate_password(password: &str) -> Result<(), AppError> {
     if n > MAX_PASSWORD_LEN {
         return Err(AppError::BadRequest("that password is too long".into()));
     }
-    Ok(())
+    crate::weak_password::check(password)
 }
 
 /// `pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>`
@@ -125,13 +125,17 @@ pub fn password_is_set(conn: &Connection) -> Result<bool, AppError> {
 pub fn set_password(conn: &Connection, password: &str, iterations: u32) -> Result<(), AppError> {
     validate_password(password)?;
     let hash = hash_password(password, iterations);
-    conn.execute(
+    // One transaction: a crash can never leave the new password in place
+    // with the old sessions still signed in.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO admin_account (id, password_hash, updated_at) VALUES (1, ?1, ?2)
          ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash,
                                        updated_at = excluded.updated_at",
         params![hash, now_unix()],
     )?;
-    conn.execute("DELETE FROM admin_sessions", [])?;
+    tx.execute("DELETE FROM admin_sessions", [])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -325,6 +329,10 @@ mod tests {
         assert!(validate_password("fifteen chars!!").is_err());
         assert!(validate_password("sixteen chars!!!").is_ok());
         assert!(validate_password("long enough password").is_ok());
+        // Long enough is not enough: the obvious ones are refused.
+        assert!(validate_password("passwordpassword").is_err());
+        assert!(validate_password("aaaaaaaaaaaaaaaa").is_err());
+        assert!(validate_password("1234567890123456").is_err());
         assert!(validate_password(&"a".repeat(201)).is_err());
     }
 

@@ -6,7 +6,7 @@ waiting for blocks. Print or keep this open next to the setup guide
 (`docs/START_HERE.md` covers creating the server).
 
 CI already proves the logic against a *mock* barkd. This drill proves the parts
-a mock cannot: that the real barkd 0.8.0 answers with the shapes we parse, and
+a mock cannot: that the real barkd 0.9.0 answers with the shapes we parse, and
 that the first-run experience works end to end.
 
 **Record the result of every step** (PASS / FAIL / notes) in the table at the
@@ -37,19 +37,15 @@ Tick every box before you start the clock. Anything unticked wastes the drill.
 **Install exactly as a customer would** (this tests the docs too)
 - [ ] Follow `docs/START_HERE.md` word for word, including the `.env` lines.
       Note anything you had to guess or that did not match the screen.
-- [ ] For the on-chain steps set `EBP_ONCHAIN_RAIL_ENABLED=true` in `.env`
-      (and restart with `./scripts/start.sh`).
 
 **While you test**
 - [ ] Run `./scripts/drill_capture.sh` right after each of: 1.3 (wallet
-      created), 2.2 (first Ark payment), 3.2 (first confirmed on-chain
-      payment), 6.1 (sweep). It saves barkd's real answers and the barkd data
+      created), 2.2 (first Ark payment), 6.1 (sweep). It saves barkd's real answers and the barkd data
       folder listing into a file (no secrets in it); keep all of them.
 - [ ] Take a screenshot (words hidden!) or note of anything confusing.
 
 **What this drill is for.** It answers the things nothing else can: the real
-shape of an Ark payment in barkd's history (step 2.2), the real on-chain
-transaction shape (3.x), what barkd's data folder really contains (5.6), what a
+shape of an Ark payment in barkd's history (step 2.2), what barkd's data folder really contains (5.6), what a
 sweep returns (6.1), and whether a beginner can follow `START_HERE.md`.
 
 ## 1. First run (managed barkd)
@@ -61,7 +57,7 @@ sweep returns (6.1), and whether a beginner can follow `START_HERE.md`.
 | 1.3 | Create the wallet | Wallet created; **the server restarts itself once** and reconnects without any token copying (watch the log: one planned exit, then "connected") |
 | 1.4 | Recovery words screen | Words appear for ~60 s; hiding wipes them; copy is blocked |
 | 1.5 | Answer the 3-word quiz wrongly, then correctly | Wrong answers are refused **by the server**; right ones unlock "I saved them" |
-| 1.6 | Set the admin password | Admin page login works; wrong password is refused and rate-limited after 10 tries |
+| 1.6 | Set the admin password | Admin page login works; wrong password is refused and rate-limited after 5 tries a minute |
 | 1.7 | (https only) sign in and check the browser's cookie list | Cookie is named `__Host-ebp_session`; signing in and out works; on http/localhost it is `ebp_session` |
 
 **FAIL signals:** server loops restarting; token errors; words still shown after
@@ -75,7 +71,7 @@ hide; quiz accepted wrong words.
 | 2.2 | Pay the exact amount over Ark | Paid within one poll interval; webhook `invoice.paid` arrives once |
 | 2.3 | Pay **less** | Status underpaid; remaining amount shown |
 | 2.4 | Pay **more** | Paid; surplus visible, nothing lost |
-| 2.5 | Pay after the invoice expired | Not credited; appears under Alerts as unmatched, with the amount |
+| 2.5 | Pay the **full** amount by Ark or Lightning after the invoice expired (within 3 hours) | The order still completes (a note says to check stock if the shop had cancelled it). To see the Alerts list instead, pay **part** of the amount after expiry, or pay more than 3 hours late: it appears under Alerts as unmatched, with the amount |
 | 2.6 | Restart the server mid-payment | Nothing lost or doubled after restart |
 
 **Run `scripts/drill_capture.sh` now.** In the saved `GET /api/v1/history`
@@ -88,23 +84,16 @@ the invoice was NOT credited, the shape differs: that is the bug to fix first.
 Also confirm: `GET /api/v1/history` returns the shape the parser expects (the
 payment is attributed to the right invoice, not parked as unmatched).
 
-## 3. On-chain payments (off by default; the main unknown)
+## 3. On-chain payments (removed)
 
-The on-chain path reads `GET /onchain/transactions` and matches outputs by
-script. Its response shape is **unverified against a live daemon**.
+EBP takes no regular (on-chain) Bitcoin payments any more: the checkout offers
+Lightning (default) and Ark only, and the old on-chain steps are gone. The
+payout sweep to your own on-chain address is tested in step 6.
 
 | # | Do | Expect |
 |---|----|--------|
-| 3.1 | Pay the invoice's on-chain address, do not wait for a block | In the mempool: **not** credited; invoice still pending |
-| 3.2 | Wait for 1 confirmation | Credited exactly once; webhook once |
-| 3.3 | Pay on-chain with a replaceable (RBF) transaction, then replace it with a higher fee | Credited once, for the amount actually mined |
-| 3.4 | Expire an invoice **after** broadcasting but **before** a block | Still credited (first seen in time) |
-| 3.5 | Send two payments to the same address | Both counted; no double credit of either |
-
-Capture one real `/onchain/transactions` response (redact nothing needed; it
-holds no secrets) and compare to the `confirmation: {height, hash}` and `tx`
-(raw hex) fields in `src/wallet/barkd.rs`. If the shape differs, that is the
-bug to fix before enabling the rail.
+| 3.1 | Open the checkout page of a test payment | One QR (Lightning), two choices under it (**Lightning (fast)** checked, **Ark (also fast)**), no "Other ways to pay", no regular Bitcoin address |
+| 3.2 | Choose **Ark (also fast)** | The check moves to Ark; the Ark address and the "type exactly" amount box show; choosing **Lightning (fast)** returns to Lightning |
 
 ## 4. Admin page, alerts, webhooks
 
@@ -149,6 +138,6 @@ bug to fix before enabling the rail.
 
 - Fix every FAIL before turning on the on-chain rail by default.
 - Trim the defensive parsing in `src/wallet/barkd.rs` for shapes the drill
-  proved are not real (listed in `docs/dev/REVIEW_2026-11-05.md`).
+  proved are not real (listed in `docs/dev/archive/REVIEW_2026-11-05.md`).
 - Delete the throwaway server so billing stops (`START_HERE.md`
   Part 8).

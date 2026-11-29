@@ -51,7 +51,12 @@ plugin on your WooCommerce site. Do not reuse the old server.
   instead of the 6-digit code. With none left, run
   `cd /opt/ebp && docker compose exec ebp ebp admin reset-2fa` in the server's
   Console, sign in with your password, and turn it on
-  again in Settings.
+  again in Settings. This turns off your passkeys too (they are removed along
+  with the app code), so add them again afterwards if you want them.
+- **Lost the device or password manager that holds your passkey:** sign in with
+  your password and the 6-digit code (or a backup code) as usual, then in
+  Settings turn off or remove that passkey and add a new one. Backup codes work
+  wherever a passkey does.
 - **Recovery words seen by someone else:** treat the small wallet on that
   server as no longer private. Stop using that server, set up a new one with a
   **new wallet (new words)**, and point your shop at it. The small wallet on the server is kept small
@@ -146,6 +151,20 @@ the price to show dollar amounts next to sats and to turn an order priced in a c
 - **More than a day old:** dollar amounts are hidden and orders priced in a currency are
   refused until a lookup works again. Orders priced in sats are not affected. Fix the
   server's internet access as above.
+
+## 9. The Ark server is gone or refuses to help
+
+You hold the keys, so the money on your payment server can be taken out without the Ark server (an "emergency withdrawal"). It is slow (at least a day) and costs network fees for several Bitcoin transactions, so it is a last resort. First check that it is not a short outage: wait a few hours and look at **Home** again.
+
+1. **On your payment server, in Settings**, open **Emergency: withdraw without the Ark server** (folded away at the bottom). Two-step sign-in must be on. If it says the emergency withdrawal is **turned off**, turn it on first (your password and a code; it takes a moment): that shows the withdrawal on the page and keeps fee money on the server. Starting the withdrawal itself asks for your password and code again. Also note that by default your server sends all of your money on to your payout address as soon as it reaches the minimum, so there may be little or nothing left to withdraw: an emergency withdrawal takes out whatever is on the server at that moment.
+2. It shows the Ark money on the server, the estimated network fees, and the deadline to start. **It refuses** unless there are at least 50,000 sats on the server and at least twice the fees: below that, the fees cost more than they rescue, and waiting for the Ark server to come back is better.
+3. If it is allowed: send the fee money it asks for to the deposit address shown (from any wallet or exchange), wait for 1 confirmation, type an on-chain address from a wallet you hold outside this server (see the note below), tick the box, enter your admin password and code, and press **Start**. Leave the server on, and download a fresh backup.
+   The address you type here is fixed for this withdrawal: the claim and any left-over fee money go there and nowhere else. Your phone gets an alert when a withdrawal is started.
+4. When Home says it is **ready to claim** (and your phone alert, if on), press **Send to my address** in the same place. Then send any left-over fee money back with **Send leftover to my address**.
+
+**Use an outside wallet for the address.** The final claim pays the address you typed directly (measured on real money), so the money never has to come back through this server or its wallet files. Use a regular Bitcoin address from a wallet you control and can open without this server: a hardware wallet, or a wallet app that shows an ordinary on-chain address. Arké is an Ark wallet that also shows a regular Bitcoin (on-chain) receive address (confirmed by the owner), so its on-chain address works well here. Any other Ark wallet app (Noah, say) works only if it can show an ordinary on-chain address too. Never use an Ark address (`ark1…`): this screen refuses it. Not yet tested: moving exited coins into a wallet kept on this server, which would need the wallet's database file, so avoid it.
+
+The money in your own payout wallet is not on this server: that wallet's own app is responsible for its own emergency exits. On a real-money server this option is switched on but new: it has been tried end to end once on a small amount (it worked: about a day's wait, then the money arrived at the owner's own Bitcoin address, for roughly 0.7% in fees), so keep only amounts you can afford to lose on the server, and set aside some fee money first (Settings, Emergency tells you how much).
 
 ## Practise once
 

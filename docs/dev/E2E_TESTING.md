@@ -12,12 +12,21 @@ What it covers:
 - Admin page: wrong then right password, the "Is everything OK?" checklist,
   saving a shop notification address, and a signed test notification that the
   test receiver verifies with the displayed secret.
-- Payments: an Ark payment (paid once, one notification), an on-chain payment
-  (not credited in the mempool, credited once after a block, never twice), an
-  on-chain payment replaced by a higher-fee one (credited once), an
+- Payments: an Ark payment (paid once, one notification), the check that no
+  invoice or checkout answer carries an on-chain address or a combined code, an
   underpayment (not marked paid).
 - Failures: barkd down (red checklist, nothing credited, credited after it
   returns) and a server restart (data and the signed-in session survive).
+
+Besides this walk-through, CI runs smaller browser tests that load one page with
+pretend answers from the server (no real server needed): `checkout_states.py`
+(waiting, paid, expired, the Ark box), `setup_wizard_states.py`, `dashboard_states.py`
+(Home, Settings and Alerts states, including the send-minimum box,
+the emergency withdrawal on and off, and the send-back button), `mainnet_screens.py`
+(the real-money wording), `update_card.py` (the Home update card), `page_assets.py`
+and `startup_errors.py`. They run at phone size and fail on anything the page's
+Content-Security-Policy blocks. The pretend answers are written by hand, so when a
+route's answer changes, change the matching test page too.
 
 The fake barkd (`tests/e2e/fake_barkd.py`) checks every request EBP sends and
 every response it returns against the pinned OpenAPI spec

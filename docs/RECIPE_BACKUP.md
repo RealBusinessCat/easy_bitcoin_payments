@@ -107,7 +107,7 @@ is never used, because it may be out of date.
   automatically. Compare WooCommerce's **On hold** orders with the money on Home.
 - **A restore never overwrites a working server.** If the new server already holds
   orders or finished setup, it refuses and keeps your files. Use a fresh server.
-- **The words need the Ark server to cooperate.** If the Ark server itself is gone,
+- **The words need the Ark server to cooperate.** An emergency withdrawal already in progress is carried by the backup file, not by the words. If the Ark server itself is gone,
   getting Ark coins back is a different, emergency path that this page does not cover.
 - **Without the backup file's password**, the file cannot be opened. Without the
   words, the money cannot be recovered from the file alone.
@@ -168,7 +168,9 @@ balances.
 
 ## Practice a restore once (before real money)
 
-Proves the backup is real. Allow an hour, and use play money first.
+Proves the backup is real. Allow an hour, and use play money first. The full
+walk-through, with checks and a "what to do if" table, is
+[RESTORE_DRILL.md](RESTORE_DRILL.md); the short version is below.
 
 1. On your current server, note the balance, the number of orders and the payout
    address on Home and in Settings. Leave a few hundred sats on the server. **Download
@@ -192,9 +194,14 @@ If the practice fails, the backup is a story, not a backup. Fix it before going 
   continuously backs up the wallet folder, encrypted with a key derived from the
   wallet's recovery words. It is **not packaged with EBP yet**, so for now use the
   Settings download plus the recovery words.
-- **Copying the wallet folder by hand.** Stop the wallet first
-  (`docker compose stop barkd`), copy the data volume, then start it again; a copy
+- **Copying the wallet folder by hand.** Stop the server first
+  (`docker compose stop ebp`; the wallet program runs inside that container), copy the data volume, then start it again; a copy
   of a running wallet can catch the database mid-write. Keep such copies encrypted
   and off-site: they hold everything needed to spend the money in the server wallet.
+  To use such a copy on a new server, copy the **whole** data folder (EBP's files and
+  the wallet folder together), so setup is already marked done. Setup on a fresh
+  server never takes over a wallet folder copied in on its own: it cannot tell your
+  copy from a wallet someone else planted. In that case restore from the recovery
+  words instead.
 - **If you lose the encryption key** with no backup, the stored shop secrets cannot
   be read and must be re-issued from your payment server's **Connect** tab.

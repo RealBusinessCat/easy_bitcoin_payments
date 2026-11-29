@@ -16,8 +16,10 @@ get payment notices; use a shop with a public address.
 > **Never give an AI, or anyone, your passwords, API key, signing secret or
 > recovery words.** Describe what you see instead, or hide those values first.
 
-**Test version:** use play-money (signet) only for now. Do not take real
-bitcoin yet.
+**Test version:** a play-money (signet) payment server is the default and the
+safe way to try this. A real-money server is experimental and has so far been
+tried only with small amounts: if you use one, test with a product priced under
+one dollar and keep amounts tiny.
 
 **Tested on:** WooCommerce.com hosting (a WordPress.com site running WooCommerce
 11), on 9 November 2026, with a signet Lightning payment: the order moved from
@@ -70,6 +72,8 @@ The signing secret is how your shop knows a "payment received" message really
 came from your payment server. You get it by telling the server your shop's
 notification address. Do this in order, with both pages open:
 
+> **Before you save:** open your WooCommerce site's admin in another tab now. The signing secret appears only once on your payment server, and its box disappears when you leave that page.
+
 1. **On your WooCommerce site**, on the plugin's settings page, find **Your shop's
    notification address**. It is a web address under the boxes, for example
    `https://myshop.com/?wc-api=ebp_bitcoin`. Select it and copy it.
@@ -100,7 +104,7 @@ Never paste the signing secret anywhere except that one plugin box.
 ## 3. Try it
 
 **On your payment server:** on the **Connect** tab press **Send a test notification**
-(nothing is charged). Then **on your WooCommerce site** place a small test order on your own shop and pay it with a signet wallet.
+(nothing is charged). Then **on your WooCommerce site** place a small test order on your own shop and pay it (with a signet wallet on a play-money server; on a real-money server, a product under one dollar).
 The order should move from **On hold** to **Processing** by itself within a few
 seconds of the payment.
 
@@ -138,8 +142,8 @@ Still fix the address: until you do, every order waits up to an hour.
 ## What your customers see
 
 They pick **Bitcoin** at checkout and land on your payment server's checkout
-page (Ark; Lightning when your Ark server offers it; on-chain only if you
-turned it on). Underpaying keeps the order on hold for a
+page (Lightning first when your Ark server offers it, with one box to pay with
+Ark instead; there is no regular on-chain payment). Underpaying keeps the order on hold for a
 short top-up window; if the invoice expires unpaid, the order is cancelled and
 stock is released. If a payment arrives after the order was cancelled, the
 order notes say so, so you can decide what to do (see **Payments that need
@@ -166,6 +170,22 @@ edited the order), the order is **not** marked paid. It gets a note saying a
 payment arrived for a different amount; check your wallet and complete or
 refund it by hand.
 
+## How the plugin decides an order is paid (and what to copy if you build your own)
+
+The plugin follows the rules every careful payment integration uses. If you write your
+own connection to EBP instead of using this plugin, keep to them too:
+
+1. **Mark an order paid only from your payment server's own answer**, never because the
+   customer reached a "thank you" page. That page can be skipped, replayed or faked by
+   anyone. The plugin does not mark anything paid from the page the customer returns to.
+2. **Treat the notice as a nudge, not as the proof.** The plugin checks the notice's
+   signature, then asks your payment server for the invoice and acts on that answer. A
+   notice may arrive twice or out of order, so repeating it must do nothing the second
+   time (an order that is already paid is left alone).
+3. **Check the amount and the order.** The plugin refuses to mark an order paid if the
+   invoice belongs to another order or the order total changed after checkout.
+4. **Do it once per invoice.** One invoice completes one order, once.
+
 ## Safety notes
 
 - Orders are only marked paid after the plugin asks **your own server**
@@ -189,6 +209,7 @@ or show customers a wrong address. So:
   PHP version; ask your host if it includes that update.
 - Turn on automatic updates for WordPress, WooCommerce and plugins; remove plugins
   you do not use; use two-step sign-in on WordPress admin accounts.
+- Keep third-party scripts on your shop to a minimum (analytics, chat, A/B testing, tag managers), and ask your host or developer about a strict Content Security Policy. A hacked script vendor can change what visitors see on your shop; see [KEEPING_WORDPRESS_SAFE.md](KEEPING_WORDPRESS_SAFE.md).
 - Never install WordPress or other PHP on the payment server.
 - Optional: on your payment server's **Connect** tab, limit the API key to your shop's
   server address; and in Settings you can pause new payments instantly.

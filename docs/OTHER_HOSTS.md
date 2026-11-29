@@ -3,7 +3,8 @@
 The recommended path is [DigitalOcean](START_HERE.md). EBP is plain Docker, so
 it is never tied to one company: anything that runs Docker works, and moving
 later means restoring your encrypted backup on the new host. **Play money
-(signet) only for now, on any host.**
+(signet) by default, on any host;** real money is experimental (see
+[START_HERE.md](START_HERE.md#real-money-experimental)).
 
 ## What you are trusting, on any host
 
@@ -21,6 +22,8 @@ paid matches what your own wallet received: it is the one check that does not
 depend on the server telling the truth.
 
 ## Any other cloud server (Hetzner, AWS, and so on)
+
+**Comfortable with SSH?** The full command-line guide, with server hardening, signed-image steps and everyday commands, is [START_HERE_ADVANCED.md](START_HERE_ADVANCED.md). The short version:
 
 Create an Ubuntu 24.04 server with at least 2 GB of memory, open ports 80 and 443,
 and paste the same setup text as in [START_HERE.md](START_HERE.md) if the host has

@@ -14,6 +14,11 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub database_path: String,
     pub public_base_url: String,
+    /// Other addresses this server also answers on, as full URLs: the free
+    /// sslip.io backup while the owner moves to their own domain
+    /// (`EBP_PUBLIC_ALIASES`, comma separated). Passkeys work on each of them;
+    /// new links always use `public_base_url`.
+    pub public_aliases: Vec<String>,
     pub default_expiry_minutes: i64,
     pub max_expiry_minutes: i64,
     /// Largest single payment request this server will create (sats). A
@@ -22,12 +27,6 @@ pub struct Config {
     /// How many payment requests one shop key may create per minute (0 = no limit).
     pub invoice_rate_limit_per_min: u32,
     pub default_currency: String,
-    /// How much the till may hold before it sweeps to an ARK payout address.
-    /// Low on purpose: Ark transfers cost (almost) nothing.
-    pub hot_wallet_cap_sats: i64,
-    /// Same, when the payout address is an ON-CHAIN address. Higher, because
-    /// every on-chain withdrawal pays a network fee.
-    pub onchain_sweep_cap_sats: i64,
     /// An AUTOMATIC on-chain sweep waits until the network fee rate (sat/vB,
     /// ~3-block target) is at or below this. Manual sweeps ignore it.
     pub onchain_sweep_max_fee_sat_vb: i64,
@@ -82,20 +81,6 @@ pub struct Config {
     /// `main`, never from file/env). Typed codes are then compared
     /// case-/separator-insensitively.
     pub setup_token_generated: bool,
-    /// Offer the on-chain rail at checkout. DEFAULT OFF (beta): barkd's
-    /// on-chain receive entry in `/wallet/history` is not yet pinned by a
-    /// live drill, so on-chain payments cannot be detected with confidence
-    /// and a customer could pay an address we would never credit. Off =
-    /// no on-chain tab, no on-chain path in the BIP321 URI, `null`
-    /// `onchain_address` in the API, and any on-chain payment that still
-    /// arrives is parked in `unmatched_payments`, never auto-credited.
-    /// Enable with `EBP_ONCHAIN_RAIL_ENABLED=true` once the signet drill in
-    /// docs/dev/SIGNET_DRILL.md has passed.
-    pub onchain_rail_enabled: bool,
-    /// Block confirmations required before an on-chain payment counts as
-    /// paid (minimum 1: zero-confirmation payments can be replaced by the
-    /// sender via RBF, so they are never credited).
-    pub onchain_min_confirmations: u64,
     /// Allow the setup wizard over plain HTTP on a non-local address. Off by
     /// default: the setup code and API keys would cross the network in the
     /// clear. Meant only for a trusted LAN or throwaway testing.
@@ -119,13 +104,12 @@ impl Default for Config {
             bind_addr: "0.0.0.0:8080".parse().expect("valid default bind addr"),
             database_path: "./data/ebp.sqlite3".to_string(),
             public_base_url: "http://localhost:8080".to_string(),
+            public_aliases: Vec::new(),
             default_expiry_minutes: 20,
             max_expiry_minutes: 1440,
             max_invoice_sats: 100_000_000,
             invoice_rate_limit_per_min: 60,
             default_currency: "EUR".to_string(),
-            hot_wallet_cap_sats: 1_000,
-            onchain_sweep_cap_sats: 1_000_000,
             onchain_sweep_max_fee_sat_vb: 50,
             watcher_interval_secs: 10,
             webhook_timeout_secs: 10,
@@ -146,8 +130,6 @@ impl Default for Config {
             trust_proxy_headers: false,
             setup_token: None,
             setup_token_generated: false,
-            onchain_rail_enabled: false,
-            onchain_min_confirmations: 1,
             allow_insecure_setup: false,
             managed_barkd: false,
             update_check: true,
@@ -222,8 +204,10 @@ struct FileConfig {
     // Retired (the price now always comes from live sources): still accepted
     // in an old config file so an upgrade does not stop the server, then ignored.
     static_rates: Option<toml::Value>,
-    hot_wallet_cap_sats: Option<i64>,
-    onchain_sweep_cap_sats: Option<i64>,
+    // Retired (nothing is kept on the server unless the owner turns on the
+    // emergency withdrawal and chooses an amount in Settings): accepted, then ignored.
+    hot_wallet_cap_sats: Option<toml::Value>,
+    onchain_sweep_cap_sats: Option<toml::Value>,
     onchain_sweep_max_fee_sat_vb: Option<i64>,
     watcher_interval_secs: Option<u64>,
     webhook_timeout_secs: Option<u64>,
@@ -243,7 +227,11 @@ struct FileConfig {
     public_rate_limit_per_min: Option<u32>,
     trust_proxy_headers: Option<bool>,
     setup_token: Option<String>,
+    // Old settings from when EBP could take on-chain payments. They are still
+    // accepted (an old config file must not stop the server starting) and ignored.
+    #[allow(dead_code)]
     onchain_rail_enabled: Option<bool>,
+    #[allow(dead_code)]
     onchain_min_confirmations: Option<u64>,
     allow_insecure_setup: Option<bool>,
     managed_barkd: Option<bool>,
@@ -251,16 +239,6 @@ struct FileConfig {
 }
 
 impl Config {
-    /// The till cap that applies to a payout destination: Ark addresses use
-    /// the low cap, anything else (on-chain) the higher one.
-    pub fn sweep_cap_for(&self, destination: &str) -> i64 {
-        if is_ark_destination(destination) {
-            self.hot_wallet_cap_sats
-        } else {
-            self.onchain_sweep_cap_sats
-        }
-    }
-
     /// May the setup wizard run? Yes over HTTPS, on a loopback address
     /// (reached locally or through an SSH tunnel), or when explicitly
     /// overridden. Judged from `public_base_url`, which is what the merchant
@@ -283,7 +261,7 @@ impl Config {
         } else {
             authority.split(':').next().unwrap_or("")
         };
-        host == "localhost" || host == "::1" || host.starts_with("127.")
+        is_loopback_host(host)
     }
 }
 
@@ -347,11 +325,8 @@ impl Config {
         if let Some(v) = file.onchain_sweep_max_fee_sat_vb {
             self.onchain_sweep_max_fee_sat_vb = v;
         }
-        if let Some(v) = file.onchain_sweep_cap_sats {
-            self.onchain_sweep_cap_sats = v;
-        }
-        if let Some(v) = file.hot_wallet_cap_sats {
-            self.hot_wallet_cap_sats = v;
+        if file.hot_wallet_cap_sats.is_some() || file.onchain_sweep_cap_sats.is_some() {
+            eprintln!("note: hot_wallet_cap_sats and onchain_sweep_cap_sats in the config file are no longer used; the server keeps nothing back unless the emergency withdrawal is turned on in Settings");
         }
         if let Some(v) = file.watcher_interval_secs {
             self.watcher_interval_secs = v;
@@ -401,9 +376,6 @@ impl Config {
         if let Some(v) = file.trust_proxy_headers {
             self.trust_proxy_headers = v;
         }
-        if let Some(v) = file.onchain_rail_enabled {
-            self.onchain_rail_enabled = v;
-        }
         if let Some(v) = file.update_check {
             self.update_check = v;
         }
@@ -412,9 +384,6 @@ impl Config {
         }
         if let Some(v) = file.allow_insecure_setup {
             self.allow_insecure_setup = v;
-        }
-        if let Some(v) = file.onchain_min_confirmations {
-            self.onchain_min_confirmations = v.max(1);
         }
         if let Some(v) = file.setup_token {
             self.setup_token = Some(v.trim().to_string()).filter(|t| !t.is_empty());
@@ -455,6 +424,9 @@ impl Config {
             // beginner never has to type it.
             self.public_base_url = v.trim_end_matches('/').to_string();
         }
+        if let Some(v) = lookup("EBP_PUBLIC_ALIASES") {
+            self.public_aliases = parse_aliases(&v);
+        }
         if let Some(v) = lookup("EBP_DEFAULT_EXPIRY_MINUTES") {
             self.default_expiry_minutes = parse_int("EBP_DEFAULT_EXPIRY_MINUTES", &v)?;
         }
@@ -467,11 +439,10 @@ impl Config {
         if let Some(v) = lookup("EBP_ONCHAIN_SWEEP_MAX_FEE_SAT_VB") {
             self.onchain_sweep_max_fee_sat_vb = parse_int("EBP_ONCHAIN_SWEEP_MAX_FEE_SAT_VB", &v)?;
         }
-        if let Some(v) = lookup("EBP_ONCHAIN_SWEEP_CAP_SATS") {
-            self.onchain_sweep_cap_sats = parse_int("EBP_ONCHAIN_SWEEP_CAP_SATS", &v)?;
-        }
-        if let Some(v) = lookup("EBP_HOT_WALLET_CAP_SATS") {
-            self.hot_wallet_cap_sats = parse_int("EBP_HOT_WALLET_CAP_SATS", &v)?;
+        if lookup("EBP_ONCHAIN_SWEEP_CAP_SATS").is_some()
+            || lookup("EBP_HOT_WALLET_CAP_SATS").is_some()
+        {
+            eprintln!("note: EBP_HOT_WALLET_CAP_SATS and EBP_ONCHAIN_SWEEP_CAP_SATS are no longer used; the server keeps nothing back unless the emergency withdrawal is turned on in Settings");
         }
         if let Some(v) = lookup("EBP_WATCHER_INTERVAL_SECS") {
             self.watcher_interval_secs = positive_u64("EBP_WATCHER_INTERVAL_SECS", &v)?;
@@ -548,9 +519,6 @@ impl Config {
                     value: v.clone(),
                 })?;
         }
-        if let Some(v) = lookup("EBP_ONCHAIN_RAIL_ENABLED") {
-            self.onchain_rail_enabled = parse_bool("EBP_ONCHAIN_RAIL_ENABLED", &v)?;
-        }
         if let Some(v) = lookup("EBP_UPDATE_CHECK") {
             self.update_check = parse_bool("EBP_UPDATE_CHECK", &v)?;
         }
@@ -559,9 +527,6 @@ impl Config {
         }
         if let Some(v) = lookup("EBP_ALLOW_INSECURE_SETUP") {
             self.allow_insecure_setup = parse_bool("EBP_ALLOW_INSECURE_SETUP", &v)?;
-        }
-        if let Some(v) = lookup("EBP_ONCHAIN_MIN_CONFIRMATIONS") {
-            self.onchain_min_confirmations = positive_u64("EBP_ONCHAIN_MIN_CONFIRMATIONS", &v)?;
         }
         if let Some(v) = lookup("EBP_SETUP_TOKEN") {
             // Compose passes an empty string when unset: treat as absent.
@@ -608,18 +573,6 @@ impl Config {
             return Err(ConfigError::Invalid {
                 key: "onchain_sweep_max_fee_sat_vb".into(),
                 value: self.onchain_sweep_max_fee_sat_vb.to_string(),
-            });
-        }
-        if self.onchain_sweep_cap_sats <= 0 {
-            return Err(ConfigError::Invalid {
-                key: "onchain_sweep_cap_sats".into(),
-                value: self.onchain_sweep_cap_sats.to_string(),
-            });
-        }
-        if self.hot_wallet_cap_sats <= 0 {
-            return Err(ConfigError::Invalid {
-                key: "hot_wallet_cap_sats".into(),
-                value: self.hot_wallet_cap_sats.to_string(),
             });
         }
         if self.watcher_interval_secs == 0 {
@@ -672,6 +625,15 @@ fn parse_addr(value: &str) -> Result<SocketAddr, ConfigError> {
     })
 }
 
+/// `EBP_PUBLIC_ALIASES`: comma-separated full URLs, trailing slashes dropped,
+/// empty entries skipped.
+pub fn parse_aliases(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|a| a.trim().trim_end_matches('/').to_string())
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
 fn parse_int(key: &str, value: &str) -> Result<i64, ConfigError> {
     value.parse().map_err(|_| ConfigError::Invalid {
         key: key.to_string(),
@@ -717,6 +679,8 @@ mod tests {
             ("http://pay.example.com", false),
             ("http://203.0.113.5:8080", false),
             ("http://localhost.evil.com", false),
+            ("http://127.0.0.1.evil.com", false),
+            ("http://127.5.6.7", true),
             ("ftp://x", false),
         ] {
             c.public_base_url = url.to_string();
@@ -728,14 +692,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn backup_addresses_are_read_from_a_comma_list() {
+        assert_eq!(
+            parse_aliases(" https://203-0-113-7.sslip.io/ , ,https://old.example.com"),
+            vec![
+                "https://203-0-113-7.sslip.io".to_string(),
+                "https://old.example.com".to_string()
+            ]
+        );
+        assert!(parse_aliases("").is_empty());
+    }
     use std::collections::HashMap;
 
     #[test]
     fn defaults_are_sane() {
         let c = Config::default();
         assert_eq!(c.default_expiry_minutes, 20);
-        assert_eq!(c.hot_wallet_cap_sats, 1_000);
-        assert_eq!(c.onchain_sweep_cap_sats, 1_000_000);
         assert_eq!(c.onchain_sweep_max_fee_sat_vb, 50);
         c.validate().expect("defaults validate");
     }
@@ -746,13 +720,13 @@ mod tests {
         let env: HashMap<&str, &str> = HashMap::from([
             ("EBP_BIND_ADDR", "127.0.0.1:9999"),
             ("EBP_DEFAULT_CURRENCY", "usd"),
+            // Retired: accepted and ignored, never an error.
             ("EBP_HOT_WALLET_CAP_SATS", "12345"),
             ("EBP_PUBLIC_BASE_URL", "https://pay.example.com"),
         ]);
         c.apply_env(|k| env.get(k).map(|v| v.to_string())).unwrap();
         assert_eq!(c.bind_addr.to_string(), "127.0.0.1:9999");
         assert_eq!(c.default_currency, "USD");
-        assert_eq!(c.hot_wallet_cap_sats, 12_345);
         assert_eq!(c.public_base_url, "https://pay.example.com");
     }
 
@@ -806,12 +780,17 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_bad_caps() {
-        let c = Config {
-            hot_wallet_cap_sats: 0,
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
+    fn retired_keep_amounts_in_an_old_config_file_are_ignored() {
+        let file: FileConfig = toml::from_str(
+            r#"
+            hot_wallet_cap_sats = 20000
+            onchain_sweep_cap_sats = 1000000
+            "#,
+        )
+        .expect("an old config file still loads");
+        let mut c = Config::default();
+        c.apply_file(file).expect("the retired keys are ignored");
+        c.validate().expect("and validates");
     }
 
     #[test]
@@ -846,7 +825,30 @@ mod tests {
 }
 
 /// Ark addresses are network-prefixed: `ark1…` (mainnet), `tark1…` (signet).
+/// `localhost`, or an IP address on this machine only (127.x.x.x, ::1). A
+/// name that merely starts with `127.` (like `127.0.0.1.example.com`) is not.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn is_ark_destination(destination: &str) -> bool {
     let d = destination.trim().to_ascii_lowercase();
     d.starts_with("ark1") || d.starts_with("tark1")
+}
+
+/// Settings key: the mode (`test` or `live`) the owner chose on the setup
+/// page when the wallet was made. Once saved it is the server's mode for
+/// good, whatever `EBP_MODE` says, because the wallet is on that network.
+pub const SERVER_MODE_KEY: &str = "server_mode";
+
+/// The mode saved by the setup page, if any.
+pub fn saved_mode(conn: &rusqlite::Connection) -> Result<Option<String>, crate::error::AppError> {
+    Ok(crate::settings::get(conn, SERVER_MODE_KEY)?.filter(|m| m == "test" || m == "live"))
+}
+
+pub fn save_mode(conn: &rusqlite::Connection, mode: &str) -> Result<(), crate::error::AppError> {
+    crate::settings::set(conn, SERVER_MODE_KEY, mode)
 }

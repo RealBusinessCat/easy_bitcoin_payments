@@ -15,23 +15,30 @@
 # setup wizard finishes, so the wallet connects.
 services:
   ebp:
-    # Default: build from this folder. To use a signed prebuilt image from a
-    # release instead (much faster, no build), set EBP_IMAGE to the
-    # `image@sha256:...` line in the release notes; start.sh then pulls it.
+    # Normally this is the exact signed image that ./scripts/update.sh checked
+    # and stored in .env (EBP_IMAGE=ghcr.io/...@sha256:...): downloaded, never
+    # built on this server. With no EBP_IMAGE set, it builds from this folder
+    # (slow; the "build it yourself" way in docs/UPGRADING.md).
     image: ${EBP_IMAGE:-easy_bitcoin_payments-ebp}
     build:
       context: .
     environment:
+      # The setup page's DEFAULT network: test = play money (signet), live =
+      # real bitcoin (mainnet, experimental). The owner chooses on the setup
+      # page; once the wallet exists that choice is saved and always wins.
+      EBP_MODE: ${EBP_MODE:-test}
+      # Largest single payment request (sats). For a first real-money test,
+      # set a small value such as 5000.
+      EBP_MAX_INVOICE_SATS: ${EBP_MAX_INVOICE_SATS:-100000000}
       EBP_PUBLIC_BASE_URL: ${EBP_PUBLIC_BASE_URL:-http://localhost:8080}
+      # Other addresses this server also answers on (the sslip.io backup while
+      # moving to your own domain; see docs/OWN_DOMAIN.md). Comma separated.
+      EBP_PUBLIC_ALIASES: ${EBP_PUBLIC_ALIASES:-}
       EBP_KEY_ENCRYPTION_KEY: ${EBP_KEY_ENCRYPTION_KEY:-}
-      EBP_ONCHAIN_RAIL_ENABLED: ${EBP_ONCHAIN_RAIL_ENABLED:-false}
-      EBP_ONCHAIN_MIN_CONFIRMATIONS: ${EBP_ONCHAIN_MIN_CONFIRMATIONS:-1}
-      # Where the small till wallet empties to (your own wallet's address) and
-      # how much it may hold before it does. Leave the address empty to keep
-      # money in the till for now.
+      # Where the small till wallet empties to (your own wallet's address); it
+      # sends everything once it holds the minimum. Leave it empty to keep money
+      # in the till for now.
       EBP_SETTLEMENT_DESTINATION: ${EBP_SETTLEMENT_DESTINATION:-}
-      EBP_HOT_WALLET_CAP_SATS: ${EBP_HOT_WALLET_CAP_SATS:-1000}
-      EBP_ONCHAIN_SWEEP_CAP_SATS: ${EBP_ONCHAIN_SWEEP_CAP_SATS:-1000000}
       EBP_ONCHAIN_SWEEP_MAX_FEE_SAT_VB: ${EBP_ONCHAIN_SWEEP_MAX_FEE_SAT_VB:-50}
       EBP_SETTLEMENT_INTERVAL_SECS: ${EBP_SETTLEMENT_INTERVAL_SECS:-300}
       EBP_PAYOUT_CHANGE_DELAY_SECS: ${EBP_PAYOUT_CHANGE_DELAY_SECS:-86400}
@@ -46,15 +53,35 @@ services:
       - "${EBP_BIND_HOST:-127.0.0.1}:8080:8080"
     volumes:
       - ebp-data:/data
+      # The update helper's two folders (scripts/update-helper.sh): EBP may drop an
+      # update request in inbox, and only reads the helper's answers in status.
+      - ./updates/inbox:/updates/inbox
+      - ./updates/status:/updates/status:ro
+    # Locked down. The server only ever writes to /data (its database and the wallet) and
+    # to a small scratch folder, so everything else in the container is read-only. It
+    # runs as an ordinary user (not root), with none of root's special powers, and cannot
+    # gain any. scripts/verify_container_lockdown.sh checks all of this on a running
+    # server, and CI runs it (including starting the wallet program under these limits).
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
   # Automatic https. Only runs when ./scripts/start.sh --https (or --domain)
   # has been used; it remembers the choice in .env.
   caddy:
-    image: caddy:2.10  # pinned minor version: repeatable installs (bump on purpose)
+    # Pinned by digest: Caddy handles the server's https traffic (including the
+    # admin password), so the exact image is fixed. Dependabot proposes updates.
+    image: caddy:2.11@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
     profiles: ["https"]
     environment:
-      EBP_DOMAIN: ${EBP_DOMAIN:-localhost}
+      # The main address plus any backup address (see docker/Caddyfile). Older
+      # setups only have EBP_DOMAIN, which still works on its own.
+      EBP_SITE_NAMES: ${EBP_SITE_NAMES:-${EBP_DOMAIN:-localhost}}
     ports:
       - "80:80"
       - "443:443"
@@ -63,6 +90,14 @@ services:
       - caddy-data:/data
     depends_on:
       - ebp
+    # Caddy starts as root so it can listen on ports 80 and 443; that is the only
+    # power it keeps, and it cannot gain more.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:
