@@ -132,7 +132,7 @@ unit tests in that file. Change the rule there, not in `invoice.rs`, and add a s
 proofs when you add a rule. `src/watcher/simulation.rs` runs a pretend shop through crashes,
 outages and database failures and checks that every sat is counted once or written down; add a
 fault to it when you add a way for the server to fail. (The first run of Kani in CI may need a
-fix or two to its setup; it reports and does not block a merge until it has run clean.)
+fix or two to its setup; it reports and does not block a merge until it has run clean.) The same goes for what is sent to the owner: `src/payout_rule.rs` holds the whole-balance send, the minimum and the send-journal states, `proofs/kani_payout_rule.rs` proves them, and `settlement.rs` calls those functions. Change a payout rule in that file and add a statement to the proofs.
 
 **Fuzz tests** (`fuzz/`, see `fuzz/README.md`) feed millions of random inputs to the code that
 reads outside data: Lightning invoices, payout addresses, payment-notice signatures, the wallet's
