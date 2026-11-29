@@ -165,7 +165,10 @@ def main():
             if p.query_selector("#inv-days"): pr.append("the 'stays open for' menu must be gone")
             p.fill("#inv-amt", "25000"); p.fill("#inv-note", "Bathroom tap repair")
             p.click("#inv-more summary"); p.wait_for_timeout(150); p.fill("#inv-cust", "Sam Rivera")
+            p.evaluate("(function(){window.__ft=[];var f=CanvasRenderingContext2D.prototype.fillText;CanvasRenderingContext2D.prototype.fillText=function(t){window.__ft.push(String(t));return f.apply(this,arguments)}})()")
             p.click("#inv-go"); p.wait_for_timeout(600)
+            drawn = p.evaluate("window.__ft")
+            if "25,000 sats" not in drawn or "about $16.75" not in drawn: pr.append(f"the picture must show the sats and the dollar figure: {drawn}")
             sent = [x for x in posts if x[0] == "create"]
             if not sent: pr.append("nothing was sent"); return
             body = sent[-1][1]
@@ -175,6 +178,7 @@ def main():
             text = p.inner_text("#inv-text")
             for must in ["25,000 sats", "Sam's Plumbing", "Bathroom tap repair", "(invoice 3)", "Pay with Lightning", "It works until", "UTC", BOLT11, "Pay with Ark", ARK, "TEST INVOICE"]:
                 if must not in text: pr.append(f"the text is missing {must!r}")
+            if "Please pay 25,000 sats (about $16.75) to Sam's Plumbing" not in text: pr.append("the text must show the dollar figure next to the sats: " + text[:120])
             if "Sam Rivera" in text: pr.append("the customer name must not be in the text sent to the customer")
             if "AMOUNT: 25,000 sats\n" + ARK not in text: pr.append("the Ark amount must be on its own line right above the address")
             big = p.evaluate("(function(){var e=document.querySelector('#inv-ark-amt strong');return e?[e.textContent,parseFloat(getComputedStyle(e).fontSize),getComputedStyle(e).fontWeight]:null})()")
@@ -377,6 +381,21 @@ def main():
             if "today's price" not in p.inner_text("#inv-msg"): pr.append("a money amount says it is priced again today")
             if any(x[0] == "create" for x in posts): pr.append("Invoice again must not make anything by itself")
         ok &= run(pw, "Invoice again fills the form from an old invoice", s_again)
+
+        def s_fiat_made(p, pr, st, posts):
+            st["enabled"] = True
+            made = inv(8)
+            made["fiat_currency"], made["fiat_amount"] = "EUR", "20.00"
+            st["list"] = [made]
+            p.reload(); p.wait_for_timeout(600)
+            open_tab(p)
+            p.evaluate("(function(){window.__ft=[];var f=CanvasRenderingContext2D.prototype.fillText;CanvasRenderingContext2D.prototype.fillText=function(t){window.__ft.push(String(t));return f.apply(this,arguments)}})()")
+            p.click("#inv-list .inv-row"); p.wait_for_timeout(500)
+            text = p.inner_text("#inv-text") if p.query_selector("#inv-text") else ""
+            if "Please pay 25,000 sats (EUR 20.00) to" not in text: pr.append("an invoice made in euros shows the exact euro amount next to the sats: " + text[:120])
+            drawn = p.evaluate("window.__ft")
+            if "EUR 20.00" not in drawn: pr.append(f"the picture shows the exact euro amount: {drawn}")
+        ok &= run(pw, "an invoice made in euros shows euros by the sats", s_fiat_made)
 
         def s_handled(p, pr, st, posts):
             st["enabled"] = True
