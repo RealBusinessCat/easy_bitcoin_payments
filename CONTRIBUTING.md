@@ -177,6 +177,8 @@ cargo test --all --all-features
 
 CI runs all three on every push; a PR that fails them is not reviewed.
 
+A PR that changes only documents (the root `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, `LICENSE`, and `.md` files under `docs/`) skips the heavy checks, so it is done in under a minute instead of about 14. Anything else, a mix of documents and code, `docs/*.json`, a plugin file, a script or a workflow runs everything, and so does every merge to `main`. The rule is `scripts/is_docs_only.sh` (tested by `scripts/test_is_docs_only.sh`); when unsure it runs everything.
+
 - Keep unit tests next to the logic they cover. Modules with logic (invoice
   state machine, auth, webhook signing, rates, migrations, watcher) carry
   their own tests.
