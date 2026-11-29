@@ -1844,6 +1844,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_payment_within_the_late_window_completes_an_invoice_from_the_invoices_tab() {
+        // Owner decision, 28 November 2026: up to 3 hours after the deadline a
+        // payment that covers the whole amount still counts, as for shop orders.
+        let (db, _store_id) = setup(vec![]).await;
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET source = 'manual' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        expire_inv_1(&db, crate::invoice::LATE_FULL_PAYMENT_SECS - 600).await;
+        let watcher = late_watcher(&db, vec![ark_payment("v_inwindow", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1, "counted");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM invoices WHERE id = 'inv_1' AND status = 'paid'"
+            )
+            .await,
+            1,
+            "the invoice is paid"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM unmatched_payments WHERE invoice_id = 'inv_1'"
+            )
+            .await,
+            0,
+            "nothing parked under Alerts"
+        );
+    }
+
+    #[tokio::test]
     async fn a_paid_invoice_from_the_invoices_tab_notifies_the_phone_once() {
         let (db, _store_id) = setup(vec![]).await;
         db.call(|c| {

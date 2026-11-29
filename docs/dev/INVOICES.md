@@ -2,7 +2,7 @@
 
 **Time limits (owner decision, 24 November 2026):** no "stays open" choice. Every invoice can be paid for 24 hours, with Lightning or Ark, then it shows Expired. Each Lightning invoice is asked for the time left; the Ark server may shorten it (its `invoice_expiry`, 48 hours by default in Bark 0.8.1+; Second's play-money server gave 3 hours on 15 November 2026, its real-money server gave the full 24 hours on 24 November 2026), and the end time shown is read from the invoice itself, never later than the 24-hour deadline. Later payments still land in the wallet and show under Alerts.
 
-**Money after an invoice closed (owner decision, 25 November 2026):** the 24 hours stay the rule, but money that reaches an invoice later (paid after its time ran out, paid twice, paid after it was cancelled, a top-up too late) is never left unexplained. It lands in the wallet, is written to the late-payment list with the invoice's id (Alerts, naming the invoice), and the invoice shows it too: both pills (**Expired** and **Paid late**), a line saying what arrived, the payment in "What happened", `late_sats` and `late_at` in the CSV, and one phone notice. It is not counted toward the invoice automatically.
+**Money after an invoice closed (owner decision, 25 November 2026):** the 24 hours stay the rule, with one grace period (owner decision, 28 November 2026): a valid payment that covers the **whole** amount and arrives within 3 hours after the deadline still counts, and the invoice shows **Paid**, the same rule as shop orders. Money that reaches an invoice any other way later (a part payment after the deadline, anything after those 3 hours, paid twice, paid after it was cancelled, a top-up too late) is never left unexplained. It lands in the wallet, is written to the late-payment list with the invoice's id (Alerts, naming the invoice), and the invoice shows it too: both pills (**Expired** and **Paid late**), a line saying what arrived, the payment in "What happened", `late_sats` and `late_at` in the CSV, and one phone notice. That money is not counted toward the invoice automatically.
 
 **Shortcuts on the tab (25 November 2026, still behind the Settings switch until 0.4):** an open invoice on screen is asked for every 15 seconds and turns Paid by itself, with the time left shown; the page asks "is this right?" before an invoice of about $500 or more, or over 10 times the largest so far; an expired part-paid invoice offers to fill the form for the rest; a late payment can be marked handled on the invoice; a paid invoice offers a receipt (no customer name, no addresses); and "Invoice again" fills the form from any invoice. Filling the form never makes an invoice by itself.
 
@@ -110,8 +110,8 @@ matching and payment rules would be unchanged; only a front door would be added.
   already on the screen; never stored on the server and never sent anywhere by EBP. When the
   Lightning invoice has expired the picture is made with the fresh one (or with Ark only).
 - *Make a fresh Lightning invoice*: one button when it has expired. The invoice keeps the same
-  Ark address, and the old Lightning invoice still counts if paid late (the existing 3-hour
-  late window).
+  Ark address, and the old Lightning invoice still counts if the whole amount is paid within 3 hours
+  after the deadline (the late window).
 - *List*: Open, Paid, Part paid, Expired, Cancelled, with the amount received and when.
   Actions: Cancel, Copy again, Download CSV. Phone alert when one is paid.
 - EBP does not send email or texts itself: no mail account to set up, nothing for EBP to leak.
