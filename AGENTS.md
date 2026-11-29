@@ -177,8 +177,9 @@ signet drills (`docs/dev/SIGNET_DRILL.md`, `INVOICE_DRILL.md`). Real-money drill
   it; a top-up of an underpaid invoice must arrive inside a short window. A payment that is one sat over
   shows as "overpaid" (decided, no tolerance).
 - Payout address changes wait (24 hours by default) and need password plus second step. The delay is a
-  **server setting** (`EBP_PAYOUT_CHANGE_DELAY_SECS`), never taken from a request; `0` exists for test
-  servers.
+  **server setting** (`EBP_PAYOUT_CHANGE_DELAY_SECS`), never taken from a request. On a real-money
+  (live) server it is never under 24 hours: a shorter value is ignored (`payout::effective_delay`).
+  `0` works only on test (signet) servers, for the drills.
 - The server keeps a small till. Automatic transfers go to the owner's own address and re-check it at
   the moment of sending. Emergency fee money is never swept. Bark's dust rules mean tiny coins cannot
   be sent: sweep logic must stay compliant with them.
@@ -198,7 +199,8 @@ what the code already guards.
 - **Do not report these, they are decided:**
   - A plain HTTP 500 answer to a send counts as "not sent".
   - A payment one sat over shows as "overpaid".
-  - The payout-change delay can be `0` on test servers (it is server config).
+  - The payout-change delay can be `0` on test (signet) servers (it is server config). On a real-money
+    server it cannot be under 24 hours.
   - The emergency withdrawal's Settings switch is a setup choice, not a lock; its checks are the
     protection.
   - EBP accepts no on-chain payments, no refunds, no payment links, no Shopify yet.
