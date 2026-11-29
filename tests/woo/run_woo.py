@@ -237,6 +237,18 @@ def main():
         assert inv["fiat_currency"] == "USD" and inv["fiat_amount"] in ("10.00", "10"), inv
         state["inv"] = inv
 
+    @step("the payment server noticed which plugin version the shop runs (Home's plugin line depends on it)")
+    def _():
+        # The shop just created an invoice through the real plugin and real WordPress, so the server
+        # must have saved the plugin's version from that request (Home says when it is older).
+        want = re.search(r"define\( 'EBP_BITCOIN_VERSION', '([^']+)' \)",
+                         open(os.path.join(PLUGIN_DIR, "ebp-bitcoin.php")).read()).group(1)
+        c = sqlite3.connect(os.path.join(data, "ebp.sqlite3"))
+        row = c.execute("SELECT value FROM settings WHERE key = 'shop_plugin_version'").fetchone()
+        c.close()
+        assert row is not None, "the server saved no plugin version after the shop made an invoice"
+        assert row[0] == want, (row[0], want)
+
     @step("a forged webhook is refused and changes nothing")
     def _():
         body = json.dumps({"event": "invoice.paid", "invoice_id": state["invoice"]}).encode()
