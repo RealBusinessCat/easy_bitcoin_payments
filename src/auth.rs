@@ -129,8 +129,18 @@ impl FromRequestParts<AppState> for StoreAuth {
                 if let Some(h) = host.as_deref() {
                     crate::own_domain::note_shop_host(conn, h)?;
                 }
+                // The request's own words first (the version header, or a WordPress user agent).
+                // Failing that, a store notified at the WooCommerce plugin's address runs an older
+                // plugin (some hosts change the user agent, so it cannot be relied on): that only
+                // fills in "older" when nothing is known, and never replaces a real version.
                 if let Some(p) = plugin.as_deref() {
                     crate::shop_plugin::note(conn, p)?;
+                } else if crate::shop_plugin::from_notification_address(
+                    store.webhook_url.as_deref(),
+                )
+                .is_some()
+                {
+                    crate::shop_plugin::note_older_if_unknown(conn)?;
                 }
                 Ok(Some(store))
             })

@@ -237,6 +237,38 @@ def main():
         assert inv["fiat_currency"] == "USD" and inv["fiat_amount"] in ("10.00", "10"), inv
         state["inv"] = inv
 
+    want_version = re.search(r"define\( 'EBP_BITCOIN_VERSION', '([^']+)' \)",
+                             open(os.path.join(PLUGIN_DIR, "ebp-bitcoin.php")).read()).group(1)
+
+    @step("the payment server noticed which plugin version the shop runs (Home's plugin line depends on it)")
+    def _():
+        # The shop just created an invoice through the real plugin and real WordPress, so the server
+        # must have saved the plugin's version from that request (Home says when it is older).
+        want = want_version
+        c = sqlite3.connect(os.path.join(data, "ebp.sqlite3"))
+        row = c.execute("SELECT value FROM settings WHERE key = 'shop_plugin_version'").fetchone()
+        c.close()
+        assert row is not None, "the server saved no plugin version after the shop made an invoice"
+        assert row[0] == want, (row[0], want)
+
+    @step("an older plugin is noticed even when the host changes the shop's user agent")
+    def _():
+        # A plugin from before the version header, on a host that rewrites the user agent: the
+        # request names no version and no WordPress user agent. The store is notified at the plugin's
+        # own address, which is what tells the server the shop runs the plugin.
+        c = sqlite3.connect(os.path.join(data, "ebp.sqlite3"))
+        c.execute("DELETE FROM settings WHERE key = 'shop_plugin_version'")
+        c.commit()
+        code, _, _ = http("GET", f"{base}/api/v1/invoices?limit=1", headers={**inv_auth, "user-agent": "managed-host-proxy/1.0"})
+        assert code == 200, code
+        row = c.execute("SELECT value FROM settings WHERE key = 'shop_plugin_version'").fetchone()
+        assert row is not None and row[0] == "unreported", row
+        # Back to what the real plugin says, so later steps see the real state.
+        code, _, _ = http("GET", f"{base}/api/v1/invoices?limit=1", headers={**inv_auth, "x-ebp-plugin-version": want_version})
+        row = c.execute("SELECT value FROM settings WHERE key = 'shop_plugin_version'").fetchone()
+        c.close()
+        assert code == 200 and row[0] == want_version, (code, row)
+
     @step("a forged webhook is refused and changes nothing")
     def _():
         body = json.dumps({"event": "invoice.paid", "invoice_id": state["invoice"]}).encode()

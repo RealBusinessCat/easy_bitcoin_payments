@@ -40,12 +40,37 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
         .then(|| UNREPORTED.to_string())
 }
 
+/// A shop's request that names no plugin version, from a store whose notification address is the
+/// WooCommerce plugin's own (`?wc-api=ebp_bitcoin`): the shop runs the plugin, and one too old to
+/// say its version. Some hosts (managed WordPress, for one) change the user agent of the shop's
+/// requests, so [`from_headers`] cannot always tell; this does not depend on it. A store with any
+/// other address, or none (a script using the API directly), says nothing about the plugin.
+pub fn from_notification_address(address: Option<&str>) -> Option<String> {
+    let a = address?;
+    let query = a.split_once('?')?.1;
+    query
+        .split('&')
+        .any(|pair| pair == "wc-api=ebp_bitcoin")
+        .then(|| UNREPORTED.to_string())
+}
+
 /// Remember what was seen. Writes only when it differs from what is saved.
 pub fn note(conn: &Connection, seen: &str) -> Result<(), AppError> {
     if settings::get(conn, KEY)?.as_deref() != Some(seen) {
         settings::set(conn, KEY, seen)?;
     }
     Ok(())
+}
+
+/// A request that only the store's notification address says comes from an older plugin (see
+/// [`from_notification_address`]). It fills in "older plugin" when nothing is known yet, but never
+/// replaces a version the plugin itself told us: a script using the shop's key (no version, any
+/// user agent) must not make a shop that runs a current plugin look old.
+pub fn note_older_if_unknown(conn: &Connection) -> Result<(), AppError> {
+    match settings::get(conn, KEY)?.as_deref() {
+        None | Some(UNREPORTED) => note(conn, UNREPORTED),
+        Some(_) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -105,6 +130,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_woocommerce_notification_address_marks_an_older_plugin_whatever_the_user_agent() {
+        let seen = |a: &str| from_notification_address(Some(a));
+        assert_eq!(
+            seen("https://myshop.example/?wc-api=ebp_bitcoin").as_deref(),
+            Some(UNREPORTED)
+        );
+        assert_eq!(
+            seen("https://myshop.example/shop/?a=1&wc-api=ebp_bitcoin&b=2").as_deref(),
+            Some(UNREPORTED)
+        );
+        // A script's address, a similar-looking one, or none says nothing about the plugin.
+        assert_eq!(seen("https://myshop.example/hooks/ebp"), None);
+        assert_eq!(seen("https://myshop.example/?wc-api=other"), None);
+        assert_eq!(
+            seen("https://myshop.example/?wc-api=ebp_bitcoin_extra"),
+            None
+        );
+        assert_eq!(seen("https://myshop.example/?x=wc-api=ebp_bitcoin"), None);
+        assert_eq!(from_notification_address(None), None);
+    }
+
     #[tokio::test]
     async fn the_last_seen_version_is_kept_and_only_changes_are_written() {
         let db = crate::db::Db::open(":memory:").unwrap();
@@ -115,6 +162,20 @@ mod tests {
         assert_eq!(read(db.clone()).await.as_deref(), Some(UNREPORTED));
         db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
         db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
+        assert_eq!(read(db.clone()).await.as_deref(), Some("0.3.4-rc1"));
+    }
+
+    #[tokio::test]
+    async fn the_address_only_fills_in_an_older_plugin_and_never_replaces_a_real_version() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let read =
+            |db: crate::db::Db| async move { db.call(|c| settings::get(c, KEY)).await.unwrap() };
+        // Nothing known: the address says the shop runs the plugin, an older one.
+        db.call(|c| note_older_if_unknown(c)).await.unwrap();
+        assert_eq!(read(db.clone()).await.as_deref(), Some(UNREPORTED));
+        // The plugin names its version: that wins, and a later script call cannot undo it.
+        db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
+        db.call(|c| note_older_if_unknown(c)).await.unwrap();
         assert_eq!(read(db.clone()).await.as_deref(), Some("0.3.4-rc1"));
     }
 }
