@@ -282,6 +282,24 @@ def main():
         def c_nowait(p, pr, calls):
             p.wait_for_timeout(400)
             if "Waiting for the Ark server" in p.inner_text("#sweeps"): pr.append("nothing is waiting, so the line must not show")
+        # A round the wallet started by itself: no renewal is recorded here and the wallet's own
+        # "in a round" figure is 0, but its round list holds coins. Home still says so.
+        def wallet_round_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                w = {"offchain_sats": 39831, "in_transit_sats": 0, "in_round_sats": 37960, "in_round_coins": 20, "next_round_at": in10}
+                return 200, {"checks": [], "counters": {"renewals_waiting": 0}, "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True}
+            if path == "/api/v1/admin/settlements":
+                return 200, []
+            return signed_in(path, req, calls)
+        def c_wallet_round(p, pr, calls):
+            p.wait_for_timeout(400)
+            txt = p.inner_text("#sweeps")
+            want(pr, "the coins held by the round", txt, "in 20 coins are being renewed by the Ark server")
+            want(pr, "pending line", txt, "Waiting for the Ark server to refresh your coins before sending")
+            want(pr, "next round time", txt, "Next round in: 1")
+            bal = p.inner_text("#balance")
+            want(pr, "balance note", bal, "being renewed by the Ark server. It is yours")
+        ok &= run_case(pw, "transfers: a round the wallet started itself is shown too", wallet_round_handler, c_wallet_round)
         ok &= run_case(pw, "transfers: no waiting line without a renewal", wait_handler_for(True, 0, None), c_nowait)
         ok &= run_case(pw, "transfers: no waiting line without a payout address", wait_handler_for(False, 1, None), c_nowait)
 

@@ -70,6 +70,61 @@ pub(crate) fn held_back_parts(
     out
 }
 
+/// How many sats (and coins) the wallet's own round list holds right now:
+/// spendable coins named as inputs of an active round participation. The
+/// wallet may still count these as spendable, and its "in a round" figure can
+/// say 0 while a round holds them, so Home and "Move my money now" read the
+/// round list itself. Whoever started the round (this server or the wallet)
+/// makes no difference.
+pub(crate) fn locked_in_rounds(
+    spendable: &[crate::wallet::barkd::Vtxo],
+    participations: &[crate::wallet::barkd::RoundParticipation],
+) -> (i64, usize) {
+    let held: std::collections::HashSet<&str> = participations
+        .iter()
+        .filter(|p| p.is_active())
+        .flat_map(|p| p.inputs.iter().map(String::as_str))
+        .collect();
+    spendable
+        .iter()
+        .filter(|v| held.contains(v.id.as_str()))
+        .fold((0, 0), |(sats, n), v| (sats + v.amount_sats, n + 1))
+}
+
+/// Active round participations whose coins no recorded renewal covers: a
+/// renewal the wallet started by itself. Each comes back as its coin ids and
+/// their total, so it can be written down like a renewal this server asked
+/// for. A participation with no readable coins is left out (nothing to
+/// track it by), and so is one that shares any coin with a renewal already
+/// recorded, which keeps a round from being recorded twice.
+pub(crate) fn wallet_started_rounds(
+    recorded: &[RequestedRenewal],
+    participations: &[crate::wallet::barkd::RoundParticipation],
+    amounts: &std::collections::HashMap<String, i64>,
+) -> Vec<(Vec<String>, i64)> {
+    let mut known: std::collections::HashSet<&str> = recorded
+        .iter()
+        .flat_map(|r| r.inputs.iter().map(String::as_str))
+        .collect();
+    let mut out = Vec::new();
+    for p in participations {
+        if !p.is_active() || p.inputs.is_empty() {
+            continue;
+        }
+        if p.inputs.iter().any(|i| known.contains(i.as_str())) {
+            continue;
+        }
+        known.extend(p.inputs.iter().map(String::as_str));
+        let sats: i64 = p
+            .inputs
+            .iter()
+            .map(|i| amounts.get(i).copied().unwrap_or(0))
+            .sum();
+        out.push((p.inputs.clone(), sats));
+    }
+    out
+}
+
 /// Bitcoin's target block time, used to turn blocks into seconds.
 const SECS_PER_BLOCK: i64 = 600;
 
@@ -368,6 +423,11 @@ pub(crate) struct RequestedRenewal {
     pub inputs: Vec<String>,
     /// When it was requested (unix seconds).
     pub at: i64,
+    /// The wallet started this round itself; this server only wrote it down.
+    /// Such a round never counts as "just asked for", so a coin close to
+    /// expiry is still asked for again as before (see the last-resort rule).
+    #[serde(default)]
+    pub by_wallet: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -833,10 +893,40 @@ impl SettlementEngine {
         }
         let rounds_known = participations.is_some();
         let (held_c, present_c, dead_c) = (held.clone(), present, dead);
+        // A round the wallet started by itself is written down like one this
+        // server asked for, so Home lists it, says when it starts, and the
+        // sweep waits for it the same way.
+        let parts_c: Vec<crate::wallet::barkd::RoundParticipation> =
+            participations.unwrap_or(&[]).to_vec();
+        let amounts_c: std::collections::HashMap<String, i64> = vtxos
+            .spendable
+            .iter()
+            .chain(vtxos.pending.iter())
+            .map(|v| (v.id.clone(), v.amount_sats))
+            .collect();
         let (waiting, recent): (HashSet<String>, HashSet<String>) = self
             .db
             .call(move |conn| {
-                let list = load_requested(conn)?;
+                let mut list = load_requested(conn)?;
+                for (inputs, sats) in wallet_started_rounds(&list, &parts_c, &amounts_c) {
+                    let row = record_id(
+                        conn,
+                        "renew",
+                        sats,
+                        "",
+                        "requested",
+                        Some(&format!(
+                            "started by the wallet itself: {} coins in an Ark round",
+                            inputs.len()
+                        )),
+                    )?;
+                    list.push(RequestedRenewal {
+                        row,
+                        inputs,
+                        at: now,
+                        by_wallet: true,
+                    });
+                }
                 if list.is_empty() {
                     return Ok((HashSet::new(), HashSet::new()));
                 }
@@ -850,7 +940,7 @@ impl SettlementEngine {
                     match judge_requested(&r, &p, &h, &d, rounds_known, now) {
                         RenewalOutcome::Waiting => {
                             waiting.extend(r.inputs.iter().cloned());
-                            if now - r.at < LAST_RESORT_RETRY_SECS {
+                            if !r.by_wallet && now - r.at < LAST_RESORT_RETRY_SECS {
                                 recent.extend(r.inputs.iter().cloned());
                             }
                             keep.push(r);
@@ -1231,6 +1321,7 @@ impl SettlementEngine {
                                 row,
                                 inputs,
                                 at: now_unix(),
+                                by_wallet: false,
                             });
                             save_requested(conn, &list)
                         })
@@ -4272,6 +4363,7 @@ mod tests {
             row: "stl_1".into(),
             inputs: vec!["a".into(), "b".into()],
             at: now - 600,
+            by_wallet: false,
         };
         let set = |ids: &[&'static str]| ids.iter().copied().collect::<HashSet<&str>>();
         let none = set(&[]);
@@ -4511,7 +4603,123 @@ mod tests {
         let (engine, db, rec) = renewal_engine(vtxos, rounds, (200, "{}"));
         assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
         assert!(refresh_calls(&rec).is_empty());
-        assert!(renew_rows(&db).await.is_empty());
+        // A round nobody here asked for is written down once, as waiting.
+        assert_eq!(
+            renew_rows(&db).await,
+            vec![("requested".to_string(), 5_000)]
+        );
+        assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
+        assert_eq!(
+            renew_rows(&db).await.len(),
+            1,
+            "recorded once, not per cycle"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_round_the_wallet_started_is_listed_and_then_marked_renewed() {
+        // Not due, and nobody here asked: the wallet put its coins in a round.
+        let later = now_unix() + 25 * 86_400;
+        let vtxos = Arc::new(std::sync::Mutex::new(coins(&[
+            ("w1", 3_000, later),
+            ("w2", 2_000, later),
+            ("free", 1_871, later),
+        ])));
+        let rounds = Arc::new(std::sync::Mutex::new((
+            200,
+            r#"[{"id": 15, "state": "pending", "participation": {"inputs": ["w1", "w2"], "outputs": []}}]"#
+                .to_string(),
+        )));
+        let (engine, db, rec) = renewal_engine(vtxos.clone(), rounds.clone(), (200, "{}"));
+        assert_eq!(engine.tick().await.unwrap().refreshed_vtxos, 0);
+        assert!(refresh_calls(&rec).is_empty());
+        assert_eq!(
+            renew_rows(&db).await,
+            vec![("requested".to_string(), 5_000)]
+        );
+        let waiting = db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting, 1, "Home's waiting count sees it");
+        // The round finishes: the two coins are replaced by one.
+        *vtxos.lock().unwrap() = coins(&[("n1", 4_810, later), ("free", 1_871, later)]);
+        *rounds.lock().unwrap() = (200, "[]".to_string());
+        engine.tick().await.unwrap();
+        assert_eq!(renew_rows(&db).await, vec![("renewed".to_string(), 5_000)]);
+    }
+
+    #[test]
+    fn locked_in_rounds_counts_only_coins_an_active_round_holds() {
+        use crate::wallet::barkd::{RoundParticipation, Vtxo};
+        let coin = |id: &str, sats: i64| Vtxo {
+            id: id.to_string(),
+            amount_sats: sats,
+            expiry_height: None,
+            expires_at: None,
+        };
+        let p = |state: &str, ids: &[&str]| RoundParticipation {
+            state: state.to_string(),
+            inputs: ids.iter().map(|s| s.to_string()).collect(),
+        };
+        let coins = [coin("a", 100), coin("b", 200), coin("c", 400)];
+        assert_eq!(locked_in_rounds(&coins, &[]), (0, 0));
+        assert_eq!(
+            locked_in_rounds(&coins, &[p("pending", &["a", "b"])]),
+            (300, 2)
+        );
+        // A failed or canceled round holds nothing; a coin in two rounds counts once.
+        assert_eq!(
+            locked_in_rounds(
+                &coins,
+                &[
+                    p("failed", &["c"]),
+                    p("ongoing", &["a"]),
+                    p("pending", &["a"])
+                ]
+            ),
+            (100, 1)
+        );
+        // An unknown state counts as active.
+        assert_eq!(locked_in_rounds(&coins, &[p("mystery", &["c"])]), (400, 1));
+    }
+
+    #[test]
+    fn wallet_started_rounds_skips_recorded_failed_and_unreadable_ones() {
+        use crate::wallet::barkd::RoundParticipation;
+        use std::collections::HashMap;
+        let p = |state: &str, ids: &[&str]| RoundParticipation {
+            state: state.to_string(),
+            inputs: ids.iter().map(|s| s.to_string()).collect(),
+        };
+        let amounts: HashMap<String, i64> = [("a", 100), ("b", 200), ("c", 400), ("d", 800)]
+            .iter()
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect();
+        let recorded = vec![RequestedRenewal {
+            row: "stl_1".into(),
+            inputs: vec!["a".into()],
+            at: 1,
+            by_wallet: false,
+        }];
+        let found = wallet_started_rounds(
+            &recorded,
+            &[
+                p("pending", &["a", "b"]), // shares coin a with a recorded renewal
+                p("pending", &["c"]),      // new: counts
+                p("failed", &["d"]),       // failed: not tracked
+                p("pending", &[]),         // no readable coins: nothing to track by
+                p("ongoing", &["c"]),      // same coin again: only once
+            ],
+            &amounts,
+        );
+        assert_eq!(found, vec![(vec!["c".to_string()], 400)]);
     }
 
     #[tokio::test]
