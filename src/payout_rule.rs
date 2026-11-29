@@ -330,6 +330,24 @@ mod tests {
     }
 
     #[test]
+    fn the_smallest_ark_payment_is_330_sats_exactly() {
+        for (free, want) in [
+            (329, Sweep::TooSmall),
+            (330, Sweep::Send(330)),
+            (331, Sweep::Send(331)),
+        ] {
+            let i = SweepInputs {
+                offchain: free,
+                manual: true,
+                ..inputs()
+            };
+            assert_eq!(decide(i), want, "free {free}");
+        }
+        assert!(ark_send_too_small(329));
+        assert!(!ark_send_too_small(330));
+    }
+
+    #[test]
     fn a_refused_wallet_pauses_the_automatic_check_only() {
         let auto = SweepInputs {
             update_paused: true,

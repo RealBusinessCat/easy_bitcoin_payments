@@ -97,6 +97,20 @@ fn an_ark_send_is_never_under_the_smallest_ark_payment() {
 }
 
 #[kani::proof]
+fn an_ark_send_of_exactly_the_smallest_payment_goes_and_one_sat_less_is_held() {
+    // The edge itself: 330 sats is the smallest Ark payment, 329 is held back.
+    let mut i = real_inputs();
+    i.manual = true;
+    i.unclear_send = false;
+    i.ark = true;
+    i.locked = 0;
+    i.offchain = ARK_MIN_SEND_SATS;
+    assert!(decide(i) == Sweep::Send(ARK_MIN_SEND_SATS));
+    i.offchain = ARK_MIN_SEND_SATS - 1;
+    assert!(decide(i) == Sweep::TooSmall);
+}
+
+#[kani::proof]
 fn locked_coins_hold_every_automatic_check_but_not_the_button() {
     let mut i = any_inputs();
     i.manual = false;
