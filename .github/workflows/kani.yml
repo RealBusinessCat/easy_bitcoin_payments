@@ -1,0 +1,48 @@
+# Machine-checked proofs of the rule that decides how a payment is counted.
+#
+# The Kani model checker reads `src/credit_rule.rs` (the very file the server compiles) through
+# `proofs/kani_credit_rule.rs` and checks each statement for EVERY possible input, not a
+# sample: a payment adds exactly its amount, nothing wraps, totals never fall, a settled or
+# cancelled invoice takes nothing more, only a full Ark or Lightning payment inside the late
+# window revives an expired invoice, and which status changes are possible at all.
+#
+# It runs when either file changes, weekly, and on request (Actions -> kani -> Run workflow).
+# It does not compile the rest of the server, so it needs none of its crates. For now it
+# REPORTS (a failure shows here and does not block a merge): once it has run clean a while, it
+# can be made a required check.
+name: kani
+
+on:
+  pull_request:
+    paths:
+      - "src/credit_rule.rs"
+      - "proofs/**"
+      - ".github/workflows/kani.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/credit_rule.rs"
+      - "proofs/**"
+      - ".github/workflows/kani.yml"
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    name: proofs of the crediting rule
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the proofs
+        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        with:
+          kani-version: "0.68.0"
+          command: kani
+          args: proofs/kani_credit_rule.rs

@@ -26,13 +26,8 @@ pub struct NewInvoice {
 
 /// Status implied by the total amount received so far.
 pub fn status_after_payment(paid_total: i64, amount_due: i64) -> InvoiceStatus {
-    if paid_total > amount_due {
-        InvoiceStatus::Overpaid
-    } else if paid_total == amount_due {
-        InvoiceStatus::Paid
-    } else {
-        InvoiceStatus::Underpaid
-    }
+    // The rule itself is in `credit_rule`, where the prover checks it.
+    crate::credit_rule::status_after_payment(paid_total, amount_due).into()
 }
 
 /// Hard ceiling on a single invoice: 21M BTC in sats. Anything larger is
@@ -52,7 +47,7 @@ pub const LATE_PAYMENT_GRACE_SECS: i64 = 120;
 /// countdown ends. The sats amount was fixed when the invoice was made, so
 /// the shop is paid in full; the cap bounds how long the exchange rate
 /// can drift. Part payments and on-chain payments are never revived.
-pub const LATE_FULL_PAYMENT_SECS: i64 = 3 * 60 * 60;
+pub const LATE_FULL_PAYMENT_SECS: i64 = crate::credit_rule::LATE_FULL_PAYMENT_SECS;
 
 /// May a payment of `credited` sats seen at `detected_at` on `rail` still
 /// complete `invoice` after its deadline? Only a payment that brings the
@@ -63,9 +58,14 @@ pub fn late_full_payment_ok(
     credited: i64,
     detected_at: i64,
 ) -> bool {
-    rail != "onchain"
-        && detected_at <= invoice.expires_at.saturating_add(LATE_FULL_PAYMENT_SECS)
-        && invoice.paid_sats.saturating_add(credited) >= invoice.amount_sats
+    crate::credit_rule::late_full_payment_ok(
+        invoice.expires_at,
+        invoice.paid_sats,
+        invoice.amount_sats,
+        rail == "onchain",
+        credited,
+        detected_at,
+    )
 }
 
 /// How long after its FIRST partial payment an underpaid invoice still
@@ -851,16 +851,20 @@ pub fn record_payment(
 
     // An expired invoice is revived only by a full Ark/Lightning payment
     // inside the late window; anything else on it stays parked by the watcher.
-    let revived = current.status == InvoiceStatus::Expired
-        && late_full_payment_ok(&current, rail, amount_sats, detected_at);
-    if !revived
-        && !matches!(
-            current.status,
-            InvoiceStatus::Pending | InvoiceStatus::Underpaid
-        )
-    {
-        return Ok(None);
-    }
+    // The decision itself is `credit_rule::admit`, checked for every input by the prover.
+    let revived = match crate::credit_rule::admit(
+        current.status.into(),
+        current.amount_sats,
+        current.paid_sats,
+        current.expires_at,
+        rail.as_str() == "onchain",
+        amount_sats,
+        detected_at,
+    ) {
+        crate::credit_rule::Admit::No => return Ok(None),
+        crate::credit_rule::Admit::Open => false,
+        crate::credit_rule::Admit::Late => true,
+    };
 
     let insert = tx.execute(
         "INSERT INTO payments (id, invoice_id, rail, amount_sats, received_sats, vtxo_id, txid, detected_at, confirmed_at)
@@ -886,18 +890,28 @@ pub fn record_payment(
         return Err(err.into());
     }
 
-    let paid_total = current
-        .paid_sats
-        .checked_add(amount_sats)
-        .ok_or_else(|| AppError::BadRequest("payment amount overflows the invoice total".into()))?;
-    let next = status_after_payment(paid_total, current.amount_sats);
-
-    if !current.status.can_transition_to(next) {
-        return Err(AppError::Conflict(format!(
-            "illegal invoice transition {} -> {}",
-            current.status, next
-        )));
-    }
+    let (paid_total, next) = match crate::credit_rule::apply(
+        current.status.into(),
+        current.paid_sats,
+        current.amount_sats,
+        amount_sats,
+    ) {
+        crate::credit_rule::Applied::Done { paid_total, next } => {
+            (paid_total, InvoiceStatus::from(next))
+        }
+        crate::credit_rule::Applied::Overflow => {
+            return Err(AppError::BadRequest(
+                "payment amount overflows the invoice total".into(),
+            ))
+        }
+        crate::credit_rule::Applied::Illegal(next) => {
+            return Err(AppError::Conflict(format!(
+                "illegal invoice transition {} -> {}",
+                current.status,
+                InvoiceStatus::from(next)
+            )))
+        }
+    };
 
     let paid_at = next.is_settled().then(now_unix);
 

@@ -48,22 +48,38 @@ impl InvoiceStatus {
     }
 
     pub fn can_transition_to(self, next: InvoiceStatus) -> bool {
-        use InvoiceStatus::*;
-        matches!(
-            (self, next),
-            (Pending, Paid)
-                | (Pending, Underpaid)
-                | (Pending, Overpaid)
-                | (Pending, Expired)
-                | (Pending, Cancelled)
-                | (Underpaid, Paid)
-                | (Underpaid, Overpaid)
-                | (Underpaid, Underpaid)
-                | (Underpaid, Expired)
-                // A full Ark/Lightning payment inside the late window.
-                | (Expired, Paid)
-                | (Expired, Overpaid)
-        )
+        // The table of allowed changes lives in `credit_rule`, where the prover checks it.
+        use crate::credit_rule::Status;
+        Status::from(self).can_transition_to(Status::from(next))
+    }
+}
+
+/// `InvoiceStatus` and the rule's own `Status` are the same six states. Both conversions
+/// list every state, so adding one to either without the other fails to compile.
+impl From<InvoiceStatus> for crate::credit_rule::Status {
+    fn from(s: InvoiceStatus) -> Self {
+        match s {
+            InvoiceStatus::Pending => Self::Pending,
+            InvoiceStatus::Paid => Self::Paid,
+            InvoiceStatus::Underpaid => Self::Underpaid,
+            InvoiceStatus::Overpaid => Self::Overpaid,
+            InvoiceStatus::Expired => Self::Expired,
+            InvoiceStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<crate::credit_rule::Status> for InvoiceStatus {
+    fn from(s: crate::credit_rule::Status) -> Self {
+        use crate::credit_rule::Status;
+        match s {
+            Status::Pending => InvoiceStatus::Pending,
+            Status::Paid => InvoiceStatus::Paid,
+            Status::Underpaid => InvoiceStatus::Underpaid,
+            Status::Overpaid => InvoiceStatus::Overpaid,
+            Status::Expired => InvoiceStatus::Expired,
+            Status::Cancelled => InvoiceStatus::Cancelled,
+        }
     }
 }
 

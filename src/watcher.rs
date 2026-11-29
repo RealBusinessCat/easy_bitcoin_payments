@@ -856,6 +856,9 @@ fn upsert_vtxo_expiry(
 }
 
 #[cfg(test)]
+mod simulation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::invoice::NewInvoice;
