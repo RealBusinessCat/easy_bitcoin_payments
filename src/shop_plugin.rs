@@ -171,11 +171,11 @@ mod tests {
         let read =
             |db: crate::db::Db| async move { db.call(|c| settings::get(c, KEY)).await.unwrap() };
         // Nothing known: the address says the shop runs the plugin, an older one.
-        db.call(note_older_if_unknown).await.unwrap();
+        db.call(|c| note_older_if_unknown(c)).await.unwrap();
         assert_eq!(read(db.clone()).await.as_deref(), Some(UNREPORTED));
         // The plugin names its version: that wins, and a later script call cannot undo it.
         db.call(|c| note(c, "0.3.4-rc1")).await.unwrap();
-        db.call(note_older_if_unknown).await.unwrap();
+        db.call(|c| note_older_if_unknown(c)).await.unwrap();
         assert_eq!(read(db.clone()).await.as_deref(), Some("0.3.4-rc1"));
     }
 }
