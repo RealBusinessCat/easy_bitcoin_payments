@@ -196,7 +196,10 @@ mod tests {
             backup_file_name(1_795_921_755),
             "ebp-backup-2026-11-29-0309-UTC.ebpbackup"
         );
-        assert_eq!(backup_file_name(0), "ebp-backup-1970-01-01-0000-UTC.ebpbackup");
+        assert_eq!(
+            backup_file_name(0),
+            "ebp-backup-1970-01-01-0000-UTC.ebpbackup"
+        );
     }
 
     fn body(pw: &str, file: &[u8]) -> Vec<u8> {
