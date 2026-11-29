@@ -400,6 +400,68 @@ async fn setup_token_guards_wizard_writes_but_not_reads() {
 }
 
 #[tokio::test]
+async fn a_held_back_transfer_shows_as_sent_once_a_later_transfer_went_out() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    state
+        .db
+        .call(|c| {
+            for (id, kind, sats, status, at) in [
+                ("w1", "sweep_ark", 168_i64, "waiting", 1_000_i64),
+                ("s1", "sweep_ark", 16_339, "broadcast", 2_000),
+                ("w2", "sweep_onchain", 900, "waiting", 3_000),
+                ("f1", "sweep_ark", 500, "failed", 4_000),
+            ] {
+                c.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, created_at)
+                     VALUES (?1,?2,?3,'ark1testdestination',?4,?5)",
+                    rusqlite::params![id, kind, sats, status, at],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let list: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/admin/settlements?group=transfers"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let later = |sats: i64| {
+        list.iter()
+            .find(|x| x["amount_sats"] == sats)
+            .map(|x| {
+                (
+                    x["status"].as_str().unwrap().to_string(),
+                    x["sent_later"].as_bool().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        later(168),
+        ("waiting".into(), true),
+        "a later transfer went out"
+    );
+    assert_eq!(
+        later(900),
+        ("waiting".into(), false),
+        "nothing has gone out since (a failure does not count)"
+    );
+    assert_eq!(later(16_339), ("broadcast".into(), false));
+    assert_eq!(later(500), ("failed".into(), false));
+}
+
+#[tokio::test]
 async fn the_transfers_file_lists_transfers_and_upkeep_oldest_first_and_needs_the_admin() {
     let client = reqwest::Client::new();
     let (base, state, _store, _key) = serve_with(Config {

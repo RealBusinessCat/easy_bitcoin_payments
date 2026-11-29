@@ -835,7 +835,8 @@ var SETTLE_ST = {
   failed: ["!", "Failed", "st-warn"], unknown: ["?", "Unclear", "st-warn"]
 };
 var settleLine = function (x) {
-  var d = SETTLE_ST[x.status], money = USD > 0 ? fmtSats(x.amount_sats).replace(/^.*\(|\)$/g, "") + " \u00b7 " : "";
+  // A held-back transfer whose money went out with a later one: sent, not waiting forever.
+  var d = x.sent_later ? ["\u2713", "Sent later", "st-ok"] : SETTLE_ST[x.status], money = USD > 0 ? fmtSats(x.amount_sats).replace(/^.*\(|\)$/g, "") + " \u00b7 " : "";
   var r = el("div", "", "prow"), l = el("span", "", "pl");
   // An emergency-withdrawal line with no amount: the wallet did not say (claiming, or sending
   // everything); what arrived is in the payout wallet.
@@ -869,6 +870,11 @@ var settleLine = function (x) {
     var sw = document.createElement("div");
     sw.appendChild(r); sw.appendChild(el("div", "Handing this transfer to the wallet. This line updates when the wallet answers.", "muted"));
     return sw;
+  }
+  if (x.sent_later) {
+    var lw2 = document.createElement("div");
+    lw2.appendChild(r); lw2.appendChild(el("div", "This was too small or not ready to send on its own. It went out with a later transfer.", "muted"));
+    return lw2;
   }
   var why = x.status === "failed" || x.status === "unknown" || (x.status === "waiting" && x.kind !== "renew");
   if (!why || !x.detail) return r;

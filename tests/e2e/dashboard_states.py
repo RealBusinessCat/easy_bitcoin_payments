@@ -228,6 +228,26 @@ def main():
 
         ok &= run_case(pw, "failed upkeep lines say why", upkeep_handler, c_upkeep)
 
+        def sent_later_handler(path, req, calls):
+            if path == "/api/v1/admin/settlements":
+                if "group=upkeep" in (req.url or ""):
+                    return 200, []
+                return 200, [
+                    {"kind": "sweep_ark", "amount_sats": 16339, "status": "broadcast", "detail": None, "destination": "ark1x", "created_at": "2026-11-24T20:36:20Z", "sent_later": False},
+                    {"kind": "sweep_ark", "amount_sats": 168, "status": "waiting", "sent_later": True, "destination": "ark1x", "created_at": "2026-11-24T19:55:47Z",
+                     "detail": "Only 168 sats are free, which is too small to send (the smallest payment is 330 sats)."},
+                ]
+            return signed_in(path, req, calls)
+
+        def c_sent_later(p, pr, calls):
+            p.wait_for_timeout(300)
+            txt = p.inner_text("#sweeps")
+            want(pr, "sent later pill", txt, "Sent later")
+            want(pr, "plain note", txt, "went out with a later transfer")
+            if "Waiting" in txt: pr.append(f"a held-back transfer that went out later must not say Waiting: {txt}")
+
+        ok &= run_case(pw, "transfers: a held-back transfer that went out later says Sent later, not Waiting", sent_later_handler, c_sent_later)
+
         # On-chain transfers: pending with a mempool.space link, waiting with its reason.
         TXID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
         def onchain_handler(path, req, calls):

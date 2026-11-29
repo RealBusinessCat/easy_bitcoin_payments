@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A held-back transfer no longer says "Waiting" forever.** A transfer that was too small to send (or waiting for lower fees) used to stay "Waiting" in Recent transfers even after its money went out with a later transfer. It now shows **Sent later** with a plain note. Display only: nothing about sending changed.
 - **Faster checkout: a payment shows as paid within about a second, not 3 to 10 seconds.** Three waits are gone, and nothing about how money is counted changed:
   - The server used to look at the wallet every 10 seconds. It now also listens to the wallet's own notifications (barkd's `GET /notifications/wait`) and looks the moment one arrives. The 10-second check stays as the safety net, so if notifications ever stop, payments are found as before.
   - The checkout page used to ask once a second. It now asks the server to hold its question until the payment changes (`/i/{id}/status?wait=25&seen=…&got=…`, at most 25 seconds, at most 500 held at once), so it hears the answer at once. It also asks again right away when the customer comes back to the page from their wallet app (phones slow pages down in the background).
