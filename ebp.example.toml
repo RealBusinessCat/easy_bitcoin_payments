@@ -36,13 +36,10 @@ default_currency = "EUR"
 # how long each one gets to answer (seconds).
 rates_timeout_secs = 4
 
-# The till: the server's capped hot wallet. When the off-chain balance
-# passes this, the settlement engine sweeps to settlement_destination.
-hot_wallet_cap_sats = 1000
-
-# Same, when your payout address is an on-chain Bitcoin address. Higher,
-# because each on-chain withdrawal pays a network fee.
-onchain_sweep_cap_sats = 1000000
+# The till sends all of its money on to settlement_destination once it holds the
+# minimum (1,500 sats for an Ark address, 50,000 for an on-chain one; you can
+# raise it in Settings). Nothing stays behind. Only with the emergency withdrawal
+# turned on in Settings does 5,000 sats of regular Bitcoin stay, as fee money.
 
 # An automatic on-chain withdrawal waits until network fees are at or below
 # this many sats per vbyte. You can always withdraw by hand.
@@ -100,15 +97,6 @@ public_rate_limit_per_min = 120
 # behind a reverse proxy you control that overwrites the header; otherwise
 # every client behind the proxy shares one address (and one limit).
 trust_proxy_headers = false
-
-# Offer the on-chain rail at checkout. OFF by default in the beta: barkd's
-# on-chain receive entry in /wallet/history is not yet verified by a live
-# drill. Turn on (or EBP_ONCHAIN_RAIL_ENABLED=true) after running the signet
-# drill in docs/dev/BETA_PLAN.md. Off = no on-chain tab / URI path / address.
-onchain_rail_enabled = false
-# Blocks an on-chain payment needs before it counts as paid. Minimum 1: an
-# unconfirmed payment can be replaced (RBF) by the sender, so it never counts.
-onchain_min_confirmations = 1
 
 # Optional FIXED setup code for the first-run wizard (automation). Leave unset
 # for normal use: until setup is finished the server generates a one-time

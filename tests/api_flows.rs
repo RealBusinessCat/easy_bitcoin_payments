@@ -139,6 +139,78 @@ async fn invoice_creation_is_idempotent_per_order_and_amount() {
 }
 
 #[tokio::test]
+async fn a_retry_after_a_part_payment_gets_the_underpaid_invoice_back() {
+    let (base, state, _store, key) = serve().await;
+    let client = reqwest::Client::new();
+
+    let (s1, first) = create(&client, &base, &key, "wc-part", 5_000).await;
+    assert_eq!(s1, 201);
+    let id = first["id"].as_str().unwrap().to_string();
+    let part = id.clone();
+    state
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE invoices SET status = 'underpaid', paid_sats = 2000 WHERE id = ?1",
+                [&part],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // The shop asks again for the same order: the same invoice, still taking
+    // the rest, not a second full-price one.
+    let (s2, again) = create(&client, &base, &key, "wc-part", 5_000).await;
+    assert_eq!(s2, 200);
+    assert_eq!(again["id"].as_str(), Some(id.as_str()));
+    assert_eq!(again["status"], "underpaid");
+    let count: i64 = state
+        .db
+        .call(|c| Ok(c.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // A changed amount is still a new invoice, as before.
+    let (s3, changed) = create(&client, &base, &key, "wc-part", 6_000).await;
+    assert_eq!(s3, 201);
+    assert_ne!(changed["id"].as_str(), Some(id.as_str()));
+}
+
+#[tokio::test]
+async fn the_same_order_asked_for_at_the_same_moment_makes_one_invoice() {
+    let (base, state, _store, key) = serve().await;
+    let client = reqwest::Client::new();
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let (client, base, key) = (client.clone(), base.clone(), key.clone());
+        tasks.push(tokio::spawn(async move {
+            create(&client, &base, &key, "wc-double-click", 5_000).await
+        }));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut created = 0;
+    for task in tasks {
+        let (status, body) = task.await.unwrap();
+        assert!(status == 200 || status == 201, "status {status}: {body}");
+        if status == 201 {
+            created += 1;
+        }
+        ids.insert(body["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(created, 1, "exactly one request creates the invoice");
+    assert_eq!(ids.len(), 1, "everyone is handed the same invoice");
+    let count: i64 = state
+        .db
+        .call(|c| Ok(c.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
 async fn unmatched_payments_can_be_listed_and_resolved_by_their_store_only() {
     let (base, state, store_id, key) = serve().await;
     let client = reqwest::Client::new();
@@ -161,7 +233,6 @@ async fn unmatched_payments_can_be_listed_and_resolved_by_their_store_only() {
                     rate_source: None,
                     rate_locked_at: None,
                     ark_address: "ark1qlate".to_string(),
-                    onchain_address: "bc1qlate".to_string(),
                     expires_at: now_unix() - 10,
                     confs_required: 1,
                     metadata_json: "{}".to_string(),
@@ -329,6 +400,360 @@ async fn setup_token_guards_wizard_writes_but_not_reads() {
 }
 
 #[tokio::test]
+async fn the_doctor_report_shows_the_facts_and_leaves_out_addresses_and_secrets() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n-s3cret-token".to_string()),
+        public_base_url: "https://pay.myshop.example".to_string(),
+        ..Config::default()
+    })
+    .await;
+    let ark = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh";
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+                 VALUES ('t1', 'sweep_ark', 39622, ?1, 'failed', ?2, 1795000000)",
+                rusqlite::params![ark, format!("barkd refused sending to {ark} from pay.myshop.example")],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let r = client
+        .get(format!("{base}/api/v1/admin/doctor"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n-s3cret-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let text = r.text().await.unwrap();
+    for want in [
+        "DOCTOR REPORT",
+        "Version: ",
+        "Public address uses https: yes",
+        "39622 sats failed",
+        "barkd refused sending to <address> from <server address>",
+        "Payment check every:",
+        "Payments recorded: 0",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    for never in [ark, "pay.myshop.example", "adm1n-s3cret-token"] {
+        assert!(!text.contains(never), "{never:?} leaked:\n{text}");
+    }
+    let r = client
+        .get(format!("{base}/api/v1/admin/doctor"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "only for the signed-in owner");
+}
+
+#[tokio::test]
+async fn accounting_exports_value_payments_by_their_kept_price_and_leave_the_old_files_alone() {
+    let client = reqwest::Client::new();
+    let (base, state, store_id, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    let at = 1_795_000_000_i64; // 18 November 2026
+    state
+        .db
+        .call(move |c| {
+            for (id, sats, paid, fiat) in [
+                ("inv_a", 25_000_i64, 25_000_i64, Some(("USD", "16.75", "67000.00"))),
+                ("inv_b", 25_000, 10_000, Some(("USD", "16.75", "67000.00"))),
+                ("inv_c", 30_000, 30_000, Some(("EUR", "18.60", "62000.00"))),
+                ("inv_d", 5_000, 5_000, None),
+                ("inv_e", 5_000, 0, Some(("USD", "3.35", "67000.00"))),
+            ] {
+                invoice::insert(
+                    c,
+                    &invoice::NewInvoice {
+                        id: id.to_string(),
+                        store_id: store_id.clone(),
+                        order_id: Some(format!("wc-{id}")),
+                        amount_sats: sats,
+                        fiat_currency: fiat.map(|f| f.0.to_string()),
+                        fiat_amount: fiat.map(|f| f.1.to_string()),
+                        rate: fiat.map(|f| f.2.to_string()),
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address: format!("ark1q{id}"),
+                        expires_at: at + 1200,
+                        confs_required: 1,
+                        metadata_json: "{}".to_string(),
+                    },
+                )?;
+                c.execute(
+                    "UPDATE invoices SET paid_sats = ?1, paid_at = ?2, created_at = ?2 WHERE id = ?3",
+                    rusqlite::params![paid, at, id],
+                )?;
+            }
+            c.execute(
+                "INSERT INTO settlements (id, kind, amount_sats, destination, status, created_at)
+                 VALUES ('t1', 'sweep_ark', 40000, 'ark1testdestination', 'broadcast', ?1)",
+                [at + 60],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let get = |path: &str, token: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .bearer_auth(token)
+            .send()
+    };
+
+    assert_eq!(
+        get("/api/v1/admin/exports/summary", "wrong")
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let summary: serde_json::Value = get("/api/v1/admin/exports/summary", "adm1n")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["payments"], 4);
+    assert_eq!(summary["without_price"], 1);
+    assert_eq!(summary["currencies"][0]["code"], "USD");
+
+    let qb = get(
+        "/api/v1/admin/exports/quickbooks.csv?dates=us&tz=0",
+        "adm1n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(qb.status(), 200);
+    assert_eq!(qb.headers()["x-ebp-included"], "2");
+    assert_eq!(qb.headers()["x-ebp-other-currency"], "1");
+    assert_eq!(qb.headers()["x-ebp-without-price"], "1");
+    assert!(qb.headers()["content-disposition"]
+        .to_str()
+        .unwrap()
+        .contains("ebp-quickbooks-usd.csv"));
+    let text = qb.text().await.unwrap();
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows[0], "Date,Description,Amount");
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("11/18/2026,") && r.ends_with(",16.75")),
+        "{text}"
+    );
+    assert!(
+        rows.iter().any(|r| r.ends_with(",6.70")),
+        "part paid at the kept price: {text}"
+    );
+
+    let xero = get("/api/v1/admin/exports/xero.csv?currency=eur", "adm1n")
+        .await
+        .unwrap();
+    assert_eq!(xero.headers()["x-ebp-included"], "1");
+    let text = xero.text().await.unwrap();
+    assert!(text.starts_with("Date,Amount,Payee,Description,Reference"));
+    assert!(text.contains("2026-11-18,18.60,"), "{text}");
+
+    let monthly = get("/api/v1/admin/exports/monthly.csv?currency=USD", "adm1n")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        monthly.contains("2026-11,4,70000,23.45,USD,1,1,5000,1,40000"),
+        "{monthly}"
+    );
+
+    // Limits and mistakes.
+    let none = get(
+        "/api/v1/admin/exports/quickbooks.csv?from=2026-12-01",
+        "adm1n",
+    )
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert_eq!(none.trim(), "Date,Description,Amount");
+    for bad in [
+        "quickbooks.csv?currency=dollars",
+        "quickbooks.csv?from=yesterday",
+    ] {
+        let r = get(&format!("/api/v1/admin/exports/{bad}"), "adm1n")
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+    assert_eq!(
+        get("/api/v1/admin/exports/other.csv", "adm1n")
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // The older payments file keeps its exact columns.
+    let old = get("/api/v1/admin/settlements.csv", "adm1n")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(old.starts_with("\u{feff}date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note"));
+}
+
+#[tokio::test]
+async fn a_held_back_transfer_shows_as_sent_once_a_later_transfer_went_out() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    state
+        .db
+        .call(|c| {
+            for (id, kind, sats, status, at) in [
+                ("w1", "sweep_ark", 168_i64, "waiting", 1_000_i64),
+                ("s1", "sweep_ark", 16_339, "broadcast", 2_000),
+                ("w2", "sweep_onchain", 900, "waiting", 3_000),
+                ("f1", "sweep_ark", 500, "failed", 4_000),
+            ] {
+                c.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, created_at)
+                     VALUES (?1,?2,?3,'ark1testdestination',?4,?5)",
+                    rusqlite::params![id, kind, sats, status, at],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let list: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/admin/settlements?group=transfers"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let later = |sats: i64| {
+        list.iter()
+            .find(|x| x["amount_sats"] == sats)
+            .map(|x| {
+                (
+                    x["status"].as_str().unwrap().to_string(),
+                    x["sent_later"].as_bool().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        later(168),
+        ("waiting".into(), true),
+        "a later transfer went out"
+    );
+    assert_eq!(
+        later(900),
+        ("waiting".into(), false),
+        "nothing has gone out since (a failure does not count)"
+    );
+    assert_eq!(later(16_339), ("broadcast".into(), false));
+    assert_eq!(later(500), ("failed".into(), false));
+}
+
+#[tokio::test]
+async fn the_transfers_file_lists_transfers_and_upkeep_oldest_first_and_needs_the_admin() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    state
+        .db
+        .call(|c| {
+            for (id, kind, sats, dest, status, detail, at) in [
+                ("t2", "sweep_ark", 150_000_i64, "ark1testdestination", "broadcast", None, 2_000_i64),
+                ("t1", "renew", 4_000, "ark1testdestination", "broadcast", None, 1_000),
+                ("t3", "sweep_onchain", 60_000, "bc1qtestdestination", "failed", Some("=HYPERLINK(\"x\")"), 3_000),
+            ] {
+                c.execute(
+                    "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    rusqlite::params![id, kind, sats, dest, status, detail, at],
+                )?;
+            }
+            c.execute(
+                "UPDATE settlements SET fiat_currency='USD', fiat_amount='90.00', rate='60000.00', rate_source='median(a)' WHERE id='t2'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let no = client
+        .get(format!("{base}/api/v1/admin/settlements.csv"))
+        .header("host", "localhost")
+        .bearer_auth("wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no.status(), 401);
+
+    let res = client
+        .get(format!("{base}/api/v1/admin/settlements.csv"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/csv"));
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    let csv = res.text().await.unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert!(lines[0].ends_with("date,type,group,amount_sats,status,destination,txid,fiat_currency,fiat_amount,rate,rate_source,note"));
+    assert_eq!(lines.len(), 4, "a header and three rows: {csv}");
+    assert!(lines[1].contains("Routine wallet upkeep,routine upkeep,4000,broadcast"));
+    assert!(
+        lines[2].contains("Transfer to your wallet (Ark),transfer to your wallet,150000,broadcast")
+    );
+    // The line that was written with a price carries it; older lines are blank.
+    assert!(
+        lines[2].contains(",ark1testdestination,,USD,90.00,60000.00,median(a),"),
+        "{csv}"
+    );
+    assert!(lines[1].contains(",ark1testdestination,,,,,,"), "{csv}");
+    assert!(lines[3].contains("Transfer to your wallet (on-chain)"));
+    assert!(
+        !csv.contains(",=HYPERLINK") && !csv.contains("\"=HYPERLINK"),
+        "a formula in a note is defused: {csv}"
+    );
+}
+
+#[tokio::test]
 async fn admin_status_needs_the_admin_token_and_is_hidden_without_one() {
     let client = reqwest::Client::new();
 
@@ -397,13 +822,14 @@ async fn admin_status_needs_the_admin_token_and_is_hidden_without_one() {
 }
 
 #[tokio::test]
-async fn onchain_rail_is_off_by_default_and_switchable() {
+async fn there_is_no_on_chain_way_to_pay_and_no_combined_code() {
     let client = reqwest::Client::new();
-
-    // Default: no on-chain address in the API, the checkout JSON, or the QR.
     let (base, _s, _store, key) = serve().await;
     let (_, inv) = create(&client, &base, &key, "wc-oc", 2_000).await;
-    assert!(inv["onchain_address"].is_null());
+    // The API and the checkout page's data carry an Ark address (and a Lightning
+    // invoice when there is one), and nothing about regular Bitcoin.
+    assert!(inv["ark_address"].is_string());
+    assert!(inv.get("onchain_address").is_none());
     let id = inv["id"].as_str().unwrap();
     let co: serde_json::Value = client
         .get(format!("{base}/i/{id}/json"))
@@ -414,33 +840,88 @@ async fn onchain_rail_is_off_by_default_and_switchable() {
         .json()
         .await
         .unwrap();
-    assert_eq!(co["onchain_enabled"], false);
-    assert!(co["onchain_address"].is_null());
-    assert!(co["bip321"]
-        .as_str()
+    assert!(co["ark_address"].is_string());
+    for gone in ["onchain_enabled", "onchain_address", "bip321"] {
+        assert!(co.get(gone).is_none(), "{gone} must not be offered");
+    }
+    let st: serde_json::Value = client
+        .get(format!("{base}/i/{id}/status"))
+        .header("host", "localhost")
+        .send()
+        .await
         .unwrap()
-        .starts_with("bitcoin:?amount="));
+        .json()
+        .await
+        .unwrap();
+    for gone in ["onchain_confirmations", "onchain_confirmations_required"] {
+        assert!(st.get(gone).is_none(), "{gone} must not be offered");
+    }
+}
 
-    // Opt in: the address and the URI path come back.
-    let (base, _s, _store, key) = serve_with(Config {
-        onchain_rail_enabled: true,
-        ..Config::default()
-    })
-    .await;
-    let (_, inv) = create(&client, &base, &key, "wc-oc", 2_000).await;
-    assert!(inv["onchain_address"].is_string());
-    let id = inv["id"].as_str().unwrap();
-    let co: serde_json::Value = client
-        .get(format!("{base}/i/{id}/json"))
-        .header("host", "localhost")
-        .send()
-        .await
-        .unwrap()
-        .json()
+#[tokio::test]
+async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
+    use std::time::{Duration, Instant};
+    let (base, state, _store, key) = serve().await;
+    let client = reqwest::Client::new();
+    let (_, inv) = create(&client, &base, &key, "wc-wait", 3_000).await;
+    let id = inv["id"].as_str().unwrap().to_string();
+    let url = format!("{base}/i/{id}/status");
+    let ask = |q: &str| {
+        let (client, url) = (client.clone(), format!("{url}?{q}"));
+        async move {
+            let t = Instant::now();
+            let v: serde_json::Value = client
+                .get(url)
+                .header("host", "localhost")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (v, t.elapsed())
+        }
+    };
+
+    // The page shows something else already: answered at once.
+    let (v, took) = ask("wait=20&seen=underpaid&got=0").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    // No wait asked for: answered at once, as older pages expect.
+    let (v, took) = ask("").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+
+    // Nothing changed: held, then answered the moment the invoice is paid.
+    let waiting = tokio::spawn(ask("wait=20&seen=pending&got=0"));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!waiting.is_finished(), "held while nothing changed");
+    let paid = id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 3000 WHERE id = ?1",
+                [&paid],
+            )?;
+            Ok(())
+        })
         .await
         .unwrap();
-    assert_eq!(co["onchain_enabled"], true);
-    assert!(co["bip321"].as_str().unwrap().starts_with("bitcoin:bc1q"));
+    easy_bitcoin_payments::wake::invoice_changed();
+    let (v, took) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("answered once paid")
+        .unwrap();
+    assert_eq!(v["status"], "paid");
+    assert_eq!(v["received_sats"], 3000);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    // Nothing changes: answered when the (short) wait runs out.
+    let (v, took) = ask("wait=1&seen=paid&got=3000").await;
+    assert_eq!(v["status"], "paid");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 #[tokio::test]
@@ -697,6 +1178,179 @@ async fn qr_script_is_served_same_origin_and_checkout_uses_it() {
         .unwrap()
         .starts_with("application/javascript"));
     assert!(js.text().await.unwrap().contains("ebpQrSvg"));
+}
+
+/// True if `html` has an inline event handler such as ` onclick="`.
+fn has_inline_handler(html: &str) -> bool {
+    html.match_indices(" on").any(|(i, _)| {
+        let rest = &html[i + 3..];
+        let name_len = rest.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+        name_len > 0 && rest[name_len..].starts_with("=\"")
+    })
+}
+
+#[tokio::test]
+async fn pages_carry_no_inline_code_and_the_csp_allows_none() {
+    let (base, _state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+
+    // The policy no longer allows inline scripts or styles.
+    let resp = client
+        .get(format!("{base}/api/v1/health"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    let csp = resp.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
+    assert!(csp.contains("script-src 'self';"), "{csp}");
+    assert!(csp.contains("style-src 'self';"), "{csp}");
+
+    // So the pages must not depend on inline code: no <style> blocks, no
+    // style="" attributes, no inline event handlers, and every <script> loads
+    // a file from this server.
+    let pages = [
+        ("checkout", include_str!("../assets/checkout.html")),
+        ("dashboard", include_str!("../assets/dashboard.html")),
+        ("setup", include_str!("../assets/setup.html")),
+    ];
+    for (page, html) in pages {
+        assert!(!html.contains("<style"), "{page}: inline <style>");
+        assert!(!html.contains("style=\""), "{page}: style attribute");
+        assert!(!has_inline_handler(html), "{page}: inline event handler");
+        for tag in html.split("<script").skip(1) {
+            let open = tag.split('>').next().unwrap_or("");
+            assert!(
+                open.contains("src=\"/assets/"),
+                "{page}: inline <script>{open}"
+            );
+        }
+        // Its own script and stylesheet are linked and served.
+        for (ext, content_type) in [("js", "application/javascript"), ("css", "text/css")] {
+            let path = format!("/assets/{page}.{ext}");
+            assert!(html.contains(&path), "{page} does not link {path}");
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("host", "localhost")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(
+                r.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with(content_type),
+                "{path}"
+            );
+            assert!(
+                !r.text().await.unwrap().trim().is_empty(),
+                "{path} is empty"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mascot_art_is_built_in_read_only_and_cannot_be_uploaded() {
+    let (base, _state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+    let names = [
+        "sir-body",
+        "sir-arm",
+        "ufo-top",
+        "ufo-beam",
+        "fancy-body",
+        "fancy-hat",
+        "acro",
+        "surfer",
+        "lifter",
+        "dj",
+        "cozy",
+        "drums",
+        "planet",
+    ];
+    let mut originals = Vec::new();
+    for name in names {
+        let r = client
+            .get(format!("{base}/assets/mascot/{name}.png"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{name}");
+        assert_eq!(
+            r.headers()["content-type"].to_str().unwrap(),
+            "image/png",
+            "{name}"
+        );
+        let body = r.bytes().await.unwrap();
+        assert!(
+            body.starts_with(&[0x89, b'P', b'N', b'G']),
+            "{name} is a PNG"
+        );
+        originals.push(body);
+    }
+    // Only the fixed names exist; anything else (odd spellings, path tricks) is a plain 404.
+    for bad in [
+        "nope.png",
+        "sir-body",
+        "SIR-BODY.PNG",
+        "..%2Fqr.js",
+        "%2e%2e%2f%2e%2e%2fCargo.toml",
+        "sir-body.png%00",
+    ] {
+        let r = client
+            .get(format!("{base}/assets/mascot/{bad}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{bad}");
+    }
+    // Nothing can add or replace an image, even with the store's own API key.
+    for method in [
+        reqwest::Method::POST,
+        reqwest::Method::PUT,
+        reqwest::Method::PATCH,
+        reqwest::Method::DELETE,
+    ] {
+        for target in ["sir-body.png", "brand-new.png"] {
+            let r = client
+                .request(method.clone(), format!("{base}/assets/mascot/{target}"))
+                .header("host", "localhost")
+                .bearer_auth(&key)
+                .body(vec![0x89, b'P', b'N', b'G'])
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                r.status() == 405 || r.status() == 404,
+                "{method} {target} gave {}",
+                r.status()
+            );
+        }
+    }
+    // The pictures are unchanged afterwards, and no new name appeared.
+    for (name, before) in names.iter().zip(originals) {
+        let r = client
+            .get(format!("{base}/assets/mascot/{name}.png"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.bytes().await.unwrap(), before, "{name} changed");
+    }
+    let r = client
+        .get(format!("{base}/assets/mascot/brand-new.png"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
 }
 
 #[tokio::test]
@@ -1158,8 +1812,11 @@ static BACKUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[tokio::test]
 async fn a_downloaded_backup_can_be_checked_from_the_admin_page() {
     let _one_backup_at_a_time = BACKUP_LOCK.lock().await;
+    // The check route sits behind the password brake (a few tries a minute per
+    // client), so each check below comes from its own address.
     let config = Config {
         password_hash_iterations: 1_000,
+        trust_proxy_headers: true,
         ..Config::default()
     };
     let (base, state, _store_id, key) = serve_with(config).await;
@@ -1189,10 +1846,13 @@ async fn a_downloaded_backup_can_be_checked_from_the_admin_page() {
         v.extend_from_slice(bytes);
         v
     };
+    let next_client = std::cell::Cell::new(0u32);
     let check = |csrf: Option<&str>, cookie: Option<&str>, payload: Vec<u8>| {
+        next_client.set(next_client.get() + 1);
         let mut r = client
             .post(format!("{base}/admin/backup/check"))
             .header("host", "localhost")
+            .header("x-forwarded-for", format!("10.8.0.{}", next_client.get()))
             .header("content-type", "application/octet-stream")
             .body(payload);
         if let Some(c) = csrf {
@@ -1381,11 +2041,11 @@ async fn encrypted_backup_download_needs_session_admin_password_and_decrypts() {
 }
 
 #[tokio::test]
-async fn payout_address_first_is_immediate_changes_wait_and_need_the_password() {
+async fn payout_address_changes_wait_and_need_the_password() {
     let config = Config {
         password_hash_iterations: 1_000,
         // Each request below pretends to come from its own address so the
-        // password-guessing brake (10 a minute per client) does not interfere.
+        // password-guessing brake (a few tries a minute per client) does not interfere.
         trust_proxy_headers: true,
         ..Config::default()
     };
@@ -1465,7 +2125,7 @@ async fn payout_address_first_is_immediate_changes_wait_and_need_the_password() 
     .unwrap();
     assert_eq!(r.status().as_u16(), 400);
 
-    // First address: immediate.
+    // A first address set here (not in the setup wizard) waits too.
     let r: serde_json::Value = post(
         "/admin/payout",
         serde_json::json!({"address": a, "admin_password": "a good long password"}),
@@ -1475,7 +2135,14 @@ async fn payout_address_first_is_immediate_changes_wait_and_need_the_password() 
     .json()
     .await
     .unwrap();
-    assert_eq!(r["applied_now"], true);
+    assert_eq!(r["applied_now"], false);
+    assert!(get().await["address"].is_null());
+    // The wizard sets the first one at once.
+    state
+        .db
+        .call(move |c| easy_bitcoin_payments::payout::set_initial(c, a, "test"))
+        .await
+        .unwrap();
     assert_eq!(get().await["address"], a);
 
     // Changing it: waits, old address stays in use, can be cancelled.
@@ -1510,60 +2177,554 @@ async fn payout_address_first_is_immediate_changes_wait_and_need_the_password() 
         .unwrap();
     assert_eq!(r.status().as_u16(), 401);
 
-    // The amount the till keeps: default shown, changeable with the password.
+    let text = |r: reqwest::Response| async move {
+        r.json::<serde_json::Value>().await.unwrap().to_string()
+    };
+    let pw = "a good long password";
+    let tb = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+
+    // Nothing stays on the server (the whole balance is sent once the minimum
+    // is reached), and there is no setting to keep an amount back. The emergency
+    // withdrawal is opt-in.
     let g = get().await;
-    assert_eq!(g["cap_is_custom"], false);
-    assert_eq!(g["cap_sats"], g["ark_default_cap_sats"]);
-    // Wrong password, zero, negative and too large are all refused.
-    for body in [
-        serde_json::json!({"cap_sats": 5000, "admin_password": "nope nope nope"}),
-        serde_json::json!({"cap_sats": 0, "admin_password": "a good long password"}),
-        serde_json::json!({"cap_sats": -1, "admin_password": "a good long password"}),
-        serde_json::json!({"cap_sats": 10_000_001i64, "admin_password": "a good long password"}),
+    assert_eq!(g["kind"], "ark");
+    assert!(g.get("keep_sats").is_none(), "there is no amount to keep");
+    assert_eq!(g["exit_opted_in"], false);
+    let r = post(
+        "/admin/payout/cap",
+        serde_json::json!({"cap_sats": 50_000, "admin_password": pw}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(r.status().as_u16(), 404 | 405),
+        "the amount-to-keep route is gone"
+    );
+    // Turning it on needs two-step sign-in, the password and a code: refused here.
+    let r = post(
+        "/admin/exit/optin",
+        serde_json::json!({"on": true, "admin_password": pw, "code": "123456"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(text(r).await.contains("two-step"));
+    assert_eq!(get().await["exit_opted_in"], false);
+
+    // The smallest amount that is sent on: each kind of address has a hard floor
+    // (Ark 1,500, on-chain 50,000) and above it the owner decides.
+    let g = get().await;
+    assert_eq!(g["sweep_min_sats"], 1_500);
+    assert_eq!(g["sweep_min_floor_sats"], 1_500);
+    assert_eq!(g["sweep_min_is_custom"], false);
+    assert_eq!(g["ark_min_floor_sats"], 1_500);
+    assert_eq!(g["onchain_min_floor_sats"], 50_000);
+    for (kind, bad) in [
+        ("ark", 1_499i64),
+        ("ark", 1_000),
+        ("ark", 0),
+        ("ark", -1),
+        ("ark", 10_000_001),
+        ("onchain", 49_999),
+        ("onchain", 1_500),
+        ("onchain", 0),
+        ("onchain", -1),
+        ("onchain", 10_000_001),
     ] {
-        let r = post("/admin/payout/cap", body).await.unwrap();
+        let r = post(
+            "/admin/payout/min",
+            serde_json::json!({"kind": kind, "min_sats": bad, "admin_password": pw}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "{kind} {bad}");
+    }
+    // Wrong password and an unknown kind are refused too.
+    for body in [
+        serde_json::json!({"kind": "ark", "min_sats": 3_000, "admin_password": "nope nope nope"}),
+        serde_json::json!({"kind": "lightning", "min_sats": 3_000, "admin_password": pw}),
+    ] {
+        let r = post("/admin/payout/min", body).await.unwrap();
         assert_eq!(r.status().as_u16(), 400);
     }
-    assert_eq!(get().await["cap_is_custom"], false);
+    // Under the floor, the answer explains why in plain words.
+    let r = post(
+        "/admin/payout/min",
+        serde_json::json!({"kind": "ark", "min_sats": 1_000, "admin_password": pw}),
+    )
+    .await
+    .unwrap();
+    let why = text(r).await;
+    assert!(
+        why.contains("1,000 sats is lower than the smallest amount we allow"),
+        "{why}"
+    );
+    assert!(why.contains("1,500"), "{why}");
+    assert!(why.contains("get stuck"), "{why}");
+    let r = post(
+        "/admin/payout/min",
+        serde_json::json!({"kind": "onchain", "min_sats": 20_000, "admin_password": pw}),
+    )
+    .await
+    .unwrap();
+    let why = text(r).await;
+    assert!(
+        why.contains("20,000 sats is lower than the smallest amount we allow"),
+        "{why}"
+    );
+    assert!(why.contains("50,000"), "{why}");
+    assert!(why.contains("network fee"), "{why}");
+    assert!(why.contains("Ark payout address"), "{why}");
+    assert_eq!(get().await["sweep_min_is_custom"], false);
     // A good value applies at once (no waiting period, unlike the address).
     let r: serde_json::Value = post(
-        "/admin/payout/cap",
-        serde_json::json!({"cap_sats": 2500, "admin_password": "a good long password"}),
+        "/admin/payout/min",
+        serde_json::json!({"kind": "ark", "min_sats": 3_000, "admin_password": pw}),
     )
     .await
     .unwrap()
     .json()
     .await
     .unwrap();
-    assert_eq!(r["cap_sats"], 2500);
+    assert_eq!(r["sweep_min_sats"], 3_000);
     let g = get().await;
-    assert_eq!(g["cap_is_custom"], true);
-    assert_eq!(g["cap_sats"], 2500);
-    // Back to the default.
+    assert_eq!(g["sweep_min_is_custom"], true);
+    assert_eq!(g["sweep_min_sats"], 3_000);
+    // The on-chain number is its own: saving it leaves the Ark address's view alone.
     let r = post(
-        "/admin/payout/cap",
-        serde_json::json!({"cap_sats": null, "admin_password": "a good long password"}),
+        "/admin/payout/min",
+        serde_json::json!({"kind": "onchain", "min_sats": 250_000, "admin_password": pw}),
     )
     .await
     .unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(get().await["cap_is_custom"], false);
-    // Not signed in: refused.
-    let r = client
-        .post(format!("{base}/admin/payout/cap"))
-        .header("host", "localhost")
-        .header("x-forwarded-for", "10.2.1.3")
-        .json(&serde_json::json!({"cap_sats": 5000, "admin_password": "a good long password"}))
-        .send()
+    assert_eq!(get().await["sweep_min_sats"], 3_000);
+    // Exactly the floor is allowed.
+    let r = post(
+        "/admin/payout/min",
+        serde_json::json!({"kind": "ark", "min_sats": 1_500, "admin_password": pw}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(get().await["sweep_min_sats"], 1_500);
+    // Back to the defaults.
+    for kind in ["ark", "onchain"] {
+        let r = post(
+            "/admin/payout/min",
+            serde_json::json!({"kind": kind, "min_sats": null, "admin_password": pw}),
+        )
         .await
         .unwrap();
-    assert_eq!(r.status().as_u16(), 401);
+        assert_eq!(r.status().as_u16(), 200);
+    }
+    assert_eq!(get().await["sweep_min_is_custom"], false);
+    // Not signed in: refused.
+    for path in ["/admin/payout/min", "/admin/exit/optin"] {
+        let r = client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", "10.2.1.3")
+            .json(&serde_json::json!({"kind": "ark", "min_sats": 5000, "on": false, "admin_password": pw}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401, "{path}");
+    }
+
+    // The emergency withdrawal turned on (set directly here: the route needs
+    // two-step sign-in, which other tests cover).
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::emergency_exit::set_opted_in(c, true))
+        .await
+        .unwrap();
+    assert_eq!(get().await["exit_opted_in"], true);
+    // While it is on, the part of the fee money above 5,000 can still be sent back
+    // (worked out in `emergency_exit::leftover_plan`); like every money action it
+    // needs two-step sign-in, which is off here.
+    let leftover = serde_json::json!({
+        "admin_password": pw, "code": "123456", "destination": tb
+    });
+    let r = post("/admin/exit/leftover", leftover.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(text(r).await.contains("two-step"));
+    // Turning it off needs the password; then all of the fee
+    // money can go back (again, as far as the two-step check here).
+    let r = post(
+        "/admin/exit/optin",
+        serde_json::json!({"on": false, "admin_password": "nope nope nope"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert_eq!(get().await["exit_opted_in"], true);
+    let r: serde_json::Value = post(
+        "/admin/exit/optin",
+        serde_json::json!({"on": false, "admin_password": pw}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(r["opted_in"], false);
+    let g = get().await;
+    assert_eq!(g["exit_opted_in"], false);
+    let r = post("/admin/exit/leftover", leftover).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(text(r).await.contains("two-step"));
 }
 
 /// The code an authenticator app would show for a stored secret at a 30-second step.
 fn app_code(secret_b32: &str, step: i64) -> String {
     let key = easy_bitcoin_payments::totp::base32_decode(secret_b32).unwrap();
     easy_bitcoin_payments::totp::code_for_step(&key, step)
+}
+
+/// A software passkey: signs registrations and sign-ins the way a browser's passkey would.
+struct SoftKey {
+    pair: ring::signature::EcdsaKeyPair,
+    cred_id: Vec<u8>,
+    point: Vec<u8>,
+}
+
+impl SoftKey {
+    fn new() -> Self {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let point = pair.public_key().as_ref().to_vec();
+        let cred_id = point[1..33].to_vec();
+        SoftKey {
+            pair,
+            cred_id,
+            point,
+        }
+    }
+
+    fn id(&self) -> String {
+        easy_bitcoin_payments::passkey::b64url_encode(&self.cred_id)
+    }
+
+    /// What a browser sends back to `/admin/passkeys/finish` (without the challenge and name).
+    fn registration(&self, challenge_b64: &str, rp_id: &str, origin: &str) -> serde_json::Value {
+        use easy_bitcoin_payments::passkey::b64url_encode as b64;
+        fn head(major: u8, n: usize) -> Vec<u8> {
+            if n < 24 {
+                vec![(major << 5) | (n as u8)]
+            } else {
+                vec![(major << 5) | 24, n as u8]
+            }
+        }
+        fn text(s: &str) -> Vec<u8> {
+            let mut v = head(3, s.len());
+            v.extend_from_slice(s.as_bytes());
+            v
+        }
+        let point = &self.point;
+        let mut cose = vec![0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&point[1..33]);
+        cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+        cose.extend_from_slice(&point[33..65]);
+        let mut auth = ring::digest::digest(&ring::digest::SHA256, rp_id.as_bytes())
+            .as_ref()
+            .to_vec();
+        auth.push(0x01 | 0x40 | 0x08 | 0x10); // present, new passkey, synced
+        auth.extend_from_slice(&[0, 0, 0, 0]);
+        auth.extend_from_slice(&[0u8; 16]);
+        auth.extend_from_slice(&(self.cred_id.len() as u16).to_be_bytes());
+        auth.extend_from_slice(&self.cred_id);
+        auth.extend_from_slice(&cose);
+        let mut att = vec![0xA3];
+        att.extend(text("fmt"));
+        att.extend(text("none"));
+        att.extend(text("attStmt"));
+        att.push(0xA0);
+        att.extend(text("authData"));
+        att.extend(head(2, auth.len()));
+        att.extend_from_slice(&auth);
+        let client = format!(
+            r#"{{"type":"webauthn.create","challenge":"{challenge_b64}","origin":"{origin}","crossOrigin":false}}"#
+        );
+        serde_json::json!({
+            "id": b64(&self.cred_id),
+            "client_data_json": b64(client.as_bytes()),
+            "attestation_object": b64(&att),
+        })
+    }
+
+    /// What a browser sends back after `navigator.credentials.get` (a synced passkey:
+    /// counter 0), with the challenge included.
+    fn assertion(&self, challenge_b64: &str, rp_id: &str, origin: &str) -> serde_json::Value {
+        use easy_bitcoin_payments::passkey::b64url_encode as b64;
+        let rng = ring::rand::SystemRandom::new();
+        let mut auth = ring::digest::digest(&ring::digest::SHA256, rp_id.as_bytes())
+            .as_ref()
+            .to_vec();
+        auth.push(0x01 | 0x08 | 0x10); // present, synced
+        auth.extend_from_slice(&[0, 0, 0, 0]);
+        let client = format!(
+            r#"{{"type":"webauthn.get","challenge":"{challenge_b64}","origin":"{origin}","crossOrigin":false}}"#
+        );
+        let mut signed = auth.clone();
+        signed.extend_from_slice(
+            ring::digest::digest(&ring::digest::SHA256, client.as_bytes()).as_ref(),
+        );
+        let sig = self.pair.sign(&rng, &signed).unwrap();
+        serde_json::json!({
+            "challenge": challenge_b64,
+            "id": b64(&self.cred_id),
+            "client_data_json": b64(client.as_bytes()),
+            "authenticator_data": b64(&auth),
+            "signature": b64(sig.as_ref()),
+        })
+    }
+}
+
+fn soft_registration(challenge_b64: &str, rp_id: &str, origin: &str) -> serde_json::Value {
+    SoftKey::new().registration(challenge_b64, rp_id, origin)
+}
+
+#[tokio::test]
+async fn passkeys_need_the_app_code_first_are_added_and_removed_and_hold_the_app_code_on() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let step0 = now_unix() / 30;
+    let config = Config {
+        password_hash_iterations: 1_000,
+        trust_proxy_headers: true,
+        public_base_url: "https://pay.example.com".to_string(),
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    let pw = "a good long password";
+    state
+        .db
+        .call(move |c| easy_bitcoin_payments::admin_auth::set_password(c, pw, 1_000))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let n = AtomicU32::new(1);
+    let send = |path: &str, session: Option<(&str, &str)>, body: serde_json::Value| {
+        let mut r = client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header(
+                "x-forwarded-for",
+                format!("10.4.0.{}", n.fetch_add(1, Ordering::SeqCst)),
+            )
+            .json(&body);
+        if let Some((cookie, csrf)) = session {
+            r = r.header("cookie", cookie).header("x-ebp-csrf", csrf);
+        }
+        r.send()
+    };
+    let login = send("/admin/login", None, serde_json::json!({"password": pw}))
+        .await
+        .unwrap();
+    assert_eq!(login.status().as_u16(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = login.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sess = Some((cookie.as_str(), csrf.as_str()));
+    let json = |r: reqwest::Response| async move { r.json::<serde_json::Value>().await.unwrap() };
+
+    // Not signed in: refused.
+    let r = send("/admin/passkeys/status", None, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // The app code is off: passkeys cannot be added yet, and the page says why.
+    let st = json(
+        send("/admin/passkeys/status", sess, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st["two_step_on"], false);
+    assert_eq!(st["unavailable"], serde_json::Value::Null);
+    let r = send(
+        "/admin/passkeys/begin",
+        sess,
+        serde_json::json!({"admin_password": pw}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(json(r).await.to_string().contains("app code first"));
+
+    // Turn the app code on.
+    let started = json(
+        send(
+            "/admin/2fa/start",
+            sess,
+            serde_json::json!({"admin_password": pw}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let secret = started["secret"].as_str().unwrap().to_string();
+    let done = json(
+        send(
+            "/admin/2fa/confirm",
+            sess,
+            serde_json::json!({"code": app_code(&secret, step0)}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let codes: Vec<String> = done["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+
+    // Adding one asks for the password and a code.
+    let r = send(
+        "/admin/passkeys/begin",
+        sess,
+        serde_json::json!({"admin_password": "nope nope nope nope", "code": codes[0]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let r = send(
+        "/admin/passkeys/begin",
+        sess,
+        serde_json::json!({"admin_password": pw}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "no code, no passkey");
+
+    // An answer made for another web address is refused and nothing is saved.
+    let begun = json(
+        send(
+            "/admin/passkeys/begin",
+            sess,
+            serde_json::json!({"admin_password": pw, "code": codes[0]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let opts = &begun["options"];
+    assert_eq!(opts["rp"]["id"], "pay.example.com");
+    assert_eq!(opts["attestation"], "none");
+    let challenge = opts["challenge"].as_str().unwrap().to_string();
+    let mut wrong = soft_registration(&challenge, "pay.example.com", "https://evil.example.net");
+    wrong["challenge"] = serde_json::json!(challenge);
+    let r = send("/admin/passkeys/finish", sess, wrong).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let st = json(
+        send("/admin/passkeys/status", sess, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st["passkeys"].as_array().unwrap().len(), 0);
+
+    // A good one is saved; the same request cannot be used twice.
+    let begun = json(
+        send(
+            "/admin/passkeys/begin",
+            sess,
+            serde_json::json!({"admin_password": pw, "code": codes[1]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let challenge = begun["options"]["challenge"].as_str().unwrap().to_string();
+    let mut good = soft_registration(&challenge, "pay.example.com", "https://pay.example.com");
+    good["challenge"] = serde_json::json!(challenge);
+    good["name"] = serde_json::json!("  Bitwarden  on my laptop ");
+    let r = send("/admin/passkeys/finish", sess, good.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let saved = json(r).await;
+    assert_eq!(saved["passkeys"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["passkeys"][0]["name"], "Bitwarden on my laptop");
+    assert_eq!(saved["passkeys"][0]["synced"], true);
+    let r = send("/admin/passkeys/finish", sess, good).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400, "a challenge works once");
+    let first_id = saved["passkeys"][0]["id"].as_i64().unwrap();
+    let st = json(
+        send("/admin/2fa/status", sess, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st["passkeys"], 1);
+
+    // While passkeys exist the app code cannot be turned off, and the refusal
+    // does not use up a code.
+    let r = send(
+        "/admin/2fa/disable",
+        sess,
+        serde_json::json!({"admin_password": pw, "code": codes[2]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(json(r)
+        .await
+        .to_string()
+        .contains("Turn off your passkeys first"));
+
+    // Removing one passkey needs the password and a code; an unknown one is refused.
+    let r = send(
+        "/admin/passkeys/remove",
+        sess,
+        serde_json::json!({"admin_password": pw, "code": codes[2], "id": first_id + 100}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let r = send(
+        "/admin/passkeys/remove",
+        sess,
+        serde_json::json!({"admin_password": pw, "id": first_id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "no code, no removal");
+
+    // Turn all passkeys off, then the app code can be turned off.
+    let r = send(
+        "/admin/passkeys/disable",
+        sess,
+        serde_json::json!({"admin_password": pw, "code": codes[3]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(json(r).await["passkeys"].as_array().unwrap().len(), 0);
+    let r = send(
+        "/admin/2fa/disable",
+        sess,
+        serde_json::json!({"admin_password": pw, "code": codes[4]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
 }
 
 #[tokio::test]
@@ -1574,7 +2735,7 @@ async fn two_step_sign_in_turns_on_gates_sign_in_and_actions_and_turns_off() {
     let config = Config {
         password_hash_iterations: 1_000,
         // Each request below pretends to come from its own address so the
-        // password-guessing brake (10 a minute per client) does not interfere.
+        // password-guessing brake (a few tries a minute per client) does not interfere.
         trust_proxy_headers: true,
         ..Config::default()
     };
@@ -1806,10 +2967,21 @@ async fn two_step_sign_in_turns_on_gates_sign_in_and_actions_and_turns_off() {
     .await
     .unwrap();
     assert_eq!(r.status().as_u16(), 400);
+    // The code that approved the payout change above is spent: it cannot approve
+    // a second action, and that is not counted as a wrong code.
     let r = send(
         "/admin/2fa/disable",
         sess2,
         serde_json::json!({"admin_password": pw, "code": app_code(&secret, step0 + 1)}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "a code approves one action");
+    // A backup code is a fresh one.
+    let r = send(
+        "/admin/2fa/disable",
+        sess2,
+        serde_json::json!({"admin_password": pw, "code": codes[1]}),
     )
     .await
     .unwrap();
@@ -1831,12 +3003,16 @@ async fn five_wrong_codes_lock_two_step_for_ten_minutes_even_for_the_right_code(
             let key = totp::base32_decode(&secret).unwrap();
             let now = now_unix();
             totp::confirm(c, &totp::code_for_step(&key, now / 30), now)?;
-            // Five wrong tries (a different step than the one just used).
-            for i in 0..5 {
+            // Wrong tries up to the limit (a different step than the one just used).
+            for i in 0..totp::MAX_FAILS {
                 let r = totp::verify(c, "000000", now, false)?;
                 assert_eq!(
                     r,
-                    if i < 4 { Second::Wrong } else { Second::Locked },
+                    if i < totp::MAX_FAILS - 1 {
+                        Second::Wrong
+                    } else {
+                        Second::Locked
+                    },
                     "try {i}"
                 );
             }
@@ -2043,13 +3219,167 @@ async fn payment_summary_setting_defaults_to_daily_and_can_be_changed() {
 }
 
 #[tokio::test]
+async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pause_and_only_when_on(
+) {
+    use easy_bitcoin_payments::totp;
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let code_of = |r: reqwest::Response| r.status().as_u16();
+
+    // Two-step sign-in is OFF: none of these ever asks for a code.
+    for (path, body) in [
+        ("/admin/pause", serde_json::json!({"paused": true})),
+        ("/admin/pause", serde_json::json!({"paused": false})),
+        ("/admin/keylock/save", serde_json::json!({"addresses": ""})),
+        ("/admin/alerts/enable", serde_json::json!({})),
+        ("/admin/alerts/disable", serde_json::json!({})),
+    ] {
+        assert_eq!(code_of(post(path, body).await.unwrap()), 200, "{path}");
+    }
+
+    // Turn it on directly (as the setup flow would).
+    let step0 = now_unix() / 30;
+    let secret = state.db.call(|c| totp::begin_setup(c)).await.unwrap();
+    let key = totp::base32_decode(&secret).unwrap();
+    let first = totp::code_for_step(&key, step0);
+    let codes = state
+        .db
+        .call(move |c| totp::confirm(c, &first, step0 * 30 + 1))
+        .await
+        .unwrap();
+
+    // Pausing is the emergency button: no code, ever.
+    assert_eq!(
+        code_of(
+            post("/admin/pause", serde_json::json!({"paused": true}))
+                .await
+                .unwrap()
+        ),
+        200
+    );
+    // Resuming asks for one.
+    assert_eq!(
+        code_of(
+            post("/admin/pause", serde_json::json!({"paused": false}))
+                .await
+                .unwrap()
+        ),
+        400
+    );
+    let resume = |code: String| {
+        post(
+            "/admin/pause",
+            serde_json::json!({"paused": false, "code": code}),
+        )
+    };
+    assert_eq!(
+        code_of(resume(totp::code_for_step(&key, step0)).await.unwrap()),
+        200
+    );
+    // The same code does not approve a second action, and the message says what to do.
+    assert_eq!(
+        code_of(
+            post("/admin/pause", serde_json::json!({"paused": true}))
+                .await
+                .unwrap()
+        ),
+        200
+    );
+    let again = resume(totp::code_for_step(&key, step0)).await.unwrap();
+    assert_eq!(again.status().as_u16(), 400);
+    let body: serde_json::Value = again.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already used"),
+        "{body}"
+    );
+    // A backup code is a fresh one.
+    assert_eq!(code_of(resume(codes[0].clone()).await.unwrap()), 200);
+
+    // The shop-address lock.
+    let lock = |code: Option<String>| {
+        let mut b = serde_json::json!({"addresses": "203.0.113.7"});
+        if let Some(c) = code {
+            b["code"] = serde_json::Value::from(c);
+        }
+        post("/admin/keylock/save", b)
+    };
+    assert_eq!(code_of(lock(None).await.unwrap()), 400);
+    assert_eq!(code_of(lock(Some("000000".into())).await.unwrap()), 400);
+    assert_eq!(code_of(lock(Some(codes[1].clone())).await.unwrap()), 200);
+
+    // Alerts: turning them on with the default server needs nothing; an own
+    // server and turning working alerts off ask for a code.
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/enable", serde_json::json!({}))
+                .await
+                .unwrap()
+        ),
+        200
+    );
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/enable",
+                serde_json::json!({"server": "https://ntfy.example.com"})
+            )
+            .await
+            .unwrap()
+        ),
+        400
+    );
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/disable", serde_json::json!({}))
+                .await
+                .unwrap()
+        ),
+        400,
+        "turning working alerts off asks for a code"
+    );
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/disable",
+                serde_json::json!({"code": codes[2]})
+            )
+            .await
+            .unwrap()
+        ),
+        200
+    );
+    // Already off: nothing to guard.
+    assert_eq!(
+        code_of(
+            post("/admin/alerts/disable", serde_json::json!({}))
+                .await
+                .unwrap()
+        ),
+        200
+    );
+}
+
+#[tokio::test]
 async fn password_change_checks_the_current_password_and_the_code_and_signs_everyone_out() {
     use easy_bitcoin_payments::totp;
     let step0 = now_unix() / 30;
     let config = Config {
         password_hash_iterations: 1_000,
         // Each call below says which address it comes from, so the
-        // password-guessing brake (10 a minute per client) is easy to steer.
+        // password-guessing brake (a few tries a minute per client) is easy to steer.
         trust_proxy_headers: true,
         ..Config::default()
     };
@@ -2199,7 +3529,7 @@ async fn password_change_checks_the_current_password_and_the_code_and_signs_ever
     .unwrap();
     assert_eq!(r.status().as_u16(), 200, "new password works");
 
-    // The route shares the password-guessing brake (10 a minute per client).
+    // The route shares the password-guessing brake (a few tries a minute per client).
     let mut last = 0;
     for _ in 0..12 {
         last = send(
@@ -2284,7 +3614,7 @@ async fn malformed_requests_never_cause_server_errors() {
         "/api/v1/webhook-deliveries/whd_x/resend",
     ];
 
-    // These share the sign-in brake: an overall cap of 60 a minute for requests
+    // These share the sign-in brake: an overall cap of 20 a minute for requests
     // that are not signed in (no pretend address gets around it; past it they
     // answer 429, never 5xx). Signed-in requests are not counted.
     let braked = [
@@ -2668,4 +3998,1702 @@ async fn wizard_backup_restore_needs_the_words_first_and_refuses_bad_files() {
     assert!(!dir.join("restore-pending").exists());
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn emergency_withdrawal_needs_a_session_the_tick_box_an_onchain_address_and_two_step() {
+    let config = Config {
+        password_hash_iterations: 1_000,
+        // Its own address per request, so the password brake stays out of the way.
+        trust_proxy_headers: true,
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::new();
+    let n = std::sync::atomic::AtomicU32::new(1);
+    let send = |path: &str, signed_in: bool, body: serde_json::Value| {
+        let mut r = client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header(
+                "x-forwarded-for",
+                format!(
+                    "10.7.0.{}",
+                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                ),
+            )
+            .json(&body);
+        if signed_in {
+            r = r
+                .header("cookie", cookie.clone())
+                .header("x-ebp-csrf", csrf.clone());
+        }
+        r.send()
+    };
+    let tb = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let good = serde_json::json!({
+        "admin_password": "a good long password", "code": "123456",
+        "destination": tb, "understood": true
+    });
+    let message = |r: reqwest::Response| async move {
+        let v: serde_json::Value = r.json().await.unwrap();
+        v.to_string()
+    };
+
+    // Not signed in: refused, for every action.
+    for path in [
+        "/admin/exit/start",
+        "/admin/exit/cancel",
+        "/admin/exit/claim",
+        "/admin/exit/leftover",
+        "/admin/exit/status",
+        "/admin/exit/deposit-address",
+    ] {
+        let r = send(path, false, good.clone()).await.unwrap();
+        assert_eq!(r.status().as_u16(), 401, "{path}");
+    }
+    // The tick-box is required.
+    let mut body = good.clone();
+    body["understood"] = serde_json::json!(false);
+    let r = send("/admin/exit/start", true, body).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(message(r).await.contains("Tick the box"));
+    // Never to an Ark address, never to the wrong network.
+    let mut body = good.clone();
+    body["destination"] = serde_json::json!(
+        "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh"
+    );
+    let r = send("/admin/exit/start", true, body).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(message(r).await.contains("not an Ark address"));
+    let mut body = good.clone();
+    body["destination"] = serde_json::json!("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+    let r = send("/admin/exit/start", true, body).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // Two-step sign-in is off: refused before anything touches the wallet,
+    // for starting, stopping, claiming and the leftover.
+    for path in [
+        "/admin/exit/start",
+        "/admin/exit/cancel",
+        "/admin/exit/claim",
+        "/admin/exit/leftover",
+    ] {
+        let r = send(path, true, good.clone()).await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "{path}");
+        assert!(message(r).await.contains("two-step"), "{path}");
+    }
+    // Nothing was started.
+    let started = state
+        .db
+        .call(|c| {
+            easy_bitcoin_payments::settings::get(
+                c,
+                easy_bitcoin_payments::emergency_exit::EXIT_STARTED_AT_KEY,
+            )
+        })
+        .await
+        .unwrap();
+    assert!(started.is_none());
+}
+
+#[test]
+fn the_settings_page_folds_the_emergency_withdrawal_away_behind_a_warning() {
+    let page = include_str!("../assets/dashboard.html");
+    let i = page
+        .find("<details class=\"fold\" id=\"ex-box\">")
+        .expect("folded away");
+    let rest = &page[i..];
+    assert!(
+        rest.contains("Emergency: withdraw without the Ark server"),
+        "titled in its folded row"
+    );
+    assert!(rest.contains("For emergencies only."));
+    assert!(rest.contains("Move my money now"));
+    assert!(
+        rest.contains("id=\"ex-start\" type=\"button\" disabled"),
+        "starts disabled"
+    );
+    // Only on the Settings tab, never on Home.
+    let settings_at = page.find("<section id=\"v-set\"").unwrap();
+    assert!(i > settings_at, "inside Settings");
+    let home = &page[page.find("<section id=\"v-home\"").unwrap()
+        ..page.find("<section id=\"v-orders\"").unwrap()];
+    assert!(!home.contains("ex-"), "not on Home");
+}
+
+/// Text that looks like SQL, a script or a spreadsheet formula must be kept
+/// as plain text: stored and read back exactly, never run, never matching
+/// other rows, and the tables must survive it.
+#[tokio::test]
+async fn hostile_text_is_kept_as_plain_text_and_never_runs_as_code() {
+    let (base, state, _store_id, key) = serve().await;
+    let client = reqwest::Client::new();
+
+    let hostile = [
+        "wc-1'; DROP TABLE invoices; --",
+        "' OR '1'='1",
+        "1); DELETE FROM stores; --",
+        "x' || (SELECT api_key_hash FROM stores LIMIT 1) || '",
+        "\" OR \"\"=\"",
+        "100%",
+        "a_b\\c",
+        "<script>alert(1)</script>",
+        "=HYPERLINK(\"http://example.invalid\",\"x\")",
+        "wc-1",
+    ];
+    let mut made: Vec<(String, String, i64)> = Vec::new(); // (order, invoice id, sats)
+    for (n, order) in hostile.iter().enumerate() {
+        let sats = 1_000 + n as i64;
+        let (status, body) = create(&client, &base, &key, order, sats).await;
+        assert!(
+            status == 201 || status == 400,
+            "{order:?} must be accepted or refused, never a server error (got {status})"
+        );
+        if status == 201 {
+            made.push((
+                order.to_string(),
+                body["id"].as_str().unwrap().to_string(),
+                sats,
+            ));
+        }
+    }
+    assert!(made.len() >= 8, "ordinary-looking hostile text is accepted");
+
+    // Every one reads back exactly as sent.
+    for (order, id, _) in &made {
+        let got = client
+            .get(format!("{base}/api/v1/invoices/{id}"))
+            .header("host", "localhost")
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(got.status(), 200);
+        let json: serde_json::Value = got.json().await.unwrap();
+        assert_eq!(json["order_id"].as_str(), Some(order.as_str()));
+    }
+
+    // The tables are all still there and nothing extra appeared or vanished.
+    let (invoices, stores) = state
+        .db
+        .call(|c| {
+            let i: i64 = c.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?;
+            let s: i64 = c.query_row("SELECT COUNT(*) FROM stores", [], |r| r.get(0))?;
+            Ok((i, s))
+        })
+        .await
+        .unwrap();
+    assert_eq!(invoices as usize, made.len());
+    assert_eq!(stores, 1);
+
+    // The same hostile order and amount is the same payment (idempotent) ...
+    let (order, id, sats) = made
+        .iter()
+        .find(|(o, _, _)| o == "' OR '1'='1")
+        .expect("the quote-and-OR text is accepted as an ordinary order id");
+    let (again, body) = create(&client, &base, &key, order, *sats).await;
+    assert_eq!(again, 200);
+    assert_eq!(body["id"].as_str(), Some(id.as_str()));
+    // ... but a quote or % in one order id never matches another order.
+    let (plain_status, plain) = create(&client, &base, &key, "wc-2", *sats).await;
+    assert_eq!(plain_status, 201, "a different order is a new payment");
+    assert_ne!(plain["id"].as_str(), Some(id.as_str()));
+
+    // Hostile text in a URL path or a key finds nothing and breaks nothing.
+    for path in [
+        "/api/v1/invoices/%27%20OR%20%271%27%3D%271",
+        "/i/%27%20OR%20%271%27%3D%271/json",
+        "/i/%27%3B%20DROP%20TABLE%20invoices%3B--/status",
+    ] {
+        let r = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.status().as_u16() == 404 || r.status().as_u16() == 400,
+            "{path} gave {}",
+            r.status()
+        );
+    }
+    let bad_key = client
+        .get(format!("{base}/api/v1/invoices/{}", made[0].1))
+        .header("host", "localhost")
+        .bearer_auth("' OR '1'='1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_key.status(), 401);
+
+    // The customer's checkout data is JSON with a JSON content type and
+    // nosniff, so script text in an order id is data, not markup; the
+    // checkout page itself never echoes it.
+    let script_invoice = made
+        .iter()
+        .find(|(o, _, _)| o.contains("<script>"))
+        .expect("the script text is accepted as an ordinary order id");
+    let json = client
+        .get(format!("{base}/i/{}/json", script_invoice.1))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert!(json.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    assert_eq!(json.headers()["x-content-type-options"], "nosniff");
+    let page = client
+        .get(format!("{base}/i/{}", script_invoice.1))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!page.contains("<script>alert(1)</script>"));
+
+    // A spreadsheet formula in an order id is defused in the CSV export.
+    let csv = client
+        .get(format!("{base}/api/v1/invoices.csv"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        csv.contains("amount_sats,paid_sats,received_sats,fiat_currency"),
+        "the export says what the wallet received"
+    );
+    assert!(
+        csv.contains("rate,rate_source,invoice_number,customer_name\r\n"),
+        "the invoice number and customer name are the last columns"
+    );
+    assert!(
+        csv.contains("'=HYPERLINK"),
+        "formula is prefixed with a quote"
+    );
+    assert!(!csv.contains(",=HYPERLINK") && !csv.contains("\"=HYPERLINK"));
+}
+
+#[tokio::test]
+async fn update_from_the_home_tab_needs_two_decisions_password_and_the_shown_digest() {
+    // The helper's folders, in a throwaway place (only this test sets this).
+    let dir = std::env::temp_dir().join(format!("ebp-updates-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("inbox")).unwrap();
+    std::fs::create_dir_all(dir.join("status")).unwrap();
+    std::env::set_var("EBP_UPDATES_DIR", &dir);
+    let req_file = dir.join("inbox").join("request.json");
+    let read_req = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&req_file).unwrap()).unwrap()
+    };
+
+    let (base, state, _shop, _key) = serve_with(Config {
+        update_check: false,
+        password_hash_iterations: 1_000,
+        trust_proxy_headers: true,
+        ..Config::default()
+    })
+    .await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::new();
+    // Each call comes from its own pretend address, so the password brake (a few tries
+    // a minute per client) stays out of the way; the brake has its own step at the end.
+    let calls = std::cell::Cell::new(0u32);
+    let post_from = |from: String, path: &str, body: serde_json::Value, signed_in: bool| {
+        let mut r = client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("x-forwarded-for", from)
+            .json(&body);
+        if signed_in {
+            r = r.header("cookie", &cookie).header("x-ebp-csrf", &csrf);
+        }
+        r.send()
+    };
+    let post = |path: &str, body: serde_json::Value, signed_in: bool| {
+        calls.set(calls.get() + 1);
+        post_from(format!("10.9.0.{}", calls.get()), path, body, signed_in)
+    };
+    let newer = "99.0.0-rc1";
+    let digest = format!("sha256:{}", "a".repeat(64));
+
+    // Not signed in: refused.
+    let r = post(
+        "/admin/update/check",
+        serde_json::json!({"version": newer}),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // Helper not installed yet: a clear refusal, and no request is written.
+    let r = post(
+        "/admin/update/check",
+        serde_json::json!({"version": newer}),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    assert!(r.text().await.unwrap().contains("not installed"));
+    assert!(!req_file.exists());
+
+    std::fs::write(
+        dir.join("status").join("helper.json"),
+        r#"{"helper_version":1,"at":1}"#,
+    )
+    .unwrap();
+
+    // Never older, never the same, never something that is not a version.
+    for (v, words) in [
+        ("0.0.1", "older"),
+        (env!("CARGO_PKG_VERSION"), "already runs"),
+        ("1.0.0; reboot", "version number"),
+    ] {
+        let r = post(
+            "/admin/update/check",
+            serde_json::json!({"version": v}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "{v}");
+        assert!(r.text().await.unwrap().contains(words), "{v}");
+        assert!(!req_file.exists(), "no request for {v}");
+    }
+
+    // First decision: a check request with only the version and an id.
+    let r = post(
+        "/admin/update/check",
+        serde_json::json!({"version": newer}),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let req = read_req();
+    assert_eq!(req["action"], "check");
+    assert_eq!(req["version"], newer);
+    assert!(req.get("digest").is_none());
+    std::fs::remove_file(&req_file).unwrap();
+
+    // The version endpoint shows the helper and its answer.
+    let status = format!(
+        r#"{{"state":"ready","code":"ok","request_id":"{}","running":"{}","version":"{newer}","digest":"{digest}","commit":"{}","run_url":"","at":{}}}"#,
+        req["id"].as_str().unwrap(),
+        env!("CARGO_PKG_VERSION"),
+        "b".repeat(40),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    );
+    std::fs::write(dir.join("status").join("status.json"), status).unwrap();
+    let v: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/version"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["helper_version"], 1);
+    assert_eq!(v["helper_status"]["state"], "ready");
+    assert_eq!(v["helper_status"]["digest"], digest);
+
+    // Second decision: a different digest than the one shown is refused.
+    let apply = |d: &str, pw: &str| serde_json::json!({"version": newer, "digest": d, "password": pw, "backup_ack": true, "seed_ack": true});
+    let other = format!("sha256:{}", "c".repeat(64));
+    let r = post(
+        "/admin/update/apply",
+        apply(&other, "a good long password"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    assert!(!req_file.exists());
+    // Both promises are required, whatever the page sent: nothing is written without them.
+    for (backup, seed, word) in [
+        (false, true, "backup"),
+        (true, false, "recovery words"),
+        (false, false, "backup"),
+    ] {
+        let r = post(
+            "/admin/update/apply",
+            serde_json::json!({"version": newer, "digest": digest, "password": "a good long password", "backup_ack": backup, "seed_ack": seed}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status().as_u16(), 400);
+        assert!(r.text().await.unwrap().contains(word));
+        assert!(!req_file.exists());
+    }
+    // An old page that sends neither is refused the same way.
+    let r = post(
+        "/admin/update/apply",
+        serde_json::json!({"version": newer, "digest": digest, "password": "a good long password"}),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(!req_file.exists());
+    // A wrong password is refused.
+    let r = post(
+        "/admin/update/apply",
+        apply(&digest, "not my password"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains("admin password"));
+    assert!(!req_file.exists());
+    // The right password and the shown digest: an apply request for exactly that digest.
+    let r = post(
+        "/admin/update/apply",
+        apply(&digest, "a good long password"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let req = read_req();
+    assert_eq!(req["action"], "apply");
+    assert_eq!(req["version"], newer);
+    assert_eq!(req["digest"], digest);
+
+    // The update screens share the password brake: from one address, the tries past
+    // the per-minute limit are refused (429) before any password is checked.
+    std::fs::remove_file(&req_file).unwrap();
+    let mut last = 0;
+    for _ in 0..(easy_bitcoin_payments::ratelimit::PASSWORD_TRIES_PER_MINUTE + 1) {
+        last = post_from(
+            "10.9.9.9".to_string(),
+            "/admin/update/apply",
+            apply(&digest, "another guess"),
+            true,
+        )
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    }
+    assert_eq!(last, 429);
+    assert!(!req_file.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn passkeys_sign_in_approve_actions_and_backup_codes_still_work() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const RP: &str = "pay.example.com";
+    const ORIGIN: &str = "https://pay.example.com";
+    let step0 = now_unix() / 30;
+    let config = Config {
+        password_hash_iterations: 1_000,
+        trust_proxy_headers: true,
+        public_base_url: ORIGIN.to_string(),
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    let pw = "a good long password";
+    state
+        .db
+        .call(move |c| easy_bitcoin_payments::admin_auth::set_password(c, pw, 1_000))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let n = AtomicU32::new(1);
+    let send = |path: &str, session: Option<(&str, &str)>, body: serde_json::Value| {
+        let mut r = client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header(
+                "x-forwarded-for",
+                format!("10.5.0.{}", n.fetch_add(1, Ordering::SeqCst)),
+            )
+            .json(&body);
+        if let Some((cookie, csrf)) = session {
+            r = r.header("cookie", cookie).header("x-ebp-csrf", csrf);
+        }
+        r.send()
+    };
+    let json = |r: reqwest::Response| async move { r.json::<serde_json::Value>().await.unwrap() };
+    let cookie_of = |r: &reqwest::Response| {
+        r.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    // Sign in (no second step yet), turn the app code on, add a passkey.
+    let login = send("/admin/login", None, serde_json::json!({"password": pw}))
+        .await
+        .unwrap();
+    let cookie = cookie_of(&login);
+    let csrf = json(login).await["csrf"].as_str().unwrap().to_string();
+    let sess = Some((cookie.as_str(), csrf.as_str()));
+    let started = json(
+        send(
+            "/admin/2fa/start",
+            sess,
+            serde_json::json!({"admin_password": pw}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let secret = started["secret"].as_str().unwrap().to_string();
+    let done = json(
+        send(
+            "/admin/2fa/confirm",
+            sess,
+            serde_json::json!({"code": app_code(&secret, step0)}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let codes: Vec<String> = done["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    let key = SoftKey::new();
+    let begun = json(
+        send(
+            "/admin/passkeys/begin",
+            sess,
+            serde_json::json!({"admin_password": pw, "code": codes[0]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let challenge = begun["options"]["challenge"].as_str().unwrap().to_string();
+    let mut reg = key.registration(&challenge, RP, ORIGIN);
+    reg["challenge"] = serde_json::json!(challenge);
+    reg["name"] = serde_json::json!("Soft key");
+    let r = send("/admin/passkeys/finish", sess, reg).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+
+    // The session page says passkeys exist.
+    let st = json(
+        client
+            .get(format!("{base}/admin/session"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st["passkeys"], true);
+
+    // Wrong password: no passkey options are handed out.
+    let r = send(
+        "/admin/login",
+        None,
+        serde_json::json!({"password": "nope nope nope nope"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // Right password, no code: the answer offers the passkey.
+    let begin_login = || async {
+        let r = send("/admin/login", None, serde_json::json!({"password": pw}))
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        json(r).await
+    };
+    let first = begin_login().await;
+    assert_eq!(first["code_required"], true);
+    assert_eq!(first["passkey"]["rpId"], RP);
+    assert_eq!(first["passkey"]["allowCredentials"][0]["id"], key.id());
+    let ch = first["passkey"]["challenge"].as_str().unwrap().to_string();
+
+    // A passkey this server does not know is refused (400, not "signed out"), and a
+    // challenge that was answered once is gone.
+    let stranger = SoftKey::new();
+    let r = send(
+        "/admin/login/passkey",
+        None,
+        stranger.assertion(&ch, RP, ORIGIN),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let r = send("/admin/login/passkey", None, key.assertion(&ch, RP, ORIGIN))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        400,
+        "a used-up challenge stays used up"
+    );
+
+    // An answer made for another web address is refused.
+    let second = begin_login().await;
+    let ch = second["passkey"]["challenge"].as_str().unwrap().to_string();
+    let r = send(
+        "/admin/login/passkey",
+        None,
+        key.assertion(&ch, RP, "https://evil.example.net"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+
+    // Without ever typing the password there is nothing to answer.
+    let r = send(
+        "/admin/login/passkey",
+        None,
+        key.assertion("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", RP, ORIGIN),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+
+    // The right passkey signs in.
+    let third = begin_login().await;
+    let ch = third["passkey"]["challenge"].as_str().unwrap().to_string();
+    let r = send("/admin/login/passkey", None, key.assertion(&ch, RP, ORIGIN))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let cookie2 = cookie_of(&r);
+    let csrf2 = json(r).await["csrf"].as_str().unwrap().to_string();
+    let sess2 = Some((cookie2.as_str(), csrf2.as_str()));
+
+    // A backup code still signs in too.
+    let r = send(
+        "/admin/login",
+        None,
+        serde_json::json!({"password": pw, "code": codes[1]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+
+    // Approving a protected action with a passkey. The approval is for the session that
+    // asked: another session cannot finish it.
+    let sb = json(
+        send("/admin/passkeys/stepup/begin", sess2, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sb["options"]["rpId"], RP);
+    let ch = sb["options"]["challenge"].as_str().unwrap().to_string();
+    let r = send(
+        "/admin/passkeys/stepup/finish",
+        sess,
+        key.assertion(&ch, RP, ORIGIN),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "another session cannot use it");
+    let sb = json(
+        send("/admin/passkeys/stepup/begin", sess2, serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ch = sb["options"]["challenge"].as_str().unwrap().to_string();
+    let fin = json(
+        send(
+            "/admin/passkeys/stepup/finish",
+            sess2,
+            key.assertion(&ch, RP, ORIGIN),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let ticket = format!("pk:{}", fin["ticket"].as_str().unwrap());
+
+    // Not signed in: nothing to approve.
+    let r = send("/admin/passkeys/stepup/begin", None, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // The ticket does not skip the password.
+    let r = send(
+        "/admin/passkeys/begin",
+        sess2,
+        serde_json::json!({"admin_password": "nope nope nope nope", "code": ticket}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // With the password it stands in for the code, once.
+    let r = send(
+        "/admin/passkeys/begin",
+        sess2,
+        serde_json::json!({"admin_password": pw, "code": ticket}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "the passkey approval is accepted");
+    let r = send(
+        "/admin/passkeys/begin",
+        sess2,
+        serde_json::json!({"admin_password": pw, "code": ticket}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(json(r).await.to_string().contains("already used"));
+    // A made-up ticket is no better.
+    let r = send(
+        "/admin/passkeys/begin",
+        sess2,
+        serde_json::json!({"admin_password": pw, "code": "pk:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+
+    // With no passkeys there is nothing to approve with; the backup codes still work
+    // for the turn-off buttons.
+    let r = send(
+        "/admin/passkeys/disable",
+        sess2,
+        serde_json::json!({"admin_password": pw, "code": codes[2]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let r = send("/admin/passkeys/stepup/begin", sess2, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let r = send("/admin/login", None, serde_json::json!({"password": pw}))
+        .await
+        .unwrap();
+    assert_eq!(json(r).await["passkey"], serde_json::Value::Null);
+}
+
+/// A tiny barkd stand-in for the wallet step: the create is refused (a wallet
+/// is already there), the balance probe answers, and ark-info says signet.
+async fn wallet_already_there_barkd() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("POST /api/v1/wallet/create") {
+                    ("409 Conflict", "{}")
+                } else if req.starts_with("GET /api/v1/wallet/ark-info") {
+                    ("200 OK", r#"{"network": "signet"}"#)
+                } else if req.starts_with("GET /api/v1/wallet/balance") {
+                    ("200 OK", r#"{"spendable_sat": 0}"#)
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+/// A server whose setup has not been done yet, pointed at `barkd_url`.
+async fn serve_fresh_setup(barkd_url: String, tried_before: bool) -> (String, AppState) {
+    let config = Arc::new(Config {
+        barkd_url,
+        barkd_token: Some("t".into()),
+        public_base_url: "http://localhost:8080".into(),
+        ..Config::default()
+    });
+    let db = Db::open(":memory:").unwrap();
+    if tried_before {
+        db.call(|c| easy_bitcoin_payments::settings::set(c, "setup_wallet_create_tried", "true"))
+            .await
+            .unwrap();
+    }
+    let state = AppState {
+        db,
+        config,
+        rates: Arc::new(RateService::new()),
+        wallet: Arc::new(StubWallet::new()),
+        webhooks: Arc::new(WebhookEmitter::new(5)),
+    };
+    let app = router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, state)
+}
+
+#[tokio::test]
+async fn setup_never_adopts_a_wallet_it_did_not_make() {
+    let barkd = wallet_already_there_barkd().await;
+    let (base, state) = serve_fresh_setup(barkd, false).await;
+    let client = reqwest::Client::new();
+    // Asking twice must not adopt it the second time either.
+    for _ in 0..2 {
+        let resp = client
+            .post(format!("{base}/setup/wallet"))
+            .header("host", "localhost")
+            .json(&serde_json::json!({ "network": "signet" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 409);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            body.to_string().contains("did not make"),
+            "plain refusal expected: {body}"
+        );
+    }
+    let created = state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::get_bool(c, "setup_wallet_created"))
+        .await
+        .unwrap();
+    assert!(!created, "a wallet made by someone else is never the till");
+    let status: serde_json::Value = client
+        .get(format!("{base}/setup/status"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["wallet_created"], false, "{status}");
+}
+
+#[tokio::test]
+async fn setup_resumes_with_a_wallet_its_own_earlier_attempt_made() {
+    // The first create went through at barkd but the answer was lost.
+    let barkd = wallet_already_there_barkd().await;
+    let (base, state) = serve_fresh_setup(barkd, true).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/setup/wallet"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({ "network": "signet" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let created = state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::get_bool(c, "setup_wallet_created"))
+        .await
+        .unwrap();
+    assert!(created);
+}
+
+#[tokio::test]
+async fn running_the_shop_step_again_never_changes_payout_or_password() {
+    const FIRST: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    const OTHER: &str = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7";
+    let (base, state) = serve_fresh_setup("http://127.0.0.1:9/api/v1".into(), false).await;
+    state
+        .db
+        .call(|c| {
+            store::create(c, "Shop", None)?;
+            easy_bitcoin_payments::payout::set_initial(c, FIRST, "test")?;
+            easy_bitcoin_payments::admin_auth::set_password(c, "the first long password 1", 1_000)
+        })
+        .await
+        .unwrap();
+    let read = || async {
+        state
+            .db
+            .call(|c| {
+                Ok((
+                    easy_bitcoin_payments::payout::effective(c, None, "test")?,
+                    easy_bitcoin_payments::admin_auth::stored_hash(c)?,
+                ))
+            })
+            .await
+            .unwrap()
+    };
+    let before = read().await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/setup/store"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({
+            "name": "Shop",
+            "payout_address": OTHER,
+            "admin_password": "a long new password 4821"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let after = read().await;
+    assert_eq!(after.0.as_deref(), Some(FIRST), "payout address unchanged");
+    assert_eq!(after.1, before.1, "admin password unchanged");
+}
+
+/// A barkd stand-in that only answers ark-info, with this server key.
+async fn ark_info_barkd(server_pubkey: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.starts_with("GET /api/v1/wallet/ark-info") {
+                    format!(r#"{{"network": "signet", "server_pubkey": "{server_pubkey}"}}"#)
+                } else {
+                    "{}".to_string()
+                };
+                let status = if body == "{}" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn an_ark_address_for_another_ark_server_is_refused_when_saved() {
+    // Second's server key: the address below was made for a different server.
+    let barkd =
+        ark_info_barkd("0375b2e4f6abe5b00736359de211c35d9e72b615e5fd424d8ad1e68a8b300b97b5").await;
+    let config = Config {
+        password_hash_iterations: 1_000,
+        barkd_url: barkd,
+        barkd_token: Some("t".into()),
+        ..Config::default()
+    };
+    let (base, state, _store_id, _key) = serve_with(config).await;
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::admin_auth::set_password(c, "a good long password", 1_000))
+        .await
+        .unwrap();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/admin/payout"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({
+            "address": "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh",
+            "admin_password": "a good long password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("different Ark server"), "{body}");
+}
+
+#[tokio::test]
+async fn a_restore_whose_answer_was_lost_carries_on_and_shows_the_words_again() {
+    const WORDS: &str =
+        "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    let restore = serde_json::json!({
+        "network": "signet", "mnemonic": WORDS, "paper_copies_exist": true
+    });
+    // Never tried here before: a wallet that is already there is not restored over.
+    let (base, state) = serve_fresh_setup(wallet_already_there_barkd().await, false).await;
+    for attempt in 1..=2 {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/setup/wallet"))
+            .header("host", "localhost")
+            .json(&restore)
+            .send()
+            .await
+            .unwrap();
+        // Trying again must not turn a wallet that was never ours into ours.
+        assert_eq!(resp.status().as_u16(), 409, "attempt {attempt}");
+    }
+    let tried = state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::get_bool(c, "setup_wallet_create_tried"))
+        .await
+        .unwrap();
+    assert!(
+        !tried,
+        "a clear refusal must not leave the attempt remembered"
+    );
+
+    // This wizard's own earlier restore went through, but its answer was lost.
+    let (base, state) = serve_fresh_setup(wallet_already_there_barkd().await, true).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/setup/wallet"))
+        .header("host", "localhost")
+        .json(&restore)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let (created, restored, confirmed) = state
+        .db
+        .call(|c| {
+            use easy_bitcoin_payments::settings::get_bool;
+            Ok((
+                get_bool(c, "setup_wallet_created")?,
+                get_bool(c, "setup_wallet_restored")?,
+                get_bool(c, "setup_backup_confirmed")?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(created && restored);
+    assert!(
+        !confirmed,
+        "the words are shown again to check against the paper copy"
+    );
+}
+
+#[tokio::test]
+async fn owner_and_api_answers_are_never_cached() {
+    let (base, state, _store, key) = serve().await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::new();
+    let r = client
+        .get(format!("{base}/api/v1/invoices"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let r = client
+        .get(format!("{base}/admin/session"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["cache-control"], "no-store");
+}
+
+/// A barkd stand-in that answers only the next-round question.
+async fn next_round_barkd(start_time: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("GET /api/v1/wallet/next-round") {
+                    ("200 OK", format!(r#"{{"start_time": "{start_time}"}}"#))
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn home_gets_the_next_round_time_only_while_a_renewal_is_waiting_for_one() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        barkd_url: next_round_barkd("2026-11-21T22:00:00Z").await,
+        barkd_token: Some("t".into()),
+        ..Config::default()
+    })
+    .await;
+    let status = || async {
+        client
+            .get(format!("{base}/api/v1/admin/status"))
+            .header("host", "localhost")
+            .bearer_auth("adm1n")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    // Nothing waiting: no time is asked for or shown.
+    let st = status().await;
+    assert_eq!(st["counters"]["renewals_waiting"], 0);
+    assert!(st["wallet"]["next_round_at"].is_null());
+
+    // A renewal asked for and not finished: the next round time comes with the status.
+    state
+        .db
+        .call(|c| {
+            c.execute(
+                "INSERT INTO settlements (id, kind, amount_sats, destination, status, detail, created_at)
+                 VALUES ('r1','renew',4000,'','requested','asked to renew 1 coins in the Ark server''s next round',1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let st = status().await;
+    assert_eq!(st["counters"]["renewals_waiting"], 1);
+    assert_eq!(st["wallet"]["next_round_at"], "2026-11-21T22:00:00Z");
+}
+
+/// A barkd stand-in with two coins, one of them held by a round nobody here asked for.
+async fn round_holding_barkd() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("GET /api/v1/wallet/next-round") {
+                    (
+                        "200 OK",
+                        r#"{"start_time": "2026-11-29T03:50:16Z"}"#.to_string(),
+                    )
+                } else if req.starts_with("GET /api/v1/wallet/vtxos") {
+                    (
+                        "200 OK",
+                        r#"[{"id": "held:0", "amount_sat": 3000, "expiry_height": 900000, "state": {"type": "spendable"}},
+                            {"id": "free:0", "amount_sat": 1871, "expiry_height": 900000, "state": {"type": "spendable"}}]"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("GET /api/v1/wallet/rounds") {
+                    (
+                        "200 OK",
+                        r#"[{"id": 15, "state": "pending", "participation": {"inputs": ["held:0"], "outputs": []}}]"#
+                            .to_string(),
+                    )
+                } else if req.starts_with("GET /api/v1/wallet/balance") {
+                    (
+                        "200 OK",
+                        r#"{"spendable_sat": 4871, "pending_in_round_sat": 0}"#.to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn home_shows_coins_a_round_holds_even_when_the_wallet_started_it() {
+    let client = reqwest::Client::new();
+    let (base, _state, _store, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        barkd_url: round_holding_barkd().await,
+        barkd_token: Some("t".into()),
+        ..Config::default()
+    })
+    .await;
+    let st = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    // No renewal was recorded here, and the wallet's own figure says 0 in a
+    // round, yet the round list holds one coin: Home is told how much, and when.
+    assert_eq!(st["counters"]["renewals_waiting"], 0);
+    assert_eq!(st["wallet"]["in_round_sats"], 3000);
+    assert_eq!(st["wallet"]["in_round_coins"], 1);
+    assert_eq!(st["wallet"]["next_round_at"], "2026-11-29T03:50:16Z");
+}
+
+#[tokio::test]
+async fn the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices() {
+    let client = reqwest::Client::new();
+    let (base, state, _store, key) = serve().await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let get = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+    };
+
+    // A shop key is never enough, and neither is no sign-in.
+    for res in [
+        client
+            .get(format!("{base}/api/v1/admin/invoices"))
+            .header("host", "localhost")
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap(),
+        client
+            .get(format!("{base}/api/v1/admin/invoices"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(res.status(), 401);
+    }
+
+    // Off until the owner turns it on.
+    let s: serde_json::Value = get("/api/v1/admin/invoices/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s["enabled"], false);
+    assert_eq!(s["next_number"], "1");
+    assert_eq!(s["store_name"], "Flow Shop");
+    assert_eq!(
+        s["currencies"],
+        serde_json::json!([]),
+        "no price looked up yet: sats only"
+    );
+    let off = post("/api/v1/admin/invoices", serde_json::json!({"sats": 25000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(off.status(), 409);
+    // A change without the CSRF token is refused.
+    let no_csrf = client
+        .post(format!("{base}/api/v1/admin/invoices/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), 401);
+    let on = post(
+        "/api/v1/admin/invoices/enabled",
+        serde_json::json!({"enabled": true}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(on.status(), 200);
+
+    // The first invoice is number 1.
+    let res = post(
+        "/api/v1/admin/invoices",
+        serde_json::json!({"sats": 25000, "note": "Bathroom tap repair", "customer_name": "Sam Rivera"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 201);
+    let first: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(first["invoice_number"], "1");
+    assert_eq!(first["customer_name"], "Sam Rivera");
+    assert_eq!(first["note"], "Bathroom tap repair");
+    assert_eq!(first["status"], "pending");
+    assert_eq!(first["amount_sats"], 25000);
+    assert!(first["ark_address"].as_str().is_some_and(|a| !a.is_empty()));
+    let created = chrono_secs(first["created_at"].as_str().unwrap());
+    let expires = chrono_secs(first["expires_at"].as_str().unwrap());
+    assert_eq!(
+        expires - created,
+        24 * 3600,
+        "an invoice can be paid for 24 hours"
+    );
+
+    // A used number (any case) is refused; a typed label is fine; counting goes on.
+    let dup = post(
+        "/api/v1/admin/invoices",
+        serde_json::json!({"sats": 1000, "invoice_number": "1"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(dup.status(), 409);
+    let typed: serde_json::Value = post(
+        "/api/v1/admin/invoices",
+        serde_json::json!({"sats": 1000, "invoice_number": "INV-7", "customer_name": "Alex"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(typed["invoice_number"], "INV-7");
+    let next: serde_json::Value = post("/api/v1/admin/invoices", serde_json::json!({"sats": 2000}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(next["invoice_number"], "2");
+
+    // List and search.
+    let all: Vec<serde_json::Value> = get("/api/v1/admin/invoices")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0]["invoice_number"], "2", "newest first");
+    let found: Vec<serde_json::Value> = get("/api/v1/admin/invoices?q=rivera")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["id"], first["id"]);
+
+    // One invoice as it is now (the page asks while it is on screen); the
+    // settings say the largest so far, for the "is this right?" check.
+    let one: serde_json::Value = get(&format!(
+        "/api/v1/admin/invoices/{}",
+        first["id"].as_str().unwrap()
+    ))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(one["id"], first["id"]);
+    assert_eq!(one["status"], "pending");
+    assert_eq!(one["payments"], serde_json::json!([]));
+    let s2: serde_json::Value = get("/api/v1/admin/invoices/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s2["largest_sats"], 25000);
+    assert_eq!(s2["prices"], serde_json::json!({}));
+    let missing = get("/api/v1/admin/invoices/no-such-invoice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // Cancel one of them; a shop order cannot be reached through this route.
+    let cancelled: serde_json::Value = post(
+        &format!(
+            "/api/v1/admin/invoices/{}/cancel",
+            next["id"].as_str().unwrap()
+        ),
+        serde_json::json!({}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    let (_, shop_inv) = create(&client, &base, &key, "wc-1", 5000).await;
+    let shop_cancel = post(
+        &format!(
+            "/api/v1/admin/invoices/{}/cancel",
+            shop_inv["id"].as_str().unwrap()
+        ),
+        serde_json::json!({}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(shop_cancel.status(), 404);
+    let shop_get = get(&format!(
+        "/api/v1/admin/invoices/{}",
+        shop_inv["id"].as_str().unwrap()
+    ))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        shop_get.status(),
+        404,
+        "a shop order is not on the Invoices tab"
+    );
+
+    // The invoices file starts with the number and name; the payments file has them last.
+    let csv = get("/api/v1/admin/invoices.csv")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert!(lines[0].ends_with(
+        "invoice_number,customer_name,created_at,paid_at,status,amount_sats,paid_sats,fiat_currency,fiat_amount,note,late_sats,late_at"
+    ));
+    assert_eq!(lines.len(), 4, "{csv}");
+    assert!(lines[1].starts_with("1,Sam Rivera,"), "{csv}");
+    assert!(lines[1].ends_with(",Bathroom tap repair,0,"), "{csv}");
+    let payments = get("/api/v1/invoices.csv")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(payments.contains(",1,Sam Rivera\r\n"), "{payments}");
+
+    // Turned off again: no new invoices, the list still reads.
+    post(
+        "/api/v1/admin/invoices/enabled",
+        serde_json::json!({"enabled": false}),
+    )
+    .send()
+    .await
+    .unwrap();
+    let off_again = post("/api/v1/admin/invoices", serde_json::json!({"sats": 1000}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(off_again.status(), 409);
+    assert_eq!(
+        get("/api/v1/admin/invoices").send().await.unwrap().status(),
+        200
+    );
+}
+
+/// Seconds since 1970 from the server's RFC 3339 times (UTC, "Z").
+fn chrono_secs(s: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp()
+}
+
+#[tokio::test]
+async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_anything() {
+    let (base, state, _store_id, key) = serve().await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+    };
+
+    // A shop key is never enough.
+    let res = client
+        .get(format!("{base}/api/v1/admin/address"))
+        .header("host", "localhost")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    let a: serde_json::Value = get("/api/v1/admin/address")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["enabled"], false);
+    assert_eq!(a["step"], "idle");
+    assert_eq!(a["record"]["type"], "A");
+    assert_eq!(a["record"]["proxy"], "DNS only");
+
+    // Off: checking is refused.
+    let off = post(
+        "/api/v1/admin/address/check",
+        serde_json::json!({"name": "pay.myshop.com"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(off.status(), 400);
+
+    let on = post(
+        "/api/v1/admin/address/enabled",
+        serde_json::json!({"enabled": true}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(on.status(), 200);
+
+    // Only plain domain names; an IP or a free sslip.io name is refused.
+    for bad in [
+        "203.0.113.7",
+        "nodot",
+        "203-0-113-7.sslip.io",
+        "pay.myshop.com;rm -rf /",
+    ] {
+        let res = post(
+            "/api/v1/admin/address/check",
+            serde_json::json!({"name": bad}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(res.status(), 400, "{bad} accepted");
+    }
+    // A name that does not exist: explained, and nothing moves on.
+    let res: serde_json::Value = post(
+        "/api/v1/admin/address/check",
+        serde_json::json!({"name": "pay.does-not-exist.invalid"}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(res["finding"]["result"], "not_there_yet", "{res}");
+    let a: serde_json::Value = get("/api/v1/admin/address")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["step"], "idle");
+    assert_eq!(a["name"], "pay.does-not-exist.invalid");
+
+    // The next steps need a passed check first.
+    for path in [
+        "/api/v1/admin/address/serve",
+        "/api/v1/admin/address/make-main",
+        "/api/v1/admin/address/go-back",
+    ] {
+        let res = post(path, serde_json::json!({})).send().await.unwrap();
+        assert_eq!(res.status(), 400, "{path} allowed without a check");
+    }
+
+    // The check page answers only the current token, and nothing else.
+    let token = state
+        .db
+        .call(|c| Ok(easy_bitcoin_payments::own_domain::load(c)?.token.unwrap()))
+        .await
+        .unwrap();
+    let page = client
+        .get(format!("{base}/.well-known/ebp-check/{token}"))
+        .header("host", "pay.does-not-exist.invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.text().await.unwrap(), token);
+    for wrong in [
+        "0123456789abcdef0123456789abcdef",
+        "nope",
+        "../../etc/passwd",
+    ] {
+        let res = client
+            .get(format!("{base}/.well-known/ebp-check/{wrong}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404, "{wrong}");
+    }
+
+    // The shop's calls are noted by host name (for "has the shop moved?").
+    let _ = client
+        .get(format!("{base}/api/v1/invoices/inv_nope"))
+        .header("host", "pay.myshop.com")
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    let a: serde_json::Value = get("/api/v1/admin/address")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["shop_host"], "pay.myshop.com");
 }

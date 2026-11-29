@@ -6,8 +6,15 @@ pub mod checkout;
 pub mod checkout_rails;
 pub mod dashboard;
 pub mod deliveries;
+pub mod doctor;
+pub mod exit;
+pub mod exports;
 pub mod health;
 pub mod invoices;
+pub mod manual_invoices;
+pub mod own_domain;
+pub mod page_assets;
+pub mod passkeys;
 pub mod payout;
 pub mod reconcile;
 pub mod setup;
@@ -15,6 +22,7 @@ pub mod shopkey;
 pub mod stores;
 pub mod twofa;
 pub mod unmatched;
+pub mod update_helper;
 
 use std::sync::Arc;
 
@@ -126,6 +134,7 @@ pub fn router(state: AppState) -> Router {
         .route("/setup/verify-code", post(setup::verify_code))
         .route("/setup/token", post(setup::set_token))
         .route("/setup/store", post(setup::create_store))
+        .route("/setup/check-payout", post(setup::check_payout))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             setup::setup_token_guard,
@@ -170,9 +179,58 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/invoices",
             post(invoices::create).get(invoices::list),
         )
+        .route("/api/v1/invoices.csv", get(invoices::export_csv))
         .route("/api/v1/invoices/{id}", get(invoices::get_one))
         .route("/api/v1/invoices/{id}/cancel", post(invoices::cancel))
+        // The Invoices tab (owner-only, in testing; docs/dev/INVOICES.md).
+        .route(
+            "/api/v1/admin/invoices",
+            post(manual_invoices::create).get(manual_invoices::list),
+        )
+        .route(
+            "/api/v1/admin/invoices.csv",
+            get(manual_invoices::export_csv),
+        )
+        .route(
+            "/api/v1/admin/invoices/settings",
+            get(manual_invoices::settings),
+        )
+        .route(
+            "/api/v1/admin/invoices/enabled",
+            post(manual_invoices::set_enabled),
+        )
+        .route("/api/v1/admin/address", get(own_domain::get_address))
+        .route(
+            "/api/v1/admin/address/enabled",
+            post(own_domain::set_enabled),
+        )
+        .route("/api/v1/admin/address/check", post(own_domain::check))
+        .route("/api/v1/admin/address/serve", post(own_domain::serve))
+        .route(
+            "/api/v1/admin/address/make-main",
+            post(own_domain::make_main),
+        )
+        .route("/api/v1/admin/address/go-back", post(own_domain::go_back))
+        .route(
+            "/api/v1/admin/address/keep-backup",
+            post(own_domain::keep_backup),
+        )
+        .route("/api/v1/admin/address/cancel", post(own_domain::cancel))
+        .route("/api/v1/admin/invoices/{id}", get(manual_invoices::get_one))
+        .route(
+            "/api/v1/admin/invoices/{id}/lightning",
+            post(manual_invoices::fresh_lightning),
+        )
+        .route(
+            "/api/v1/admin/invoices/{id}/cancel",
+            post(manual_invoices::cancel),
+        )
         .route("/api/v1/admin/status", get(admin::status))
+        .route("/api/v1/admin/settlements", get(admin::settlements))
+        .route("/api/v1/admin/settlements.csv", get(admin::settlements_csv))
+        .route("/api/v1/admin/doctor", get(doctor::report))
+        .route("/api/v1/admin/exports/summary", get(exports::summary))
+        .route("/api/v1/admin/exports/{kind}", get(exports::file))
         .route(
             "/api/v1/stores/webhook",
             axum::routing::put(stores::set_webhook),
@@ -206,6 +264,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/logout", post(admin_session::logout))
         .route("/admin/payout/cancel", post(payout::cancel))
         .route("/admin/sweep", post(payout::sweep_now))
+        .route("/admin/transfer-outcome", post(payout::transfer_outcome))
+        .route("/admin/exit/status", post(exit::status))
+        .route("/admin/exit/deposit-address", post(exit::deposit_address))
+        .route("/admin/exit/prepare", post(exit::prepare))
         .route("/admin/alerts/status", post(alerts::get))
         .route("/admin/alerts/enable", post(alerts::enable))
         .route("/admin/alerts/disable", post(alerts::disable))
@@ -215,12 +277,25 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/reconcile/done", post(reconcile::done))
         .route("/admin/2fa/status", post(twofa::status))
         .route("/admin/2fa/skip", post(twofa::skip))
+        .route("/admin/passkeys/status", post(passkeys::status))
+        // Approving one protected action with a passkey: needs a signed-in session and a
+        // fresh passkey touch and checks no password, so it sits outside the brake.
+        .route("/admin/passkeys/stepup/begin", post(passkeys::stepup_begin))
+        .route(
+            "/admin/passkeys/stepup/finish",
+            post(passkeys::stepup_finish),
+        )
         .route("/admin/pause", post(shopkey::pause))
         .route("/admin/keylock/status", post(shopkey::status))
         .route("/admin/keylock/save", post(shopkey::save))
         .merge(
             Router::new()
+                // BRAKED-GROUP-START (tests/password_brake_guard.rs reads this marker:
+                // every route that checks the admin password must be listed in here)
                 .route("/admin/login", post(admin_session::login))
+                // Finishes a sign-in with a passkey; the challenge only exists after the
+                // password was right, and the route shares the brake all the same.
+                .route("/admin/login/passkey", post(admin_session::login_passkey))
                 // Checks the admin password again, so it shares the brake.
                 .route("/admin/backup", post(backup::download))
                 // Opens a downloaded backup to say what is inside; takes a
@@ -237,13 +312,32 @@ pub fn router(state: AppState) -> Router {
                 )
                 // Also checks the admin password.
                 .route("/admin/payout", post(payout::change))
-                .route("/admin/payout/cap", post(payout::change_cap))
+                // Also checks the admin password (the smallest amount that is sent on).
+                .route("/admin/payout/min", post(payout::change_min))
+                // Emergency withdrawal: admin password and two-step code.
+                .route("/admin/exit/optin", post(exit::set_opt_in))
+                .route("/admin/exit/start", post(exit::start))
+                .route("/admin/exit/cancel", post(exit::cancel))
+                .route("/admin/exit/claim", post(exit::claim))
+                .route("/admin/exit/leftover", post(exit::leftover))
                 // These check the admin password or a code, so they share the brake.
                 .route("/admin/2fa/start", post(twofa::start))
                 .route("/admin/2fa/confirm", post(twofa::confirm))
                 .route("/admin/2fa/disable", post(twofa::disable))
+                // Passkeys: adding one checks the password and a code; removing one
+                // does too; "finish" completes an adding that was started above.
+                .route("/admin/passkeys/begin", post(passkeys::begin))
+                .route("/admin/passkeys/finish", post(passkeys::finish))
+                .route("/admin/passkeys/remove", post(passkeys::remove))
+                .route("/admin/passkeys/disable", post(passkeys::disable))
                 // Checks the current password, so it shares the brake too.
                 .route("/admin/password", post(admin_session::change_password))
+                // Update from the Home tab: "apply" checks the admin password and a
+                // code, so it shares the brake; "check" makes the helper do network
+                // work as root, so it shares it too.
+                .route("/admin/update/check", post(update_helper::check))
+                .route("/admin/update/apply", post(update_helper::apply))
+                // BRAKED-GROUP-END
                 // An overall cap that does not depend on trusting any client
                 // address (covers a misconfigured proxy setup). Added first so
                 // it runs AFTER the per-client brake: one noisy client is
@@ -251,22 +345,47 @@ pub fn router(state: AppState) -> Router {
                 .layer(middleware::from_fn_with_state(
                     (
                         state.clone(),
-                        Arc::new(crate::ratelimit::RateLimiter::new_global(60)),
+                        Arc::new(crate::ratelimit::RateLimiter::new_global(
+                            crate::ratelimit::PASSWORD_TRIES_ALL_CLIENTS_PER_MINUTE,
+                        )),
                     ),
                     overall_brake,
                 ))
-                // Password-guessing brake (runs first): 10 attempts a minute per client.
+                // A slow guesser (a few tries every few minutes) is held by the hour
+                // limit; it runs after the minute brake below, so refused tries do
+                // not use it up.
                 .layer(middleware::from_fn_with_state(
-                    Arc::new(crate::ratelimit::RateLimiter::new(
-                        10,
+                    Arc::new(crate::ratelimit::RateLimiter::with_window(
+                        crate::ratelimit::PASSWORD_TRIES_PER_HOUR,
+                        3_600,
                         state.config.trust_proxy_headers,
                     )),
-                    crate::ratelimit::limit,
+                    crate::ratelimit::limit_failed_tries,
+                ))
+                // Password-guessing brake (runs first): a few wrong tries a minute per client. A try
+                // that succeeds is given back (see limit_failed_tries).
+                .layer(middleware::from_fn_with_state(
+                    Arc::new(crate::ratelimit::RateLimiter::new(
+                        crate::ratelimit::PASSWORD_TRIES_PER_MINUTE,
+                        state.config.trust_proxy_headers,
+                    )),
+                    crate::ratelimit::limit_failed_tries,
                 ))
                 .with_state(state.clone()),
         )
         .route("/assets/qr.js", get(checkout::qr_js))
+        .route("/assets/checkout.js", get(page_assets::checkout_js))
+        .route("/assets/checkout.css", get(page_assets::checkout_css))
+        .route("/assets/dashboard.js", get(page_assets::dashboard_js))
+        .route("/assets/dashboard.css", get(page_assets::dashboard_css))
+        .route("/assets/setup.js", get(page_assets::setup_js))
+        .route("/assets/setup.css", get(page_assets::setup_css))
+        .route("/assets/mascot/{name}", get(checkout::mascot))
         .route("/api/v1/health", get(health::health))
+        .route(
+            "/.well-known/ebp-check/{token}",
+            get(own_domain::check_page),
+        )
         .merge(setup)
         .merge(gated)
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -280,25 +399,38 @@ pub fn router(state: AppState) -> Router {
 /// and the API key) and the dashboard: `frame-ancestors 'none'` +
 /// `X-Frame-Options: DENY` stop clickjacking, `nosniff` stops content
 /// sniffing, `no-referrer` keeps invoice/setup URLs out of Referer headers.
-/// The CSP matches the static pages as built: same-origin fetches, inline
-/// script/style (no build step), no third-party resources. If a page ever
-/// loads an external asset, widen this deliberately. Handlers that set their
+/// The CSP allows scripts and styles only as files from this server (no
+/// inline code, no third-party resources; see `page_assets`), so a script
+/// injected into a page would not run. If a page ever loads an external asset,
+/// widen this deliberately. Handlers that set their
 /// own value for a header keep it (we only fill gaps).
 async fn security_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::HeaderValue;
+    // Owner pages and the APIs can carry secrets (API keys, recovery codes,
+    // the setup answers): no browser or proxy may keep a copy. A handler
+    // that sets its own Cache-Control keeps it.
+    let private = {
+        let p = request.uri().path();
+        p.starts_with("/admin") || p.starts_with("/api/") || p.starts_with("/setup")
+    };
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    if private {
+        headers
+            .entry(axum::http::header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         ("referrer-policy", "no-referrer"),
         (
             "content-security-policy",
-            "default-src 'none'; script-src 'self' 'unsafe-inline'; \
-             style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+            "default-src 'none'; script-src 'self'; \
+             style-src 'self'; img-src 'self' data:; \
              connect-src 'self'; base-uri 'none'; form-action 'self'; \
              frame-ancestors 'none'",
         ),

@@ -36,7 +36,7 @@ pub async fn session(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let token = aa::token_from_headers(&headers, secure(&state));
-    let (set, csrf, twofa, declined, paused) = state
+    let (set, csrf, twofa, declined, paused, passkeys) = state
         .db
         .call(move |c| {
             let csrf = match token {
@@ -49,6 +49,7 @@ pub async fn session(
                 crate::totp::is_enabled(c)?,
                 crate::totp::is_declined(c)?,
                 crate::shopkey::is_paused(c)?,
+                crate::passkey::any(c)?,
             ))
         })
         .await?;
@@ -62,6 +63,7 @@ pub async fn session(
         "twofa": signed_in && twofa,
         "twofa_declined": signed_in && declined,
         "paused": signed_in && paused,
+        "passkeys": signed_in && passkeys,
     })))
 }
 
@@ -75,20 +77,27 @@ pub struct LoginRequest {
 
 enum LoginOutcome {
     Session(aa::Session),
-    NeedCode,
+    /// Password right, second step needed. Carries the passkey options when there are passkeys.
+    NeedCode(Option<serde_json::Value>),
     WrongCode,
-    Locked,
+    Locked(String),
     Denied,
 }
 
-const LOCKED_MSG: &str = "Too many wrong codes. Wait 10 minutes and try again.";
+/// A correct code that already approved a protected action.
+const SPENT_MSG: &str = "That code was already used for an action. Wait for the next code in your authenticator app (it changes every 30 seconds) and try again.";
 
 /// Second-step check for actions that move money or hand out the backup.
 /// Does nothing when two-step sign-in is off. Call it after the password check.
 pub(crate) async fn check_second_step(
     state: &AppState,
+    headers: &HeaderMap,
     code: Option<String>,
 ) -> Result<(), AppError> {
+    // A passkey approval is only good for the signed-in session it was made in.
+    let ticket_binding = crate::routes::passkeys::ticket_binding(
+        &aa::token_from_headers(headers, secure(state)).unwrap_or_default(),
+    );
     state
         .db
         .call(move |c| {
@@ -97,9 +106,32 @@ pub(crate) async fn check_second_step(
             }
             let Some(code) = code.filter(|x| !x.trim().is_empty()) else {
                 return Err(AppError::BadRequest(
-                    "Enter the 6-digit code from your authenticator app.".into(),
+                    if crate::passkey::any(c)? {
+                        "Enter the 6-digit code from your authenticator app, or use a passkey."
+                    } else {
+                        "Enter the 6-digit code from your authenticator app."
+                    }
+                    .into(),
                 ));
             };
+            // A passkey approval (see `passkeys::stepup_finish`) stands in for a code, once.
+            if let Some(ticket) = code
+                .trim()
+                .strip_prefix(crate::routes::passkeys::TICKET_PREFIX)
+            {
+                return match crate::passkey::challenges().take(
+                    ticket,
+                    crate::passkey::Purpose::StepUp,
+                    &ticket_binding,
+                    crate::util::now_unix(),
+                ) {
+                    Some(_) => Ok(()),
+                    None => Err(AppError::BadRequest(
+                        "That passkey approval expired or was already used. Use your passkey again."
+                            .into(),
+                    )),
+                };
+            }
             match crate::totp::verify(c, &code, crate::util::now_unix(), true)? {
                 crate::totp::Second::Ok => Ok(()),
                 crate::totp::Second::Wrong => {
@@ -108,7 +140,10 @@ pub(crate) async fn check_second_step(
                         "That code isn't right. Check your authenticator app and try again.".into(),
                     ))
                 }
-                crate::totp::Second::Locked => Err(AppError::BadRequest(LOCKED_MSG.into())),
+                crate::totp::Second::Locked => Err(AppError::BadRequest(
+                    crate::totp::locked_message(c, crate::util::now_unix())?,
+                )),
+                crate::totp::Second::Spent => Err(AppError::BadRequest(SPENT_MSG.into())),
             }
         })
         .await
@@ -117,6 +152,7 @@ pub(crate) async fn check_second_step(
 /// `POST /admin/login`
 pub async fn login(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, AppError> {
     if req.password.len() > 1024 {
@@ -125,11 +161,14 @@ pub async fn login(
     let password = req.password;
     // 1. Read the stored hash (fast, inside the database lock).
     let stored = state.db.call(|c| aa::stored_hash(c)).await?;
+    let checked_against = stored.clone();
     // 2. The slow PBKDF2 check runs on a blocking thread OUTSIDE the lock, so
     //    a flood of login attempts cannot stall invoices and checkout.
     let ok = aa::verify_login_slow(stored, password).await?;
     // 3. Record the outcome (fast, inside the lock).
     let code = req.code;
+    // Passkeys can only be offered when the server's address allows them.
+    let rp = crate::routes::passkeys::rp_for_request(&state, &headers).ok();
     let outcome = state
         .db
         .call(move |c| {
@@ -137,10 +176,31 @@ pub async fn login(
                 audit(c, "admin.login_failed", "wrong password");
                 return Ok(LoginOutcome::Denied);
             }
+            // The password was changed while this check ran: the old one no
+            // longer signs in (it may be the very reason for the change).
+            if aa::stored_hash(c)? != checked_against {
+                audit(c, "admin.login_failed", "password changed during sign-in");
+                return Ok(LoginOutcome::Denied);
+            }
             // Password right. If two-step sign-in is on, a code is needed too.
             if crate::totp::is_enabled(c)? {
                 let Some(code) = code.filter(|x| !x.trim().is_empty()) else {
-                    return Ok(LoginOutcome::NeedCode);
+                    let mut options = None;
+                    if let Some(rp) = &rp {
+                        let ids = crate::passkey::list(c)?
+                            .into_iter()
+                            .map(|p| p.credential_id)
+                            .collect::<Vec<_>>();
+                        if !ids.is_empty() {
+                            let challenge = crate::passkey::challenges().issue(
+                                crate::passkey::Purpose::SignIn,
+                                crate::routes::passkeys::LOGIN_BINDING,
+                                crate::util::now_unix(),
+                            );
+                            options = Some(crate::passkey::assertion_options(rp, &challenge, &ids));
+                        }
+                    }
+                    return Ok(LoginOutcome::NeedCode(options));
                 };
                 match crate::totp::verify(c, &code, crate::util::now_unix(), false)? {
                     crate::totp::Second::Ok => {}
@@ -148,7 +208,18 @@ pub async fn login(
                         audit(c, "admin.login_failed", "wrong code");
                         return Ok(LoginOutcome::WrongCode);
                     }
-                    crate::totp::Second::Locked => return Ok(LoginOutcome::Locked),
+                    crate::totp::Second::Locked => {
+                        return Ok(LoginOutcome::Locked(crate::totp::locked_message(
+                            c,
+                            crate::util::now_unix(),
+                        )?))
+                    }
+                    // Only protected actions can spend a code; sign-in treats
+                    // a used code as wrong.
+                    crate::totp::Second::Spent => {
+                        audit(c, "admin.login_failed", "wrong code");
+                        return Ok(LoginOutcome::WrongCode);
+                    }
                 }
             }
             let s = aa::create_session(c)?;
@@ -158,17 +229,50 @@ pub async fn login(
         .await?;
     let s = match outcome {
         LoginOutcome::Session(s) => s,
-        LoginOutcome::NeedCode => {
-            return Ok((StatusCode::OK, Json(json!({ "code_required": true }))).into_response())
+        LoginOutcome::NeedCode(passkey) => {
+            return Ok((
+                StatusCode::OK,
+                Json(json!({ "code_required": true, "passkey": passkey })),
+            )
+                .into_response())
         }
         LoginOutcome::WrongCode => {
             return Err(AppError::BadRequest(
                 "That code isn't right. Check your authenticator app and try again, or use a recovery code.".into(),
             ))
         }
-        LoginOutcome::Locked => return Err(AppError::BadRequest(LOCKED_MSG.into())),
+        LoginOutcome::Locked(message) => return Err(AppError::BadRequest(message)),
         LoginOutcome::Denied => return Err(AppError::Unauthorized),
     };
+    let body = Json(json!({ "authenticated": true, "csrf": s.csrf }));
+    Ok(with_cookie(
+        (StatusCode::OK, body).into_response(),
+        &aa::set_cookie_value(&s.token, secure(&state)),
+    ))
+}
+
+/// `POST /admin/login/passkey` — finish a sign-in whose password was right, with a
+/// passkey instead of a code. The challenge only exists because the password was
+/// right (see `login`), is single use, and expires after two minutes.
+pub async fn login_passkey(
+    State(state): State<AppState>,
+    Json(answer): Json<crate::routes::passkeys::AssertionBody>,
+) -> Result<Response, AppError> {
+    crate::routes::passkeys::check_answer(
+        &state,
+        crate::passkey::Purpose::SignIn,
+        crate::routes::passkeys::LOGIN_BINDING,
+        answer,
+    )
+    .await?;
+    let s = state
+        .db
+        .call(|c| {
+            let s = aa::create_session(c)?;
+            audit(c, "admin.login", "signed in with a passkey");
+            Ok(s)
+        })
+        .await?;
     let body = Json(json!({ "authenticated": true, "csrf": s.csrf }));
     Ok(with_cookie(
         (StatusCode::OK, body).into_response(),
@@ -250,7 +354,7 @@ pub async fn change_password(
             "That is not your current password.".into(),
         ));
     }
-    check_second_step(&state, req.code).await?;
+    check_second_step(&state, &headers, req.code).await?;
     state
         .db
         .call(move |c| {

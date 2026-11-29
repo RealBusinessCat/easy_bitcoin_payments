@@ -41,8 +41,6 @@ pub struct InvoiceResponse {
     pub rate_locked_at: Option<String>,
     pub checkout_url: String,
     pub ark_address: String,
-    /// `null` while the on-chain rail is disabled (the default).
-    pub onchain_address: Option<String>,
     /// BOLT11 invoice from the ASP's Lightning gateway, when one exists.
     pub lightning_invoice: Option<String>,
     /// Estimated Lightning gateway fee for this invoice, in sats, fetched
@@ -66,7 +64,6 @@ fn to_response(
     lightning_invoice: Option<String>,
 ) -> InvoiceResponse {
     let base_url = config.public_base_url.as_str();
-    let onchain_enabled = config.onchain_rail_enabled;
     let metadata = serde_json::from_str(&invoice.metadata_json)
         .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
@@ -82,7 +79,6 @@ fn to_response(
         rate_locked_at: invoice.rate_locked_at.map(to_rfc3339),
         checkout_url: format!("{}/i/{}", base_url.trim_end_matches('/'), invoice.id),
         ark_address: invoice.ark_address.clone(),
-        onchain_address: onchain_enabled.then(|| invoice.onchain_address.clone()),
         lightning_invoice,
         lightning_fee_estimate_sat: metadata
             .get("lightning_fee_estimate_sat")
@@ -126,7 +122,7 @@ pub fn valid_return_url(u: &str) -> bool {
 
 /// Ask barkd for the ASP gateway's Lightning receive fee for `amount_sats`.
 /// Best effort: any transport or HTTP failure is logged (without secrets)
-/// and yields `None` — the checkout stays usable over Ark and on-chain.
+/// and yields `None` — the checkout stays usable over Ark.
 /// One shared client for the fee lookup (connection reuse) with a short
 /// timeout: it runs inline in invoice creation and is best effort, so a slow
 /// barkd must not add more than a few seconds (R11).
@@ -142,7 +138,7 @@ fn fee_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-async fn fetch_lightning_fee_estimate(
+pub(crate) async fn fetch_lightning_fee_estimate(
     config: &crate::config::Config,
     amount_sats: i64,
 ) -> Option<i64> {
@@ -324,6 +320,51 @@ mod lightning_fee_tests {
     }
 }
 
+/// Orders (store + order id) that are being turned into a payment request
+/// right now. A shop that double-clicks "Pay" or retries after a timeout sends
+/// the same order twice within moments; without this both could pass the
+/// "is there already one?" look-up before either had saved its invoice, and
+/// the customer would get two. Single server process, so a lock in memory is
+/// enough (EBP runs one process with one database connection).
+static ORDERS_IN_PROGRESS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+/// Held from the look-up to the end of creating the request; releases the
+/// order when dropped (also if the request fails or is cancelled).
+struct OrderInProgress(String);
+
+impl Drop for OrderInProgress {
+    fn drop(&mut self) {
+        if let Some(set) = ORDERS_IN_PROGRESS.get() {
+            set.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+}
+
+/// Wait (at most about 20 seconds) until no other request is working on this
+/// same order, then claim it. Gives up with a plain "try again" instead of
+/// letting two requests run side by side.
+async fn claim_order(store_id: &str, order_id: &str) -> Result<OrderInProgress, AppError> {
+    let key = format!("{store_id}\u{0}{order_id}");
+    let set = ORDERS_IN_PROGRESS.get_or_init(Default::default);
+    for _ in 0..200 {
+        let claimed = set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if claimed {
+            return Ok(OrderInProgress(key));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(AppError::Conflict(
+        "This payment is still being set up. Please try again in a moment.".into(),
+    ))
+}
+
 pub async fn create(
     State(state): State<AppState>,
     auth: StoreAuth,
@@ -448,6 +489,12 @@ pub async fn create(
     // minting a new one. "Same amount" = same fiat amount+currency for fiat
     // requests (the sats figure drifts with the rate), same sats otherwise.
     // A changed amount creates a new invoice; the old one simply expires.
+    // The order is claimed for the whole creation, so a second request for the
+    // same order waits here and then finds the invoice this one made.
+    let _order_claim = match req.order_id.as_deref().filter(|o| !o.trim().is_empty()) {
+        Some(order_id) => Some(claim_order(&auth.store.id, order_id).await?),
+        None => None,
+    };
     if let Some(order_id) = req.order_id.clone().filter(|o| !o.trim().is_empty()) {
         let store_id = auth.store.id.clone();
         let existing = state
@@ -570,7 +617,6 @@ pub async fn create(
         rate_source,
         rate_locked_at,
         ark_address: addresses.ark_address,
-        onchain_address: addresses.onchain_address,
         expires_at: now + expiry_minutes * 60,
         confs_required: 1,
         metadata_json,
@@ -578,13 +624,28 @@ pub async fn create(
 
     let invoice = state
         .db
-        .call(move |conn| invoice::insert(conn, &new_invoice))
+        .call(move |conn| {
+            invoice::insert_with_cap(
+                conn,
+                &new_invoice,
+                invoice::MAX_OPEN_INVOICES,
+                invoice::MAX_OPEN_INVOICES_PER_STORE,
+            )
+        })
         .await?;
 
     // Lightning receive (Phase 1): ask the wallet for an LN invoice through
     // the ASP's gateway. Best effort — when the gateway is unavailable the
-    // checkout still works over Ark and on-chain.
-    let lightning_invoice = if state.config.lightning_receive_enabled {
+    // checkout still works over Ark.
+    // Lightning is offered only when the Ark server's receive fee is known:
+    // the invoice must ask for the order amount plus that fee, or a customer
+    // who pays it in full would show as paying too little.
+    if state.config.lightning_receive_enabled && lightning_fee_estimate_sat.is_none() {
+        tracing::warn!("lightning receive fee unknown; this checkout offers Ark only");
+    }
+    let lightning_invoice = if state.config.lightning_receive_enabled
+        && lightning_fee_estimate_sat.is_some()
+    {
         let ln_result = {
             let wallet = state.wallet.clone();
             let description = format!("invoice {}", invoice.id);
@@ -637,7 +698,7 @@ pub async fn create(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "lightning invoice unavailable; checkout continues with ark + on-chain"
+                    "lightning invoice unavailable; checkout continues with Ark only"
                 );
                 None
             }
@@ -686,6 +747,8 @@ pub struct ListQuery {
     pub status: Option<String>,
     pub since: Option<i64>,
     pub limit: Option<i64>,
+    /// Rows to skip (newest first), for paging.
+    pub offset: Option<i64>,
 }
 
 pub async fn list(
@@ -704,10 +767,11 @@ pub async fn list(
     let store_id = auth.store.id.clone();
     let since = query.since;
     let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
 
     let invoices = state
         .db
-        .call(move |conn| invoice::list(conn, &store_id, status, since, limit))
+        .call(move |conn| invoice::list(conn, &store_id, status, since, limit, offset))
         .await?;
 
     let config = &state.config;
@@ -717,6 +781,92 @@ pub async fn list(
             .map(|invoice| to_response(invoice, config, None))
             .collect(),
     ))
+}
+
+/// One CSV cell. Quoted when needed, and a leading `=`, `+`, `-`, `@`, tab or
+/// carriage return is defused with a leading `'` so a spreadsheet never runs
+/// text that came from a shop as a formula.
+pub(crate) fn csv_cell(raw: &str) -> String {
+    let mut s = raw.to_string();
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        s.insert(0, '\'');
+    }
+    if s.contains([',', '"', '\n', '\r']) {
+        s = format!("\"{}\"", s.replace('"', "\"\""));
+    }
+    s
+}
+
+/// `GET /api/v1/invoices.csv` — every payment, oldest first, as a CSV file
+/// the owner can open in a spreadsheet.
+pub async fn export_csv(
+    State(state): State<AppState>,
+    auth: StoreAuth,
+) -> Result<axum::response::Response, AppError> {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+    use axum::response::IntoResponse;
+
+    let store_id = auth.store.id.clone();
+    let (invoices, received, labels) = state
+        .db
+        .call(move |conn| {
+            Ok((
+                invoice::export_all(conn, &store_id)?,
+                invoice::received_by_invoice(conn, &store_id)?,
+                crate::invoice_ident::identifiers_by_invoice(conn, &store_id)?,
+            ))
+        })
+        .await?;
+    let cut = invoices.len() as i64 >= invoice::EXPORT_MAX_ROWS;
+    // A byte-order mark so Excel reads the file as UTF-8.
+    let mut out = String::from(
+        "\u{feff}created_at,paid_at,invoice_id,order_id,status,amount_sats,paid_sats,received_sats,fiat_currency,fiat_amount,rate,rate_source,invoice_number,customer_name\r\n",
+    );
+    for inv in &invoices {
+        let r = to_response(inv, &state.config, None);
+        // Owner-chosen labels (empty for shop orders). Last, so the columns
+        // that were already there keep their places in owners' spreadsheets.
+        let (number, name) = labels
+            .get(&r.id)
+            .map(|(n, c)| (n.as_deref().unwrap_or(""), c.as_deref().unwrap_or("")))
+            .unwrap_or(("", ""));
+        let cells = [
+            csv_cell(&r.created_at),
+            csv_cell(r.paid_at.as_deref().unwrap_or("")),
+            csv_cell(&r.id),
+            csv_cell(r.order_id.as_deref().unwrap_or("")),
+            csv_cell(r.status.as_str()),
+            r.amount_sats.to_string(),
+            r.paid_sats.to_string(),
+            received.get(&r.id).copied().unwrap_or(0).to_string(),
+            csv_cell(r.fiat_currency.as_deref().unwrap_or("")),
+            csv_cell(r.fiat_amount.as_deref().unwrap_or("")),
+            csv_cell(r.rate.as_deref().unwrap_or("")),
+            csv_cell(r.rate_source.as_deref().unwrap_or("")),
+            csv_cell(number),
+            csv_cell(name),
+        ];
+        out.push_str(&cells.join(","));
+        out.push_str("\r\n");
+    }
+    if cut {
+        out.push_str(&format!(
+            "# Only the oldest {} payments are included.\r\n",
+            invoice::EXPORT_MAX_ROWS
+        ));
+    }
+    Ok((
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                CONTENT_DISPOSITION,
+                "attachment; filename=\"ebp-payments.csv\"",
+            ),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        out,
+    )
+        .into_response())
 }
 
 pub async fn cancel(
@@ -731,6 +881,27 @@ pub async fn cancel(
         .await?;
 
     Ok(Json(to_response(&invoice, &state.config, None)))
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_cell;
+
+    #[test]
+    fn cells_are_quoted_and_formulas_are_defused() {
+        assert_eq!(csv_cell("paid"), "paid");
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_cell("line\nbreak"), "\"line\nbreak\"");
+        assert_eq!(
+            csv_cell("=HYPERLINK(\"http://x\")"),
+            "\"'=HYPERLINK(\"\"http://x\"\")\""
+        );
+        for f in ["+1", "-1", "@SUM(A1)", "\tx", "\rx"] {
+            assert!(csv_cell(f).trim_matches('"').starts_with('\''), "{f:?}");
+        }
+        assert_eq!(csv_cell(""), "");
+    }
 }
 
 #[cfg(test)]

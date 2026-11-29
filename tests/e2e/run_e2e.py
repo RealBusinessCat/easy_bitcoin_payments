@@ -55,17 +55,44 @@ def http(method, url, body=None, headers=None, timeout=10):
             return e.code, raw.decode(errors="replace")
 
 
+_visitor_n = [0]
+
+
+def next_visitor():
+    """A fresh pretend visitor address. The sign-in brake counts tries per visitor
+    (5 a minute), so a step that signs in or checks the password several times
+    takes a new address between groups of tries."""
+    _visitor_n[0] += 1
+    return f"10.77.{_visitor_n[0] // 250}.{_visitor_n[0] % 250 + 1}"
+
+
+def new_visitor(page):
+    page.context.set_extra_http_headers({"x-forwarded-for": next_visitor()})
+
+
+_owner_cookie = [None]
+
+
 def owner_get(path):
-    """GET a page the shop key may not read (payout, logs, late payments): sign in as the owner."""
-    req = urllib.request.Request(
-        f"{BASE}/admin/login",
-        data=json.dumps({"password": ADMIN_PW}).encode(),
-        method="POST",
-        headers={"content-type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=10) as r:
-        cookie = r.headers.get("set-cookie", "").split(";")[0]
-    return http("GET", f"{BASE}{path}", headers={"cookie": cookie})
+    """GET a page the shop key may not read (payout, logs, late payments): sign in as the owner.
+
+    Signs in once and reuses the session (every sign-in counts against the password
+    brake, and some callers poll); signs in again if the session was ended."""
+    for _ in range(2):
+        if _owner_cookie[0] is None:
+            req = urllib.request.Request(
+                f"{BASE}/admin/login",
+                data=json.dumps({"password": ADMIN_PW}).encode(),
+                method="POST",
+                headers={"content-type": "application/json", "x-forwarded-for": next_visitor()},
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                _owner_cookie[0] = r.headers.get("set-cookie", "").split(";")[0]
+        code, body = http("GET", f"{BASE}{path}", headers={"cookie": _owner_cookie[0]})
+        if code not in (401, 403):
+            return code, body
+        _owner_cookie[0] = None
+    return code, body
 
 
 def ctl(**kw):
@@ -104,11 +131,10 @@ def start_ebp():
         "EBP_BARKD_TOKEN": TOKEN,
         "EBP_WATCHER_INTERVAL_SECS": "1",
         "EBP_SETTLEMENT_INTERVAL_SECS": "3600",
-        "EBP_ONCHAIN_RAIL_ENABLED": "true",
         "EBP_SETUP_TOKEN": SETUP_CODE,
         "EBP_WEBHOOK_ALLOW_PRIVATE": "1",
         # Lets a step pretend to be a different visitor (X-Forwarded-For), so the
-        # sign-in brake (10 tries a minute per visitor) does not trip a long run.
+        # sign-in brake (5 tries a minute per visitor) does not trip a long run.
         "EBP_TRUST_PROXY_HEADERS": "true",
         "EBP_UPDATE_CHECK": "false",
         "EBP_LOG_LEVEL": "info",
@@ -280,6 +306,14 @@ def main():
         errors = []
         PAGE["page"] = page
         page.on("pageerror", lambda e: errors.append(str(e)))
+        # The real server sends a strict Content-Security-Policy (no inline
+        # code). Anything it blocks is a console message: count it as an error.
+        page.on(
+            "console",
+            lambda m: errors.append("blocked by the Content-Security-Policy: " + m.text[:200])
+            if "Content Security Policy" in m.text
+            else None,
+        )
         page.on(
             "response",
             lambda r: PAGE["net"].append(f"{r.request.method} {r.url.replace(BASE, '')} -> {r.status}")
@@ -342,17 +376,17 @@ def main():
             page.click("#btn-store")
             assert "does not look like an Ark address" in page.inner_text("#store-error")
             page.select_option("#payout-kind", "onchain")
-            page.fill("#payout", "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh")
+            page.fill("#payout", "tark1pem36wcfpqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq3ueu6c")
             page.click("#btn-store")
             assert "looks like an Ark address" in page.inner_text("#store-error")
             page.select_option("#payout-kind", "ark")
             before = page.inner_text("#store-error")
-            page.fill("#payout", "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjX")
+            page.fill("#payout", "tark1pem36wcfpqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq3ueu6X")
             page.click("#btn-store")
             wait_for(lambda: page.inner_text("#store-error") != before, "server rejects a bad address")
             err = page.inner_text("#store-error")
             assert "[object" not in err and len(err) > 10, err
-            page.fill("#payout", "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh")
+            page.fill("#payout", "tark1pem36wcfpqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq3ueu6c")
             page.click("#btn-store")
             page.wait_for_selector("#store-secrets:not(.hidden)")
             state["api_key"] = page.inner_text("#api-key").strip()
@@ -378,7 +412,7 @@ def main():
 
         @step("two-step sign-in: offered with a warning to skip, turned on with an app code, asked at sign-in, turned off")
         def _():
-            page.context.set_extra_http_headers({"x-forwarded-for": "10.77.0.1"})
+            new_visitor(page)
             page.goto(f"{BASE}/admin")
             page.wait_for_selector("#v-home:not(.hidden)")
             wait_for(lambda: page.is_visible("#twofa-prompt"), "the offer to turn on two-step sign-in")
@@ -406,8 +440,10 @@ def main():
             assert len(codes) == 10, codes
             page.get_by_role("button", name="I saved them").click()
             wait_for(lambda: "Backup codes left: 10" in page.inner_text("#twofa-card"), "turned on, 10 backup codes")
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             assert page.is_visible("#bk-code"), "protected actions now ask for a code"
             # Sign out and back in: the password alone is no longer enough.
+            new_visitor(page)
             page.click("#logout")
             page.wait_for_selector("#login-form:not(.hidden)")
             page.fill("#pw", ADMIN_PW)
@@ -423,7 +459,9 @@ def main():
             # A backup made while two-step is on must not carry its secret or
             # backup codes (the password alone opens the file).
             page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             page.wait_for_selector("#bk-go")
+            new_visitor(page)
             page.fill("#bk-admin", ADMIN_PW)
             page.fill("#bk-code", totp_code(secret, cur + 1))
             with page.expect_download(timeout=60000) as dl2:
@@ -436,19 +474,120 @@ def main():
             assert rest2.returncode == 0, (rest2.stdout, rest2.stderr)
             import sqlite3
             con = sqlite3.connect(os.path.join(rdir, "ebp.sqlite3"))
-            for tbl in ("admin_totp", "admin_recovery_codes"):
+            for tbl in ("admin_totp", "admin_recovery_codes", "admin_passkeys"):
                 n = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
                 assert n == 0, f"{tbl} must not travel in a backup ({n} rows)"
             con.close()
             # Turn it off again (so the rest of the run signs in with the password only).
+            new_visitor(page)
             page.click('#tabs button[data-v="set"]')
-            page.locator("#twofa-card").get_by_role("button", name="Turn off", exact=True).click()
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
+            page.locator("#twofa-card").get_by_role("button", name="Turn off app code", exact=True).click()
             page.wait_for_selector("#tf-off-pw")
             page.fill("#tf-off-pw", ADMIN_PW)
-            page.fill("#tf-off-code", totp_code(secret, cur + 1))
-            page.get_by_role("button", name="Turn off two-step sign-in").click()
+            # The code that just approved the backup is spent; a backup code is a fresh one.
+            page.fill("#tf-off-code", codes[0])
+            page.get_by_role("button", name="Turn off app code", exact=True).click()
             wait_for(lambda: "Off (password only)" in page.inner_text("#twofa-card"), "turned off")
             assert not page.is_visible("#bk-code"), "no code box once it is off"
+            page.context.set_extra_http_headers({})
+
+        @step("passkeys: added with a virtual authenticator, hold the app code on, sign in, approve a backup, backup codes still work, turned off")
+        def _():
+            def open_settings():
+                page.click('#tabs button[data-v="set"]')
+                page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
+
+            def sign_out_and_password():
+                new_visitor(page)
+                page.click("#logout")
+                page.wait_for_selector("#login-form:not(.hidden)")
+                page.fill("#pw", ADMIN_PW)
+                page.click("#login-btn")
+                page.wait_for_selector("#code-box:not(.hidden)")
+
+            new_visitor(page)
+            page.goto(f"{BASE}/admin")
+            page.wait_for_selector("#v-home:not(.hidden)")
+            # The browser's stand-in passkey: it says yes to every prompt, like a person touching a key.
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("WebAuthn.enable")
+            cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
+                "protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
+                "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True}})
+            # The app code first (passkeys are only offered on top of it).
+            open_settings()
+            wait_for(lambda: "once the app code is on" in page.inner_text("#twofa-card"), "passkeys wait for the app code")
+            page.locator("#twofa-card").get_by_role("button", name="Turn on", exact=True).click()
+            page.wait_for_selector("#tf-pw")
+            page.fill("#tf-pw", ADMIN_PW)
+            page.get_by_role("button", name="Continue").click()
+            page.wait_for_selector("#tf-key")
+            secret = page.inner_text("#tf-key").replace(" ", "").strip()
+            page.fill("#tf-code", totp_code(secret, int(time.time()) // 30))
+            page.get_by_role("button", name="Turn on two-step sign-in").click()
+            page.wait_for_selector("#tf-codes")
+            codes = [c for c in page.inner_text("#tf-codes").split() if c]
+            assert len(codes) == 10, codes
+            page.get_by_role("button", name="I saved them").click()
+            wait_for(lambda: "Passkeys (beta)" in page.inner_text("#twofa-card"), "the passkeys section shows once the app code is on")
+            # Add one: the page asks the password and a (backup) code, the browser makes the key.
+            new_visitor(page)
+            page.get_by_role("button", name="Add a passkey", exact=True).click()
+            page.wait_for_selector("#pk-pw")
+            page.fill("#pk-pw", ADMIN_PW)
+            page.fill("#pk-code", codes[0])
+            page.fill("#pk-name", "Test key")
+            page.get_by_role("button", name="Add passkey", exact=True).click()
+            wait_for(lambda: "Test key" in page.inner_text("#pk-box") and "Passkey added" in page.inner_text("#pk-box"), "the passkey is listed")
+            assert page.locator("#twofa-card").get_by_role("button", name="Turn off passkeys", exact=True).count() == 1
+            # While a passkey exists the app code cannot be turned off.
+            new_visitor(page)
+            page.locator("#twofa-card").get_by_role("button", name="Turn off app code", exact=True).click()
+            page.wait_for_selector("#tf-off-pw")
+            page.fill("#tf-off-pw", ADMIN_PW)
+            page.fill("#tf-off-code", codes[1])
+            page.get_by_role("button", name="Turn off app code", exact=True).click()
+            wait_for(lambda: page.is_visible("#tf-msg") and "passkeys first" in page.inner_text("#tf-msg").lower(), "turning the app code off is refused")
+            # Sign out; password, then the passkey instead of a code.
+            sign_out_and_password()
+            assert page.is_visible("#login-pk-btn"), "the sign-in offers the passkey"
+            page.click("#login-pk-btn")
+            page.wait_for_selector("#v-home:not(.hidden)")
+            # Approve a protected action (a backup download) with the passkey instead of a code.
+            open_settings()
+            page.wait_for_selector("#bk-go")
+            wait_for(lambda: page.locator("#bk-code ~ .pkuse button:not(.pkswitch)").count() == 1, "the backup code box offers a passkey")
+            new_visitor(page)
+            page.fill("#bk-admin", ADMIN_PW)
+            page.locator("#bk-code ~ .pkuse button:not(.pkswitch)").click()
+            wait_for(lambda: page.input_value("#bk-code").startswith("pk:"), "the passkey approval fills the code box")
+            with page.expect_download(timeout=60000) as dl3:
+                page.click("#bk-go")
+            assert dl3.value.suggested_filename.endswith(".ebpbackup"), dl3.value.suggested_filename
+            wait_for(lambda: page.input_value("#bk-code") == "", "the approval is used up and the box is cleared")
+            # A backup code still signs in, as before.
+            sign_out_and_password()
+            page.fill("#code", codes[2])
+            page.click("#login-btn")
+            page.wait_for_selector("#v-home:not(.hidden)")
+            # Turn the passkeys off, then the app code (so the rest of the run uses the password only).
+            open_settings()
+            new_visitor(page)
+            page.locator("#twofa-card").get_by_role("button", name="Turn off passkeys", exact=True).click()
+            page.wait_for_selector("#pk-pw")
+            page.fill("#pk-pw", ADMIN_PW)
+            page.fill("#pk-code", codes[3])
+            page.locator("#pk-box").get_by_role("button", name="Turn off passkeys", exact=True).last.click()
+            wait_for(lambda: "None yet" in page.inner_text("#pk-box"), "passkeys turned off")
+            new_visitor(page)
+            page.locator("#twofa-card").get_by_role("button", name="Turn off app code", exact=True).click()
+            page.wait_for_selector("#tf-off-pw")
+            page.fill("#tf-off-pw", ADMIN_PW)
+            page.fill("#tf-off-code", codes[4])
+            page.get_by_role("button", name="Turn off app code", exact=True).click()
+            wait_for(lambda: "Off (password only)" in page.inner_text("#twofa-card"), "app code turned off")
+            cdp.send("WebAuthn.disable")
             page.context.set_extra_http_headers({})
 
         @step("connect tab: save webhook, test notification arrives with a valid signature")
@@ -522,29 +661,16 @@ def main():
             mine = [d for d in rows if d["invoice_id"] == inv["id"] and d["event"] == "invoice.paid"]
             assert mine[0]["status"] == "delivered", mine[0]
 
-        @step("on-chain: mempool is not credited, one confirmation credits exactly once")
+        @step("no on-chain way to pay: the invoice and the checkout data carry only Ark and Lightning")
         def _():
-            inv = new_invoice("oc-1", 4000)
-            ctl(action="pay_onchain", address=inv["onchain_address"], sats=4000, txid="a" * 64)
-            time.sleep(4)
-            assert status_of(inv)["status"] == "pending", "unconfirmed payment must not be credited"
-            ctl(action="mine", blocks=1)
-            got = wait_for(lambda: status_of(inv)["status"] == "paid" and status_of(inv), "on-chain paid after a block")
-            assert got["paid_sats"] == 4000, got
-            ctl(action="mine", blocks=2)
-            time.sleep(3)
-            assert status_of(inv)["paid_sats"] == 4000, "must not double-credit as it gains confirmations"
-
-        @step("on-chain RBF: replaced transaction is credited once, for the mined amount")
-        def _():
-            inv = new_invoice("oc-rbf", 3000)
-            ctl(action="pay_onchain", address=inv["onchain_address"], sats=3000, txid="b" * 64)
-            time.sleep(3)
-            ctl(action="pay_onchain", address=inv["onchain_address"], sats=3000, txid="c" * 64, replaces="b" * 64)
-            ctl(action="mine", blocks=1)
-            got = wait_for(lambda: status_of(inv)["status"] == "paid" and status_of(inv), "rbf invoice paid")
-            time.sleep(3)
-            assert status_of(inv)["paid_sats"] == 3000, status_of(inv)
+            inv = new_invoice("no-oc", 4000)
+            assert "onchain_address" not in inv, inv
+            code, co = http("GET", f"{BASE}/i/{inv['id']}/json")
+            assert code == 200 and co["ark_address"], (code, co)
+            for gone in ("onchain_enabled", "onchain_address", "bip321"):
+                assert gone not in co, f"{gone} must not be offered: {co}"
+            code, st = http("GET", f"{BASE}/i/{inv['id']}/status")
+            assert code == 200 and "onchain_confirmations" not in st, st
 
         @step("outage: barkd down shows a red checklist and credits nothing; recovery credits the payment")
         def _():
@@ -688,13 +814,14 @@ def main():
             wait_for(lambda: status_of({"id": inv_id})["status"] == "paid", "test payment paid")
             page.click('#tabs button[data-v="home"]')
             page.click('#tabs button[data-v="orders"]')
-            wait_for(lambda: "paid" in page.inner_text("#orders"), "paid shown in list")
+            wait_for(lambda: "paid" in page.inner_text("#orders").lower(), "paid shown in list")
 
         @step("backup: encrypted download from the settings tab opens with the admin password only")
         def _():
             page.goto(f"{BASE}/admin")
             page.wait_for_selector("#v-home:not(.hidden)")
             page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             page.wait_for_selector("#bk-go")
             bk_pw = ADMIN_PW  # one password: the file is locked with the admin password
             page.fill("#bk-admin", ADMIN_PW)
@@ -722,10 +849,11 @@ def main():
         @step("password: a mistyped current password is a message (still signed in); a real change signs out and the new one works; changed back")
         def _():
             newpw = "a second long password for testing"
-            page.context.set_extra_http_headers({"x-forwarded-for": "10.77.0.2"})
+            new_visitor(page)
             page.goto(f"{BASE}/admin")
             page.wait_for_selector("#v-home:not(.hidden)")
             page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             page.wait_for_selector("#pw-save")
             page.fill("#pw-cur", "definitely not the password")
             page.fill("#pw-new", newpw)
@@ -736,6 +864,7 @@ def main():
             page.fill("#pw-new", newpw)
             page.click("#pw-save")
             page.wait_for_selector("#login-form:not(.hidden)")
+            new_visitor(page)
             page.fill("#pw", ADMIN_PW)
             page.click("#login-btn")
             wait_for(lambda: page.inner_text("#login-err").strip() != "", "old password refused")
@@ -743,7 +872,9 @@ def main():
             page.click("#login-btn")
             page.wait_for_selector("#v-home:not(.hidden)")
             page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             page.wait_for_selector("#pw-save")
+            new_visitor(page)
             page.fill("#pw-cur", newpw)
             page.fill("#pw-new", ADMIN_PW)
             page.click("#pw-save")
@@ -758,8 +889,9 @@ def main():
             page.goto(f"{BASE}/admin")
             page.wait_for_selector("#v-home:not(.hidden)")
             page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             page.wait_for_selector("#po-go")
-            first = "tark1pe2tczy3pqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq209rjh"
+            first = "tark1pem36wcfpqflsjdvj46amgam8k4j4dxwd4wxgd39jfawf8caj9g7z2wy9d6dlzqq3ueu6c"
             second = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
             wait_for(lambda: first in page.inner_text("#po-now"), "address from the wizard shown")
             page.fill("#po-addr", second)
@@ -772,39 +904,51 @@ def main():
             page.click('#tabs button[data-v="home"]')
             wait_for(lambda: "Payout address is set" in page.inner_text("#health"), "home says the payout address is set")
 
-        @step("sweep amount: Settings shows the current amount and the owner can change it and reset it")
+        @step("send minimum: Settings shows it, refuses a number under the floor with a reason, and the owner can change and reset it")
         def _():
             page.goto(f"{BASE}/admin")
             page.wait_for_selector("#v-home:not(.hidden)")
             page.click('#tabs button[data-v="set"]')
-            page.wait_for_selector("#cap-go")
-            wait_for(lambda: "(the default)" in page.inner_text("#cap-now"), "default amount shown")
-            assert not page.is_visible("#cap-reset"), "no reset button while on the default"
-            # Nonsense is refused before anything is sent.
-            page.fill("#cap-new", "0")
-            page.click("#cap-go")
-            wait_for(lambda: "whole number" in page.inner_text("#cap-msg"), "zero refused")
-            # A wrong password is refused by the server.
-            page.fill("#cap-new", "3000")
-            page.fill("#cap-pw", "not the password at all")
-            page.click("#cap-go")
-            wait_for(lambda: "isn't right" in page.inner_text("#cap-msg"), "wrong password refused")
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
+            page.wait_for_selector("#min-go")
+            wait_for(lambda: "(the default, which is also the lowest we allow)" in page.inner_text("#min-now"), "default minimum shown")
+            assert not page.is_visible("#min-reset"), "no reset button while on the default"
+            # Under the floor is refused on the page, with the reason, before anything is sent.
+            page.fill("#min-new", "1000")
+            page.click("#min-go")
+            wait_for(lambda: "is lower than the smallest amount we allow" in page.inner_text("#min-msg"), "under the floor refused with a reason")
+            # A wrong password is refused by the server (60,000 is allowed for either kind of address).
+            page.fill("#min-new", "60000")
+            page.fill("#min-pw", "not the password at all")
+            page.click("#min-go")
+            wait_for(lambda: "isn't right" in page.inner_text("#min-msg"), "wrong password refused")
             # The right one saves, and the box then shows the owner's number.
-            page.fill("#cap-new", "3000")
-            page.fill("#cap-pw", ADMIN_PW)
-            page.click("#cap-go")
-            wait_for(lambda: "your setting" in page.inner_text("#cap-now") and "3,000" in page.inner_text("#cap-now"), "new amount shown")
-            wait_for(lambda: page.is_visible("#cap-reset"), "reset button appears")
+            page.fill("#min-new", "60000")
+            page.fill("#min-pw", ADMIN_PW)
+            page.click("#min-go")
+            wait_for(lambda: "your setting" in page.inner_text("#min-now") and "60,000" in page.inner_text("#min-now"), "new minimum shown")
+            wait_for(lambda: page.is_visible("#min-reset"), "reset button appears")
             # Back to the default.
-            page.fill("#cap-pw", ADMIN_PW)
-            page.click("#cap-reset")
-            wait_for(lambda: "(the default)" in page.inner_text("#cap-now"), "default again")
+            page.fill("#min-pw", ADMIN_PW)
+            page.click("#min-reset")
+            wait_for(lambda: "(the default, which is also the lowest we allow)" in page.inner_text("#min-now"), "default again")
+
+        @step("emergency withdrawal: off until turned on; the page says what turning it on does")
+        def _():
+            page.goto(f"{BASE}/admin")
+            page.wait_for_selector("#v-home:not(.hidden)")
+            page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
+            wait_for(lambda: page.is_visible("#ex-off-box"), "the turned-off panel shows by default")
+            assert not page.is_visible("#ex-on-box"), "the turned-on panel stays hidden by default"
+            assert "5,000 sats of regular Bitcoin" in page.inner_text("#ex-off-box")
 
         @step("pause + key limit: pausing refuses new payments, the shop key can be limited to an address, both undone")
         def _():
             page.goto(f"{BASE}/admin")
             page.wait_for_selector("#v-home:not(.hidden)")
             page.click('#tabs button[data-v="set"]')
+            page.evaluate("document.querySelectorAll('#v-set details.fold').forEach(function(d){d.open=true})")
             page.get_by_role("button", name="Pause new payments").click()
             wait_for(lambda: "Paused" in page.inner_text("#pause-card"), "paused")
             page.click('#tabs button[data-v="home"]')

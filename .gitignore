@@ -23,3 +23,15 @@ ebp.toml
 # Python bytecode
 __pycache__/
 *.pyc
+
+# The signature checker downloaded by scripts/get-cosign.sh
+/bin/
+dist-repro/
+/updates/
+
+# Fuzzing (fuzz/README.md)
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+/fuzz/Cargo.lock

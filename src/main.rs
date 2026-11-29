@@ -53,7 +53,7 @@ fn print_help() {
          \x20     Revoke every API key of a store and print a new one once\n\
          \x20     (lost-key recovery; --store is optional with one store)\n\
          \x20 ebp admin set-password          Set/reset the admin-page password\n\
-         \x20 ebp admin reset-2fa             Turn off two-step sign-in (lost phone)\n\
+         \x20 ebp admin reset-2fa             Turn off two-step sign-in and passkeys (lost phone)\n\
          \x20 ebp backup verify <FILE>       Check a downloaded backup opens (asks for its password)\n\
          \x20 ebp backup restore <FILE> <NEW-FOLDER>\n\
          \x20     Unpack a backup into a new, empty folder (never overwrites)\n\
@@ -99,6 +99,21 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // finished, make a one-time, human-typable SETUP CODE for this run and
     // show it where the operator started the server. Never stored.
     let mut config = config;
+    // The network chosen on the setup page (saved with the wallet) is the
+    // server's mode for good; EBP_MODE only sets the default before that.
+    if let Some(saved) = db
+        .call(|conn| easy_bitcoin_payments::config::saved_mode(conn))
+        .await?
+    {
+        if saved != config.mode {
+            tracing::warn!(
+                saved = %saved,
+                env = %config.mode,
+                "EBP_MODE differs from the network chosen at setup; using the setup choice (the wallet is on that network)"
+            );
+            config.mode = saved;
+        }
+    }
     if config.setup_token.is_none() {
         let complete = db
             .call(|conn| easy_bitcoin_payments::settings::get_bool(conn, "setup_complete"))
@@ -195,11 +210,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         webhooks,
         std::time::Duration::from_secs(config.watcher_interval_secs),
         config.renewal_lead_time_secs as i64,
-    )
-    .with_onchain_rail(config.onchain_rail_enabled)
-    .with_onchain_min_confirmations(config.onchain_min_confirmations as i64);
+    );
     // Rolling cleanup of operational logs (never invoices or payments).
     tokio::spawn(easy_bitcoin_payments::retention::run(db.clone()));
+    // Moving to your own domain (Settings switch): confirms changes, watches the
+    // new address, and gives up the sslip.io backup when it is time.
+    tokio::spawn(easy_bitcoin_payments::own_domain::run(
+        db.clone(),
+        easy_bitcoin_payments::own_domain::Current::from_config(&config),
+    ));
     let watcher_handle = tokio::spawn(watcher.run());
 
     // Settlement engine (Phase 1): refreshes VTXOs ahead of their per-VTXO
@@ -208,6 +227,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // without it (or without a settlement destination) it stays idle.
     match easy_bitcoin_payments::wallet::barkd::BarkdClient::from_app_config(&config) {
         Ok(client) => {
+            // Wake the payment watcher the moment the wallet has news (faster
+            // checkout); the watcher's own timer stays as the safety net.
+            tokio::spawn(easy_bitcoin_payments::wallet::notifications::run(
+                client.clone(),
+            ));
             let engine = easy_bitcoin_payments::wallet::settlement::SettlementEngine::new(
                 client,
                 db.clone(),
@@ -266,6 +290,8 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutdown signal received");
+    // Checkout pages waiting for a status change get their answer now.
+    easy_bitcoin_payments::wake::shutting_down();
 }
 
 async fn store_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -436,6 +462,9 @@ async fn admin_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     if sub == Some("reset-2fa") {
         db.call(|conn| {
             easy_bitcoin_payments::totp::disable(conn)?;
+            // Passkeys are a second step too: lost phone or lost passkey, this
+            // is the way back in, so it removes them as well.
+            easy_bitcoin_payments::passkey::remove_all(conn)?;
             // Not "declined": the admin page will offer to turn it on again.
             easy_bitcoin_payments::totp::set_declined(conn, false)?;
             if let Some(store) = easy_bitcoin_payments::store::first(conn)? {

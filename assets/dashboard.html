@@ -6,62 +6,18 @@
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex, nofollow">
 <title>Easy Bitcoin Payments — Admin</title>
-<style>
-  .pwrow { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; font-size: 13px; color: var(--muted); }
-  .pwrow button { background: none; border: 0; color: inherit; text-decoration: underline; font: inherit; padding: 0 4px; min-height: 44px; cursor: pointer; }
-
-:root{--accent:#f7931a;--bg:#fff;--fg:#14161a;--muted:#5b6472;--line:#e3e6eb;--card:#f7f8fa;--ok:#157f3b;--warn:#8a5300;--bad:#b3261e;--radius:14px}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#f2f4f8;--muted:#9aa4b2;--line:#242a33;--card:#171a20;--ok:#4cc27a;--warn:#ffb74d;--bad:#ff8a80}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) calc(64px + env(safe-area-inset-bottom)) env(safe-area-inset-left)}
-main{max-width:560px;margin:0 auto;padding:18px 16px 24px}
-header{display:flex;align-items:center;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line)}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--accent)}
-h1{font-size:17px;margin:0;font-weight:600}
-h2{font-size:15px;margin:22px 0 8px;font-weight:600}
-.hidden{display:none!important}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin:10px 0}
-.row{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
-.row>*{min-width:0;overflow-wrap:anywhere}
-.card{overflow-wrap:anywhere}
-.row:last-child{border-bottom:0}
-.muted{color:var(--muted);font-size:14px}
-.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.check{padding:8px 0;border-bottom:1px solid var(--line)}.check:last-child{border-bottom:0}
-label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
-input[type=text],input[type=password],input[type=url],input[type=tel]{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
-select{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
-select option{background:var(--bg);color:var(--fg)}
-details{margin-top:12px}
-summary{cursor:pointer;min-height:44px;padding:10px 0}
-button{font:inherit;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
-button.primary{background:var(--accent);border-color:var(--accent);color:#1a1100;font-weight:600}
-button.plain{background:transparent}
-button.small{min-height:36px;padding:0 12px;font-size:14px}
-#tp-link{display:inline-block;padding:12px 0;font-weight:600}
-button:disabled{opacity:.5}
-.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-#po-kinds div{margin-top:10px}
-.secret{font:14px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:var(--bg);border:1px dashed var(--line);border-radius:10px;padding:10px;margin:6px 0}
-.msg{margin:10px 0;font-size:14px}
-#po-now,#po-pending{overflow-wrap:anywhere}
-nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bg);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
-nav button{flex:1;min-width:0;border:0;border-radius:0;min-height:56px;padding:0 2px;background:none;font-size:12px;color:var(--muted)}
-nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--accent)}
-.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
-.codes{white-space:pre-line;font-size:16px}
-.qrbox img{width:200px;height:200px;max-width:100%;background:#fff;border-radius:10px;border:1px solid var(--line)}
-.warnbox{border:1px solid var(--warn);border-radius:10px;padding:10px;margin-top:10px}
-.badge{background:var(--bad);color:#fff;border-radius:999px;font-size:11px;padding:1px 6px;margin-left:4px}
-</style>
+<link rel="stylesheet" href="/assets/dashboard.css">
 </head>
 <body>
 <main>
-<header><span class="dot"></span><h1>Easy Bitcoin Payments</h1><button class="small hidden" id="logout" style="margin-left:auto" type="button">Sign out</button></header>
+<header><span class="dot"></span><h1>Easy Bitcoin Payments</h1><button class="small hidden" id="logout" type="button">Sign out</button></header>
+<div class="warnbox hidden" id="mode-banner" role="note"></div>
 
 <section id="v-login" class="hidden">
   <h2>Sign in</h2>
   <div class="card">
-    <p class="msg hidden" id="nopw">No admin password has been set yet. Finish the setup page, or reset it from your server's Console: <code>cd /opt/ebp &amp;&amp; docker compose exec ebp ebp admin set-password</code></p>
+    <p class="msg hidden" id="nopw">No admin password has been set yet. Finish the setup page, or reset it from your payment server's Console: <code>cd /opt/ebp &amp;&amp; docker compose exec ebp ebp admin set-password</code> (<a class="docs-link" data-doc="forgot" target="_blank" rel="noopener noreferrer">step-by-step guide</a>)</p>
+    <p class="msg ok hidden" id="login-note" role="status"></p>
     <form id="login-form">
       <label for="pw">Admin password</label>
       <input type="password" id="pw" autocomplete="current-password">
@@ -70,18 +26,25 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
         <input type="text" id="code" inputmode="numeric" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" placeholder="6 digits">
         <p class="muted">Lost your phone? Type one of your backup codes here instead.</p>
       </div>
+      <div class="hidden pklogin" id="login-pk">
+        <button class="small" type="button" id="login-pk-btn">Use a passkey instead</button>
+      </div>
       <div class="btns"><button class="primary" type="submit" id="login-btn">Sign in</button></div>
     </form>
-    <p class="msg bad hidden" id="login-err"></p>
+    <p class="msg bad hidden" id="login-err" role="alert"></p>
+    <p class="muted"><strong>Forgot your password?</strong> You can set a new one from your payment server's Console (at your hosting company, not your WooCommerce site). It takes about 2 minutes and the guide walks you through it. <a id="forgot-link" target="_blank" rel="noopener noreferrer">Show me how</a></p>
   </div>
 </section>
 
 <section id="v-home" class="hidden">
+  <div class="card cheer hidden" id="cheer" aria-live="polite"></div>
   <div class="card hidden" id="paused-card"></div>
   <div class="card hidden" id="twofa-prompt"></div>
   <div class="card hidden" id="phone-home"></div>
   <div class="card hidden" id="recon"></div>
   <div class="card hidden" id="update"></div>
+  <div class="card hidden" id="test-prompt"></div>
+  <div class="card balance hidden" id="balance" aria-live="polite"></div>
   <h2>Is everything OK?</h2>
   <div class="card" id="health"></div>
   <h2>Needs attention</h2>
@@ -91,12 +54,17 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
   <h2>Routine upkeep</h2>
   <p class="muted">Coins are renewed shortly before they expire so they never become hard to spend. No action needed.</p>
   <div class="card" id="upkeep"></div>
+  <div class="btns btns-gap"><button id="tcsv-go" type="button">Download transfers and upkeep (CSV)</button></div>
+  <p class="muted">Every transfer and upkeep step, oldest first, for your spreadsheet.</p>
+  <p class="msg hidden" id="tcsv-msg"></p>
 </section>
 
 <section id="v-orders" class="hidden">
   <h2>Try a payment</h2>
   <div class="card">
-    <p class="muted">Makes a payment request so you can see the checkout page. Pay it by scanning its QR code (or copying the payment details) with a wallet that can pay Lightning or Ark. Use the same kind of coins as this server: play-money coins on a test server. It shows up below once paid.</p>
+    <p class="muted">Make a payment request to see your checkout page the way customers do.</p>
+    <details class="more"><summary>How this works</summary><p class="muted">It opens on Lightning: scan its QR code with any Lightning wallet. Use the same kind of coins as this server: play-money coins on a test server, real coins on a real-money one. It shows up below once paid.</p></details>
+    <p class="muted" id="tp-real">On a real-money server this is a real payment. The money lands on your server like any other sale and is paid out to your own wallet later in the usual way. You also need a few extra sats in your wallet for the Lightning network fee. If it has not turned Paid within about 2 minutes, wait a little and check again. Do not pay it a second time.</p>
     <label for="tp-sats">Amount in sats (a sat is one hundred-millionth of a bitcoin; 1000 is a tiny test amount)</label><input type="text" id="tp-sats" inputmode="numeric" value="1000">
     <div class="muted" id="tp-usd"></div>
     <div class="btns"><button class="primary" id="tp-go" type="button">Create a test payment request</button></div>
@@ -105,12 +73,66 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
   </div>
   <h2>Recent payments</h2>
   <div class="card" id="orders"></div>
+  <div class="btns btns-gap"><button id="csv-go" type="button">Download all payments (CSV)</button></div>
+  <p class="muted">Every payment, oldest first, for Excel, Numbers or Google Sheets.</p>
+  <p class="msg hidden" id="csv-msg"></p>
+  <details class="fold" id="fold-acct"><summary><span class="fx"><span class="ft">Files for your bookkeeping</span><span class="fs">QuickBooks, Xero and a monthly statement, with each payment's value in your currency.</span></span></summary>
+    <div class="card">
+      <label for="acct-cur">Currency</label>
+      <select id="acct-cur"></select>
+      <label for="acct-dates">Date style</label>
+      <select id="acct-dates"><option value="us">11/28/2026 (US)</option><option value="intl">28/11/2026</option><option value="iso">2026-11-28</option></select>
+      <label for="acct-from">From (optional)</label>
+      <input id="acct-from" type="date">
+      <label for="acct-to">To (optional)</label>
+      <input id="acct-to" type="date">
+      <div class="btns btns-gap">
+        <button id="acct-qb" type="button">QuickBooks file</button>
+        <button id="acct-xero" type="button">Xero file</button>
+        <button id="acct-month" type="button">Monthly statement</button>
+      </div>
+      <p class="muted" id="acct-note">Each payment's value is the price it was made at. In QuickBooks or Xero, import the file into a bank account you keep for bitcoin payments.</p>
+      <p class="msg hidden" id="acct-msg"></p>
+    </div>
+  </details>
+</section>
+
+<section id="v-inv" class="hidden">
+  <h2>Invoices <span class="testtag">In testing</span></h2>
+  <p class="muted">Make an invoice for a customer who is not using your shop, then send it yourself by email or chat. This is new: try it with small amounts first.</p>
+  <div class="card" id="inv-new">
+    <label for="inv-amt">Amount</label>
+    <div class="amtrow"><input type="text" id="inv-amt" inputmode="decimal" autocomplete="off"><select id="inv-unit" aria-label="Amount in"><option value="sats">sats</option></select></div>
+    <div class="muted" id="inv-amt-hint"></div>
+    <label for="inv-note">What it is for (optional, your customer sees it)</label><input type="text" id="inv-note" maxlength="200" autocomplete="off">
+    <details class="more" id="inv-more"><summary>Invoice number and customer</summary>
+    <label for="inv-num">Invoice number</label><input type="text" id="inv-num" maxlength="40" autocomplete="off">
+    <div class="muted">Filled in with the next number. You can type your own instead (for example INV-0015). Each number can only be used once.</div>
+    <label for="inv-cust">Customer name (optional, only you see it)</label><input type="text" id="inv-cust" maxlength="100" list="inv-names" autocomplete="off"><datalist id="inv-names"></datalist>
+    </details>
+    <div class="limits" id="inv-limits"><strong>How long your customer has to pay</strong>
+      <span><b>24 hours</b>, with Lightning or Ark. The exact end time is written on the invoice.</span>
+      <span>Some Ark servers make Lightning invoices that run out sooner. If that happens, you can make a fresh one here.</span>
+      <span>Paid too late? The money still reaches your wallet and shows under Alerts, so nothing is lost.</span></div>
+    <div class="btns"><button class="primary" id="inv-go" type="button">Make the invoice</button></div>
+    <p class="msg hidden" id="inv-msg"></p>
+  </div>
+  <div class="card hidden" id="inv-out" aria-live="polite"></div>
+  <h2>Your invoices</h2>
+  <label for="inv-q">Search by number or customer name</label><input type="text" id="inv-q" autocomplete="off">
+  <div class="card" id="inv-list"></div>
+  <div class="btns btns-gap"><button id="icsv-go" type="button">Download all invoices (CSV)</button></div>
+  <p class="muted">Every invoice made here, oldest first, for your spreadsheet.</p>
+  <p class="msg hidden" id="icsv-msg"></p>
 </section>
 
 <section id="v-alerts" class="hidden">
   <h2>Payments that need you</h2>
-  <p class="muted">Money that arrived but could not be matched to an open order (for example it came in after the order expired). Check your wallet, decide whether to fulfil or refund, then mark it handled.</p>
+  <p class="muted">Money that arrived but could not be matched to an open order (for example a part payment that came in after the order expired, a second payment on an order already paid, or a payment more than 3 hours late). Check your wallet, decide whether to fulfil or refund, then mark it handled.</p>
   <div id="unmatched"></div>
+  <h2>Phone alerts</h2>
+  <p class="muted">Sends a short message to your phone if something needs you.</p>
+  <div class="card" id="phone-set"></div>
 </section>
 
 <section id="v-hooks" class="hidden">
@@ -132,6 +154,7 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
       <p class="muted">If your shop's website were ever hacked, this key is what an attacker would get. You can limit the key to your shop's server address so it is useless anywhere else. Ask your hosting company for your shop's outgoing IP address. Shared hosts sometimes change it, which would stop checkout until you update it here.</p>
       <label for="kl-addr">Your shop's address (for example 203.0.113.7; leave empty for no limit)</label>
       <input type="text" id="kl-addr" autocomplete="off" spellcheck="false">
+      <div class="needcode hidden"><label for="kl-code">Code from your authenticator app</label><input type="text" id="kl-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
       <div class="btns"><button id="kl-save" type="button">Save</button></div>
       <p class="msg hidden" id="kl-msg"></p>
       <p class="muted hidden" id="kl-blocked"></p>
@@ -157,17 +180,142 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
     <p class="msg hidden" id="test-msg"></p>
   </div>
   <h2>Shop notification log</h2>
+  <p class="msg hidden" id="deliveries-msg" role="status"></p>
   <div class="card" id="deliveries"></div>
 </section>
 
 <section id="v-set" class="hidden">
-  <h2>Pause new payments</h2>
+  <h2>Settings</h2>
+  <h3 class="sgroup">Your money</h3>
+  <details class="fold" id="fold-payout"><summary><span class="fx"><span class="ft">Where your money goes</span><span class="fs">Sets the address your payments are sent to and how much stays on this server.</span></span></summary>
+  <div class="card">
+    <p class="muted">The small till wallet on this server is emptied to this address, which should belong to a wallet <strong>you</strong> control. Changing it takes effect after a safety delay and needs your admin password, so a stolen login cannot redirect your money quickly.</p>
+    <div class="po-current" id="po-current">
+      <div class="po-label">Your money goes to <span class="st hidden" id="po-kind-pill"></span></div>
+      <div id="po-now" class="po-addr-now">Loading…</div>
+    </div>
+    <div id="po-pending" class="msg hidden"></div>
+    <div class="btns hidden" id="po-cancel-box"><button id="po-cancel" type="button">Cancel the pending change</button></div>
+    <div id="po-form">
+      <h3 class="po-step"><span class="po-n">1</span>Pick the kind of wallet</h3>
+      <div class="po-kinds" id="po-kinds" role="radiogroup" aria-label="Kind of payout wallet"></div>
+      <h3 class="po-step"><span class="po-n">2</span>Paste the address</h3>
+      <label for="po-addr" id="po-addr-label">New payout address</label><input type="text" id="po-addr" autocomplete="off" spellcheck="false">
+      <div class="muted" id="po-hint"></div>
+      <p class="msg hidden" id="po-switched" role="status"></p>
+      <h3 class="po-step"><span class="po-n">3</span>Confirm</h3>
+      <label for="po-pw">Admin password</label><input type="password" id="po-pw" autocomplete="current-password">
+      <div class="needcode hidden"><label for="po-code">Code from your authenticator app</label><input type="text" id="po-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
+      <p class="muted">For your safety the change takes effect after a delay, and you can cancel it until then.</p>
+      <div class="btns"><button class="primary" id="po-go" type="button">Save payout address</button></div>
+    </div>
+    <p class="msg hidden" id="po-msg"></p>
+  </div>
+  </details>
+  <details class="fold hidden" id="fold-when"><summary><span class="fx"><span class="ft">When to send my money</span><span class="fs" id="min-sub">The amount the server waits for before it sends your money on.</span></span></summary>
+  <div class="card">
+    <div id="min-box">
+      <p class="muted" id="min-now"></p>
+      <p class="muted" id="min-why"></p>
+      <label for="min-new">Send once the till holds at least (sats)</label><input type="number" id="min-new" inputmode="numeric" min="1500" step="1" autocomplete="off">
+      <div class="muted" id="min-usd"></div>
+      <label for="min-pw">Admin password</label><input type="password" id="min-pw" autocomplete="current-password">
+      <div class="needcode hidden"><label for="min-code">Code from your authenticator app</label><input type="text" id="min-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
+      <div class="btns"><button id="min-go" type="button">Save amount</button><button id="min-reset" type="button" class="hidden">Go back to the default</button></div>
+      <p class="msg hidden" id="min-msg"></p>
+    </div>
+    <div id="sweep-box" class="hidden">
+      <p class="muted">Don't want to wait? You can move everything in the till to your payout address right now. This ignores the minimum and fee limit above (and any money kept for the emergency withdrawal), and on-chain withdrawals then pay whatever the network fee is today. A very small amount (under <span id="sweep-small">1,300</span> sats) can end up as a small coin that is hard to spend later, so it is usually better to wait for more to build up.</p>
+      <div class="btns"><button id="sweep-go" type="button">Move my money to my payout address now</button></div>
+      <p class="msg hidden" id="sweep-msg"></p>
+    </div>
+  </div>
+  </details>
+  <details class="fold" id="fold-inv"><summary><span class="fx"><span class="ft">Invoices (in testing)</span><span class="fs">Make invoices for customers outside your shop and send them yourself.</span></span></summary>
+  <div class="card" id="inv-set"></div>
+  </details>
+  <details class="fold" id="fold-od"><summary><span class="fx"><span class="ft">Use your own address (in testing)</span><span class="fs">Move from the free sslip.io address to your own domain, like pay.myshop.com.</span></span></summary>
+  <div class="card" id="od-set"><p class="muted">Loading…</p></div>
+  </details>
+  <details class="fold" id="ex-box"><summary><span class="fx"><span class="ft bad">Emergency: withdraw without the Ark server</span><span class="fs">A last resort for taking your money out yourself if the Ark server is gone or refuses to help.</span></span></summary>
+    <div class="card">
+      <div class="warnbox"><strong>For emergencies only.</strong> You always hold the keys to this money, so this lets you take it out on your own even if the Ark server is gone or refuses to help. On real money it is new: it has only been tried in small tests so far, so keep only amounts you can afford to lose on this server. This is for emergencies only. It takes several Bitcoin transactions, each paying network fees, and at least a day. Fees can be high, and on small amounts they can be more than the money itself. If the Ark server is working, use <strong>Move my money now</strong> instead: it is cheaper and faster.</div>
+      <p class="muted" id="ex-loading">Checking your wallet… the rest of this section appears in a moment.</p>
+      <div id="ex-off-box" class="hidden">
+        <h3>The emergency withdrawal is turned off</h3>
+        <p class="muted">It is your choice, and it is off until you turn it on. Turning it on makes the server keep at least <span id="exo-floor">5,000</span> sats of regular Bitcoin on it, to pay the network fees of a withdrawal. That money is never sent out. Your Ark money keeps going to your payout address as usual, and an emergency withdrawal always takes out everything that is on the server.</p>
+        <p class="muted">You can turn this off again at any time.</p>
+        <p class="msg muted" id="exo-twostep">To turn it on you need two-step sign-in (above): it asks for your password and a code from your authenticator app.</p>
+        <label for="exo-pw">Admin password</label><input type="password" id="exo-pw" autocomplete="current-password">
+        <label for="exo-code">Code from your authenticator app</label><input type="text" id="exo-code" inputmode="numeric" autocomplete="off" placeholder="6 digits">
+        <div class="btns"><button id="exo-on" type="button">Turn on the emergency withdrawal</button></div>
+      </div>
+      <div id="ex-on-box" class="hidden">
+        <p class="msg ok" id="exo-state">Turned on.</p>
+        <p class="msg" id="ex-next"></p>
+      </div>
+      <p class="msg hidden" id="exo-msg"></p>
+      <div class="exsec hidden" id="ex-facts-box"><h3>Where things stand</h3><div id="ex-facts"></div>
+      <p class="msg hidden" id="ex-refusal"></p></div>
+      <div id="ex-deposit" class="exsec hidden">
+        <h3 id="ex-fund-title">Step 1: put the fee money on the server</h3>
+        <div id="ex-fee-rows"></div>
+        <p class="msg" id="ex-fee-verdict"></p>
+        <p class="muted" id="ex-deposit-need"></p>
+        <div id="ex-addr-box" class="hidden">
+          <p><strong>Send it to this address on the server.</strong> It is a regular Bitcoin (on-chain) address, not an Ark address. Any wallet or exchange can send to it.</p>
+          <div class="secret" id="ex-addr">Getting the address…</div>
+          <div class="btns"><button class="small" type="button" data-copy="ex-addr">Copy</button><button class="small hidden" type="button" id="ex-get-addr">Try again</button></div>
+          <div class="qrbox" id="ex-qr"></div>
+        </div>
+      </div>
+      <div id="ex-running" class="exsec hidden">
+        <h3>In progress</h3>
+        <div id="ex-list"></div>
+        <p class="muted">Leave the server on. Download a fresh backup now (above): the backup carries this withdrawal, the 12 words do not.</p>
+        <div class="btns"><button id="ex-claim" type="button" class="hidden">Send to my address</button><button id="ex-stop" type="button">Stop</button></div>
+      </div>
+      <details class="fold hidden" id="ex-left-box"><summary><span class="fx"><span class="ft">Take back extra fee money</span><span class="fs" id="ex-left-sub">Sends fee money above the 5,000-sat floor to your own address.</span></span></summary>
+        <p class="muted" id="ex-left-note">This takes back all of the fee money on the server (the regular Bitcoin set aside for fees), sending it to the address you type here.</p>
+        <label for="exl-dest">A Bitcoin address (on-chain) in a wallet outside this server, where the money goes</label><input type="text" id="exl-dest" autocomplete="off" spellcheck="false">
+        <label for="exl-pw">Admin password</label><input type="password" id="exl-pw" autocomplete="current-password">
+        <label for="exl-code">Code from your authenticator app</label><input type="text" id="exl-code" inputmode="numeric" autocomplete="off" placeholder="6 digits">
+        <div class="btns"><button id="ex-left" type="button">Send leftover to my address</button></div>
+        <p class="msg hidden" id="exl-msg"></p>
+      </details>
+      <details class="fold hidden" id="ex-start-fold"><summary><span class="fx"><span class="ft bad" id="ex-start-title">Start an emergency withdrawal</span><span class="fs" id="ex-start-sub">Last resort. Takes everything out and needs a day or more.</span></span></summary>
+        <p class="muted" id="ex-start-note">An emergency withdrawal always takes out everything on the server, to the address you type here.</p>
+        <p class="msg warn hidden" id="ex-start-why"></p>
+      <div id="ex-auth" class="hidden">
+        <label for="ex-dest">A Bitcoin address (on-chain) in a wallet outside this server, where the money goes</label><input type="text" id="ex-dest" autocomplete="off" spellcheck="false">
+        <p class="msg muted" id="ex-dest-note">A regular Bitcoin (on-chain) address, not an Ark address, from a wallet you hold outside this server (a hardware wallet or your own wallet app). The money is sent straight there at the end, so it never needs to come back through this server.</p>
+        <label for="ex-pw">Admin password</label><input type="password" id="ex-pw" autocomplete="current-password">
+        <label for="ex-code">Code from your authenticator app</label><input type="text" id="ex-code" inputmode="numeric" autocomplete="off" placeholder="6 digits">
+      </div>
+      <div id="ex-start-box" class="hidden">
+        <h3>Step 2: start</h3>
+        <div id="ex-checks" aria-live="polite"></div>
+        <label><input type="checkbox" id="ex-ok"> I understand this is for emergencies, costs network fees and takes at least a day</label>
+        <div class="btns"><button id="ex-start" type="button" disabled>Start the emergency withdrawal</button></div>
+      </div>
+        <p class="msg hidden" id="ex-msg"></p>
+      </details>
+      <details class="fold hidden" id="ex-off-fold"><summary><span class="fx"><span class="ft">Turn the emergency withdrawal off</span><span class="fs">Goes back to the default and lets you take the fee money back.</span></span></summary>
+        <p class="muted">Turning it off sends everything on to your payout address as usual and lets you take the fee money back. It cannot be turned off while a withdrawal is running.</p>
+        <label for="exoff-pw">Admin password</label><input type="password" id="exoff-pw" autocomplete="current-password">
+        <div class="needcode hidden"><label for="exoff-code">Code from your authenticator app</label><input type="text" id="exoff-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
+        <div class="btns"><button id="exo-off-go" type="button">Turn off the emergency withdrawal</button></div>
+      </details>
+    </div>
+  </details>
+  <h3 class="sgroup">Safety</h3>
+  <details class="fold" id="fold-pause"><summary><span class="fx"><span class="ft">Pause new payments</span><span class="fs">Stops customers from starting new Bitcoin payments if you think something is wrong.</span></span></summary>
   <div class="card" id="pause-card"></div>
-  <h2>Two-step sign-in (2FA)</h2>
+  </details>
+  <details class="fold" id="fold-2fa"><summary><span class="fx"><span class="ft">Two-step sign-in (2FA)</span><span class="fs">Adds a 6-digit code from an app on your phone to your admin password.</span></span></summary>
   <div class="card" id="twofa-card"></div>
-  <h2>Phone alerts</h2>
-  <div class="card" id="phone-set"></div>
-  <h2>Change admin password</h2>
+  </details>
+  <details class="fold" id="fold-password"><summary><span class="fx"><span class="ft">Change admin password</span><span class="fs">Change the password you use to sign in here.</span></span></summary>
   <div class="card">
     <label for="pw-cur">Current password</label><input type="password" id="pw-cur" autocomplete="current-password">
     <label for="pw-new">New password (16+ characters)</label><input type="password" id="pw-new" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false">
@@ -176,36 +324,12 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
     <div class="btns"><button id="pw-save" type="button">Change password</button></div>
     <p class="msg hidden" id="pw-msg"></p>
   </div>
-  <h2>Where your money goes</h2>
-  <div class="card">
-    <p class="muted">The small till wallet on this server is emptied to this address, which should belong to a wallet <strong>you</strong> control. Changing it takes effect after a safety delay and needs your admin password, so a stolen login cannot redirect your money quickly.</p>
-    <div id="po-now" class="muted">Loading…</div>
-    <div id="po-pending" class="msg hidden"></div>
-    <div class="btns hidden" id="po-cancel-box"><button id="po-cancel" type="button">Cancel the pending change</button></div>
-    <div id="po-form">
-      <div class="muted" id="po-kinds"></div>
-      <label for="po-addr">New payout address</label><input type="text" id="po-addr" autocomplete="off" spellcheck="false">
-      <label for="po-pw">Admin password</label><input type="password" id="po-pw" autocomplete="current-password">
-      <div class="needcode hidden"><label for="po-code">Code from your authenticator app</label><input type="text" id="po-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
-      <div class="btns"><button id="po-go" type="button">Save payout address</button></div>
-    </div>
-    <div id="cap-box" class="hidden">
-      <h3>How much to keep on this server</h3>
-      <p class="muted" id="cap-now"></p>
-      <label for="cap-new">New amount to keep (sats)</label><input type="number" id="cap-new" inputmode="numeric" min="1" step="1" autocomplete="off">
-      <label for="cap-pw">Admin password</label><input type="password" id="cap-pw" autocomplete="current-password">
-      <div class="needcode hidden"><label for="cap-code">Code from your authenticator app</label><input type="text" id="cap-code" inputmode="numeric" autocomplete="off" placeholder="6 digits"></div>
-      <div class="btns"><button id="cap-go" type="button">Save amount</button><button id="cap-reset" type="button" class="hidden">Go back to the default</button></div>
-      <p class="msg hidden" id="cap-msg"></p>
-    </div>
-    <div id="sweep-box" class="hidden">
-      <p class="muted">Don't want to wait? You can move everything in the till to your payout address right now. This ignores the amount and fee limits above, and on-chain withdrawals then pay whatever the network fee is today.</p>
-      <div class="btns"><button id="sweep-go" type="button">Move my money to my payout address now</button></div>
-      <p class="msg hidden" id="sweep-msg"></p>
-    </div>
-    <p class="msg hidden" id="po-msg"></p>
-  </div>
-  <h2>Download a backup</h2>
+  </details>
+  <details class="fold" id="fold-audit"><summary><span class="fx"><span class="ft">Security activity</span><span class="fs">A log of sign-ins and changes to your settings.</span></span></summary>
+  <div class="card" id="audit"></div>
+  </details>
+  <h3 class="sgroup">Backups</h3>
+  <details class="fold" id="fold-backup"><summary><span class="fx"><span class="ft">Download a backup</span><span class="fs">Saves an encrypted copy of your orders, settings and wallet files.</span></span></summary>
   <div class="card">
     <p class="muted">An encrypted copy of your order history and settings (and your wallet files when this server runs the wallet itself). It is locked with your admin password, so there is nothing new to remember. Your 12 recovery words are still the real backup of your money.</p>
     <label for="bk-admin">Admin password</label><input type="password" id="bk-admin" autocomplete="current-password">
@@ -213,7 +337,8 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
     <div class="btns"><button id="bk-go" type="button">Download encrypted backup</button></div>
     <p class="msg hidden" id="bk-msg"></p>
   </div>
-  <h2>Check a backup</h2>
+  </details>
+  <details class="fold" id="fold-check"><summary><span class="fx"><span class="ft">Check a backup</span><span class="fs">Tests that a backup file you saved opens, without changing anything.</span></span></summary>
   <div class="card">
     <p class="muted">Pick a backup file you saved and type its password (the admin password you had when you downloaded it). This only opens the file to show that it works and what it holds. Nothing is changed, and the file is not kept.</p>
     <label for="ck-file">Backup file</label><input type="file" id="ck-file">
@@ -221,8 +346,16 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
     <div class="btns"><button id="ck-go" type="button">Check this backup</button></div>
     <p class="msg hidden" id="ck-msg"></p>
   </div>
-  <h2>Security activity</h2>
-  <div class="card" id="audit"></div>
+  </details>
+  <details class="fold" id="fold-doctor"><summary><span class="fx"><span class="ft">Get help: a report for whoever helps you</span><span class="fs">A plain-text picture of this server to paste into an AI assistant or send to a helper.</span></span></summary>
+  <div class="card">
+    <p class="muted">It shows versions, checks, counts, amounts in sats and settings. It leaves out passwords, keys, recovery words, addresses and your server's name. Nothing is sent anywhere: you copy it yourself. Read it before you share it.</p>
+    <div class="btns"><button id="doc-go" type="button">Make the report</button></div>
+    <textarea id="doc-text" class="hidden" readonly rows="14" spellcheck="false" aria-label="Doctor report"></textarea>
+    <div class="btns hidden" id="doc-btns"><button id="doc-copy" type="button">Copy</button><button id="doc-save" type="button">Download (.txt)</button></div>
+    <p class="msg hidden" id="doc-msg"></p>
+  </div>
+  </details>
 </section>
 </main>
 
@@ -231,712 +364,11 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--acc
   <button data-v="orders" type="button">Payments</button>
   <button data-v="alerts" type="button">Alerts<span class="badge hidden" id="alert-badge"></span></button>
   <button data-v="hooks" type="button">Connect</button>
+  <button data-v="inv" type="button" id="tab-inv" class="hidden">Invoices</button>
   <button data-v="set" type="button">Settings</button>
 </nav>
 
 <script src="/assets/qr.js"></script>
-<script>
-function pwHelper(inputId, btnId, countId) {
-  var pw = document.getElementById(inputId), b = document.getElementById(btnId), c = document.getElementById(countId);
-  function upd() {
-    var n = pw.value.length;
-    c.textContent = n >= 16 ? n + " characters. Long enough." : n + " of 16 characters";
-  }
-  pw.addEventListener("input", upd);
-  b.addEventListener("click", function () {
-    var show = pw.type === "password";
-    pw.type = show ? "text" : "password";
-    b.textContent = show ? "Hide" : "Show";
-  });
-  upd();
-}
-pwHelper("pw-new", "pw-new-show", "pw-new-count");
-(function () {
-"use strict";
-var csrf = "";
-var twofaOn = false, twofaDeclined = false, paused = false;
-var $ = function (id) { return document.getElementById(id); };
-var views = ["login", "home", "orders", "alerts", "hooks", "set"];
-
-function el(tag, text, cls) { var e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
-function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
-function row(a, b, cls) { var r = el("div", "", "row"); r.appendChild(el("span", a)); r.appendChild(el("span", b, cls || "")); return r; }
-function say(id, text, bad) { var m = $(id); m.textContent = text; m.className = "msg " + (bad ? "bad" : "ok"); }
-function when(s) { if (!s) return ""; var d = new Date(s); return isNaN(d) ? s : d.toLocaleString(); }
-
-function api(method, path, body) {
-  var h = { "accept": "application/json" };
-  if (body !== undefined) h["content-type"] = "application/json";
-  if (method !== "GET") h["x-ebp-csrf"] = csrf;
-  return fetch(path, { method: method, headers: h, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body) })
-    .catch(function () { throw new Error("Can't reach your server right now. Check your internet connection and that the server is running, then try again."); })
-    .then(function (r) {
-      return r.text().then(function (t) {
-        var j = null; try { j = t ? JSON.parse(t) : null; } catch (e) {}
-        if (r.status === 401 && path !== "/admin/login") { signedOut(); throw new Error("Please sign in again."); }
-        if (!r.ok) throw new Error((j && ((j.error && j.error.message) || j.message)) || (r.status === 429 ? "Too many tries. Wait a minute, then try again." : r.status >= 500 ? "The server had a problem. Try again in a minute; if it keeps happening, see Known issues in the docs." : "The server did not accept that (error " + r.status + ")."));
-        return j;
-      });
-    });
-}
-
-function show(name) {
-  views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
-  var tabs = document.querySelectorAll("#tabs button");
-  for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
-  if (name === "home") loadHome();
-  if (name === "orders") loadOrders();
-  if (name === "alerts") loadAlerts();
-  if (name === "hooks") { loadDeliveries(); loadKeylock(); }
-  if (name === "set") { loadAudit(); loadPayout(); }
-  if (name === "home" || name === "set") { loadPhone(); loadTwofa(); }
-  if (name === "home") loadRecon();
-}
-function signedOut() { csrf = ""; twofaOn = false; twofaDeclined = false; paused = false; $("code-box").classList.add("hidden"); $("code").value = ""; $("tabs").classList.add("hidden"); $("logout").classList.add("hidden"); show("login"); }
-function signedIn(token) { csrf = token; $("tabs").classList.remove("hidden"); $("logout").classList.remove("hidden"); $("base").textContent = location.origin; show("home"); }
-
-function boot() {
-  fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
-    if (s.authenticated) { twofaOn = !!s.twofa; twofaDeclined = !!s.twofa_declined; paused = !!s.paused; return signedIn(s.csrf); }
-    $("nopw").classList.toggle("hidden", !!s.password_set);
-    show("login");
-  }).catch(function () { show("login"); });
-}
-
-$("login-form").addEventListener("submit", function (e) {
-  e.preventDefault();
-  $("login-err").classList.add("hidden");
-  $("login-btn").disabled = true;
-  var body = { password: $("pw").value };
-  if (!$("code-box").classList.contains("hidden")) body.code = $("code").value;
-  api("POST", "/admin/login", body).then(function (r) {
-    if (r.code_required) { $("code-box").classList.remove("hidden"); $("code").focus(); return; }
-    $("pw").value = ""; $("code").value = ""; $("code-box").classList.add("hidden"); signedIn(r.csrf);
-  })
-    .catch(function (e) {
-      var m = $("login-err");
-      m.textContent = /code/i.test(e.message) ? e.message : "That password didn't work.";
-      m.classList.remove("hidden");
-    })
-    .then(function () { $("login-btn").disabled = false; });
-});
-$("logout").addEventListener("click", function () { api("POST", "/admin/logout", {}).then(signedOut).catch(signedOut); });
-document.querySelectorAll("#tabs button").forEach(function (b) { b.addEventListener("click", function () { show(b.getAttribute("data-v")); }); });
-document.addEventListener("click", function (e) {
-  var id = e.target && e.target.getAttribute && e.target.getAttribute("data-copy");
-  if (id && navigator.clipboard) navigator.clipboard.writeText($(id).textContent).then(function () { e.target.textContent = "Copied"; });
-});
-
-function loadVersion() {
-  api("GET", "/api/v1/admin/version").then(function (v) {
-    var u = $("update"); clear(u);
-    var h = $("health");
-    h.appendChild(row("Version", v.current));
-    if (!v.update_available || !v.latest) { u.classList.add("hidden"); return; }
-    u.classList.remove("hidden");
-    u.appendChild(el("strong", (v.latest.security ? "Security update available: " : "Update available: ") + "version " + v.latest.version, v.latest.security ? "bad" : ""));
-    u.appendChild(el("p", "Your server never updates itself — you choose when. " + (v.open_orders > 0 ? "You have " + v.open_orders + " open order(s); it is best to wait until they finish. " : "No open orders right now, so this is a good moment. ") + "Your data is backed up automatically before an update.", "muted"));
-    if (v.host === "render") {
-      u.appendChild(el("p", "To update: open your Render dashboard, choose this service, then Manual Deploy → Deploy latest commit.", "muted"));
-    } else {
-      u.appendChild(el("p", "To update, run this on your server:", "muted"));
-      u.appendChild(el("div", "git pull && docker compose up -d --build", "secret"));
-    }
-    if (/^https:\/\/github\.com\//.test(v.latest.url)) {
-      var a = el("a", "What changed in this version"); a.href = v.latest.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-      u.appendChild(a);
-    }
-  }).catch(function () {});
-}
-
-// ---- Weekly check against your own wallet ----
-// Dollars per bitcoin, from the server (null = unknown or turned off: then only sats are shown).
-var USD = null;
-// "1,000 sats ($0.40)". Same wording rules as the checkout page and the server's messages.
-function fmtSats(n) {
-  n = Number(n);
-  var out = n.toLocaleString("en-US") + " sats";
-  if (!(USD > 0) || !isFinite(n)) return out;
-  var usd = Math.abs(n) / 1e8 * USD;
-  var txt = usd > 0 && usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return out + " (" + (n < 0 ? "-" : "") + txt + ")";
-}
-function loadRecon() {
-  api("POST", "/admin/reconcile/status", {}).then(function (r) {
-    var box = $("recon"); clear(box);
-    if (!r.paid_orders && !r.swept_sats) { box.classList.add("hidden"); return; }
-    box.classList.remove("hidden");
-    // Checked within the last week: fold it away to one line so it does not take
-    // up room on the Home page. It opens out again on a tap, and by itself when due.
-    var host = box;
-    if (r.due) {
-      box.appendChild(el("strong", "Time for your weekly wallet check", "bad"));
-    } else {
-      host = document.createElement("details");
-      host.style.margin = "0";
-      host.appendChild(el("summary", "Weekly wallet check: done" + (r.last_checked_at ? " " + when(r.last_checked_at * 1000) : "") + ". Tap to check again."));
-      box.appendChild(host);
-    }
-    var days = r.days + " days";
-    if (r.swept_sats > 0) {
-      host.appendChild(el("p", "Open your own wallet. Does it show about " + fmtSats(r.swept_sats) + " received from this server in the last " + days + "?"));
-    } else {
-      host.appendChild(el("p", "This server says it has not sent anything on to your wallet in the last " + days + ". Open your own wallet and check that nothing arrived from it either."));
-    }
-    host.appendChild(el("p", "This is the one check that does not depend on this server telling the truth. Payments are sent on in batches, so the amount in your wallet can lag a little behind your orders.", "muted"));
-    host.appendChild(el("p", "For reference: in the last " + days + " this server marked " + r.paid_orders + " order" + (r.paid_orders === 1 ? "" : "s") + " paid (" + fmtSats(r.paid_sats) + ").", "muted"));
-    if (r.last_checked_at) host.appendChild(el("p", "Last checked " + when(r.last_checked_at * 1000) + ".", "muted"));
-    var btns = el("div", "", "btns");
-    var ok = el("button", "I checked: it matches"); ok.type = "button"; ok.className = r.due ? "primary" : "";
-    ok.addEventListener("click", function () { ok.disabled = true; api("POST", "/admin/reconcile/done", {}).then(loadRecon).catch(function () { ok.disabled = false; }); });
-    btns.appendChild(ok);
-    host.appendChild(btns);
-    var d = document.createElement("details");
-    d.appendChild(el("summary", "It doesn't match"));
-    d.appendChild(el("p", "1. In Settings, press \"Pause new payments\". Then in your shop, turn off the Bitcoin payment method (WooCommerce: Settings, Payments, Bitcoin, untick Enable).", "muted"));
-    d.appendChild(el("p", "2. Do not delete anything on the server; it may help work out what happened.", "muted"));
-    d.appendChild(el("p", "3. Turn the server off at your hosting company, then follow \"If something looks wrong\" in the docs (IF_SOMETHING_LOOKS_WRONG.md) before you do anything else. Never type your recovery words anywhere while fixing this.", "muted"));
-    host.appendChild(d);
-  }).catch(function () {});
-}
-
-// ---- Phone alerts (optional, via the free ntfy app) ----
-function phoneBtn(label, fn, plain) {
-  var b = el("button", label); b.type = "button"; if (plain) b.className = "plain";
-  b.addEventListener("click", function () { b.disabled = true; fn(b); });
-  return b;
-}
-function phoneAct(path, body, done) {
-  api("POST", path, body || {}).then(function (r) { done(null, r); }).catch(function (e) { done(e); });
-}
-function renderPhone(box, a, onHome) {
-  clear(box);
-  if (a.state === "undecided") {
-    box.appendChild(el("strong", "Get alerts on your phone?"));
-    box.appendChild(el("p", "If something needs you (the payment wallet is unreachable, a payment can't be matched to an order, a withdrawal fails) we can send a short message to your phone. Messages never contain amounts or addresses. It's free and takes about a minute.", "muted"));
-    var btns = el("div", "", "btns");
-    btns.appendChild(phoneBtn("Set up phone alerts", function () { phoneAct("/admin/alerts/enable", {}, function () { loadPhone(); }); }));
-    btns.appendChild(phoneBtn("No thanks", function () { phoneAct("/admin/alerts/disable", {}, function () { loadPhone(); }); }, true));
-    box.appendChild(btns);
-    return;
-  }
-  if (onHome) return;
-  if (a.state === "off") {
-    box.appendChild(el("p", "Phone alerts are off. You will only see problems when you open this dashboard.", "muted"));
-    var b2 = el("div", "", "btns");
-    b2.appendChild(phoneBtn("Turn phone alerts on", function () { phoneAct("/admin/alerts/enable", {}, function () { loadPhone(); }); }));
-    box.appendChild(b2);
-    return;
-  }
-  var host = a.server.replace(/^https?:\/\//, "");
-  box.appendChild(el("p", "1. On your phone, install the free \"ntfy\" app (App Store or Google Play).", "muted"));
-  box.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly" + (a.server !== a.default_server ? " (and use the server " + host + ")" : "") + ":", "muted"));
-  var t = el("div", a.topic, "secret"); t.id = "phone-topic"; box.appendChild(t);
-  var c = el("button", "Copy"); c.type = "button"; c.setAttribute("data-copy", "phone-topic"); box.appendChild(c);
-  box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts.", "muted"));
-  var link = "ntfy://" + host + "/" + a.topic;
-  var q = el("p", "Or on the same phone, tap: ", "muted");
-  var ln = el("a", "open in ntfy"); ln.href = link; q.appendChild(ln);
-  box.appendChild(q);
-  try {
-    var img = document.createElement("img");
-    img.alt = "QR code for the alerts topic"; img.width = 160; img.height = 160;
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(window.ebpQrSvg(link));
-    box.appendChild(img);
-  } catch (e) {}
-  var msg = el("p", "", "msg hidden"); msg.id = "phone-msg";
-  var row2 = el("div", "", "btns");
-  row2.appendChild(phoneBtn("Send a test alert", function (b) {
-    phoneAct("/admin/alerts/test", {}, function (e) {
-      b.disabled = false; msg.classList.remove("hidden");
-      msg.className = "msg " + (e ? "bad" : "ok");
-      msg.textContent = e ? e.message : "Sent. It should appear on your phone in a few seconds.";
-    });
-  }));
-  row2.appendChild(phoneBtn("Turn phone alerts off", function () { phoneAct("/admin/alerts/disable", {}, function () { loadPhone(); }); }, true));
-  box.appendChild(row2);
-  box.appendChild(msg);
-  var al = document.createElement("label"); al.textContent = "Tell me about payments"; al.setAttribute("for", "phone-activity"); box.appendChild(al);
-  var sel = document.createElement("select"); sel.id = "phone-activity";
-  [["daily", "Once a day (recommended)"], ["each", "Every payment"], ["off", "Not at all"]].forEach(function (o) {
-    var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; if (a.activity === o[0]) op.selected = true; sel.appendChild(op);
-  });
-  sel.addEventListener("change", function () {
-    phoneAct("/admin/alerts/activity", { mode: sel.value }, function (e) {
-      msg.classList.remove("hidden"); msg.className = "msg " + (e ? "bad" : "ok");
-      msg.textContent = e ? e.message : "Saved. These messages only say how many payments arrived, never amounts.";
-    });
-  });
-  box.appendChild(sel);
-  box.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
-  var d = document.createElement("details");
-  d.appendChild(el("summary", "Use my own ntfy server (advanced)"));
-  var inp = document.createElement("input"); inp.type = "text"; inp.id = "phone-server"; inp.placeholder = "https://ntfy.example.com";
-  d.appendChild(inp);
-  var sv = phoneBtn("Save server", function (b) {
-    phoneAct("/admin/alerts/enable", { server: inp.value }, function (e) {
-      b.disabled = false;
-      if (e) { msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else loadPhone();
-    });
-  }, true);
-  d.appendChild(sv);
-  box.appendChild(d);
-}
-function loadPhone() {
-  api("POST", "/admin/alerts/status", {}).then(function (a) {
-    var h = $("phone-home"), s = $("phone-set");
-    renderPhone(h, a, true);
-    h.classList.toggle("hidden", a.state !== "undecided");
-    renderPhone(s, a, false);
-  }).catch(function () {});
-}
-
-var KIND = { sweep: "Transfer to your wallet", sweep_ark: "Transfer to your wallet (Ark)", sweep_onchain: "Transfer to your wallet (on-chain)", sweep_refused: "Transfer blocked: payout address problem", renew: "Routine wallet upkeep", consolidate: "Tidy-up", offboard: "Withdrawal" };
-function loadHome() {
-  api("GET", "/api/v1/admin/status").then(function (s) {
-    var h = $("health"); clear(h);
-    loadVersion();
-    USD = s.usd_per_btc > 0 ? Number(s.usd_per_btc) : null;
-    tpPreview();
-    var w = s.wallet || {};
-    var go = { late: "alerts", webhooks: "hooks" };
-    var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
-    (s.checks || []).forEach(function (k) {
-      var d = el("div", "", "check");
-      d.appendChild(el("div", (sym[k.level] || "") + k.title, k.level));
-      if (k.level !== "ok") d.appendChild(el("div", k.detail, "muted"));
-      if (go[k.id] && k.level !== "ok") { d.style.cursor = "pointer"; d.addEventListener("click", function () { show(go[k.id]); }); }
-      h.appendChild(d);
-    });
-    if (w.offchain_sats !== undefined) {
-      var transit = Number(w.in_transit_sats || 0);
-      h.appendChild(row("Held on your server", fmtSats(Number(w.offchain_sats) + transit)));
-      if (transit > 0) h.appendChild(el("div", fmtSats(transit) + " of this is still arriving or being renewed. It is yours; it just cannot be moved for a few minutes.", "muted"));
-    }
-    var c = s.counters || {}, a = $("attention"); clear(a);
-    var n = 0;
-    function add(label, count, view) { if (count > 0) { n++; var r = row(label, String(count), "bad"); r.style.cursor = "pointer"; r.addEventListener("click", function () { show(view); }); a.appendChild(r); } }
-    add("Payments that need you", c.unmatched_payments_open || 0, "alerts");
-    add("Notifications failing to reach your shop", c.webhooks_failed || 0, "hooks");
-    if (!n) a.appendChild(el("span", "Nothing needs your attention.", "ok"));
-    a.appendChild(row("Open orders", String(c.invoices_pending || 0)));
-    var b = $("alert-badge"); var open = c.unmatched_payments_open || 0; b.textContent = String(open); b.classList.toggle("hidden", !open);
-    var sw = $("sweeps"), up = $("upkeep"); clear(sw); clear(up);
-    var isUpkeep = function (x) { return x.kind === "renew" || x.kind === "consolidate"; };
-    var line = function (x) { return row(when(x.created_at) + " · " + (KIND[x.kind] || x.kind), fmtSats(x.amount_sats) + " · " + x.status); };
-    var all = s.recent_settlements || [];
-    all.filter(function (x) { return !isUpkeep(x); }).slice(0, 5).forEach(function (x) { sw.appendChild(line(x)); });
-    all.filter(isUpkeep).slice(0, 3).forEach(function (x) { up.appendChild(line(x)); });
-    if (!sw.firstChild) sw.appendChild(el("span", "None yet.", "muted"));
-    if (!up.firstChild) up.appendChild(el("span", "None yet.", "muted"));
-  }).catch(function (e) { var h = $("health"); clear(h); h.appendChild(el("span", e.message, "bad")); });
-}
-
-$("tp-go").addEventListener("click", function () {
-  var sats = parseInt($("tp-sats").value, 10);
-  if (!(sats > 0)) { say("tp-msg", "Enter a whole number of sats, like 1000.", true); return; }
-  var b = $("tp-go"); b.disabled = true; $("tp-link-box").classList.add("hidden");
-  api("POST", "/api/v1/invoices", { sats: sats, metadata: { source: "admin test payment" } }).then(function (inv) {
-    $("tp-link").href = inv.checkout_url; $("tp-link-box").classList.remove("hidden");
-    say("tp-msg", "Created. Open the checkout page and pay it from your wallet; it will show up below once paid.");
-    loadOrders();
-  }).catch(function (e) { say("tp-msg", e.message, true); }).then(function () { b.disabled = false; });
-});
-
-// Under the test-payment amount: what it is worth in dollars (only when a price is known).
-function tpPreview() {
-  var n = parseInt($("tp-sats").value, 10);
-  $("tp-usd").textContent = n > 0 && USD > 0 ? "That is " + fmtSats(n) + "." : "";
-}
-$("tp-sats").addEventListener("input", tpPreview);
-
-function loadOrders() {
-  api("GET", "/api/v1/invoices?limit=30").then(function (list) {
-    var o = $("orders"); clear(o);
-    list.forEach(function (i) {
-      var label = (i.fiat_amount ? i.fiat_currency + " " + i.fiat_amount : fmtSats(i.amount_sats));
-      o.appendChild(row(label + " · " + when(i.created_at), i.status, i.status === "paid" || i.status === "overpaid" ? "ok" : ""));
-    });
-    if (!list.length) o.appendChild(el("span", "No payments yet.", "muted"));
-  }).catch(function (e) { $("orders").textContent = e.message; });
-}
-
-function loadAlerts() {
-  api("GET", "/api/v1/unmatched-payments").then(function (list) {
-    var u = $("unmatched"); clear(u);
-    list.forEach(function (p) {
-      var c = el("div", "", "card");
-      c.appendChild(row(fmtSats(p.amount_sats) + " · " + ({ ark: "Ark", onchain: "regular Bitcoin", lightning: "Lightning" }[p.rail] || p.rail), p.resolved_at ? "handled" : "open", p.resolved_at ? "ok" : "bad"));
-      c.appendChild(el("div", "Why: " + String(p.reason).replace(/_/g, " ") + " · " + when(p.detected_at) + (p.order_id ? " · order " + p.order_id : ""), "muted"));
-      if (!p.resolved_at) {
-        var b = el("button", "Mark as handled", "small"); b.type = "button"; b.style.marginTop = "8px";
-        b.addEventListener("click", function () { b.disabled = true; api("POST", "/api/v1/unmatched-payments/" + encodeURIComponent(p.id) + "/resolve", {}).then(loadAlerts).catch(function (e) { b.textContent = e.message; }); });
-        c.appendChild(b);
-      }
-      u.appendChild(c);
-    });
-    if (!list.length) u.appendChild(el("div", "Nothing here — good.", "card muted"));
-  }).catch(function (e) { $("unmatched").textContent = e.message; });
-}
-
-function loadDeliveries() {
-  api("GET", "/api/v1/webhook-deliveries?limit=20").then(function (list) {
-    var d = $("deliveries"); clear(d);
-    list.forEach(function (x) {
-      var r = row(x.event + " · " + when(x.created_at), x.status, x.status === "delivered" ? "ok" : x.status === "failed" ? "bad" : "");
-      if (x.status === "failed" || x.status === "delivered") {
-        var b = el("button", "Resend", "small"); b.type = "button"; b.style.marginLeft = "8px";
-        b.addEventListener("click", function () { b.disabled = true; api("POST", "/api/v1/webhook-deliveries/" + encodeURIComponent(x.id) + "/resend", {}).then(loadDeliveries); });
-        r.appendChild(b);
-      }
-      d.appendChild(r);
-    });
-    if (!list.length) d.appendChild(el("span", "No notifications sent yet.", "muted"));
-  }).catch(function (e) { $("deliveries").textContent = e.message; });
-}
-
-function hook(body, doneMsg) {
-  api("PUT", "/api/v1/stores/webhook", body).then(function (r) {
-    say("hook-msg", doneMsg);
-    var box = $("hook-secret-box");
-    if (r && r.webhook_secret) { $("hook-secret").textContent = r.webhook_secret; box.classList.remove("hidden"); } else box.classList.add("hidden");
-  }).catch(function (e) { say("hook-msg", e.message, true); });
-}
-$("hook-save").addEventListener("click", function () { var u = $("hook-url").value.trim(); if (!u) return say("hook-msg", "Enter your shop's webhook address first.", true); hook({ url: u }, "Saved."); });
-$("hook-rotate").addEventListener("click", function () { var u = $("hook-url").value.trim(); if (!u) return say("hook-msg", "Enter the webhook address first.", true); hook({ url: u, rotate_secret: true }, "New secret made. Update your shop with it."); });
-$("hook-off").addEventListener("click", function () { hook({ url: null }, "Notifications turned off."); });
-
-$("hook-test").addEventListener("click", function () {
-  var btn = $("hook-test"); btn.disabled = true;
-  say("test-msg", "Sending…");
-  api("POST", "/api/v1/stores/webhook/test", {}).then(function () {
-    var tries = 0;
-    (function check() {
-      api("GET", "/api/v1/webhook-deliveries?limit=10").then(function (list) {
-        var t = null;
-        for (var i = 0; i < list.length; i++) if (list[i].event === "webhook.test") { t = list[i]; break; }
-        if (t && t.status === "delivered") { say("test-msg", "Your shop received the test. You're connected."); btn.disabled = false; loadDeliveries(); return; }
-        if (t && t.status === "failed") { say("test-msg", "Your shop did not accept it" + (t.last_error ? " (" + String(t.last_error).slice(0, 120) + ")" : "") + ". Check the address and the signing secret.", true); btn.disabled = false; loadDeliveries(); return; }
-        if (++tries > 15) { say("test-msg", "No answer yet. It keeps retrying; see the delivery log below.", true); btn.disabled = false; loadDeliveries(); return; }
-        if (t && t.attempts > 0 && t.last_error) say("test-msg", "Not there yet, retrying… (" + String(t.last_error).slice(0, 80) + ")", true);
-        setTimeout(check, 2000);
-      }).catch(function (e) { say("test-msg", e.message, true); btn.disabled = false; });
-    })();
-  }).catch(function (e) { say("test-msg", e.message, true); btn.disabled = false; });
-});
-
-$("rotate").addEventListener("click", function () {
-  if (!confirm("Make a new API key? The current key stops working immediately, so your shop will need the new one.")) return;
-  api("POST", "/api/v1/stores/rotate-key", {}).then(function (r) {
-    $("newkey").textContent = r.api_key || ""; $("key-box").classList.remove("hidden"); say("rotate-msg", "Done. Copy the key now — it can't be shown again.");
-  }).catch(function (e) { say("rotate-msg", e.message, true); });
-});
-
-$("pw-save").addEventListener("click", function () {
-  api("POST", "/admin/password", { current: $("pw-cur").value, "new": $("pw-new").value, code: $("pw-code").value }).then(function () {
-    $("pw-cur").value = ""; $("pw-new").value = ""; signedOut();
-  }).catch(function (e) { say("pw-msg", e.message, true); });
-});
-
-$("bk-go").addEventListener("click", function () {
-  var btn = $("bk-go"); btn.disabled = true; say("bk-msg", "Preparing your backup… this can take a few seconds.");
-  var included = false;
-  fetch("/admin/backup", { method: "POST", credentials: "same-origin",
-    headers: { "content-type": "application/json", "x-ebp-csrf": csrf },
-    body: JSON.stringify({ admin_password: $("bk-admin").value, code: $("bk-code").value }) })
-    .then(function (r) {
-      if (!r.ok) return r.text().then(function (t) {
-        var j = null; try { j = JSON.parse(t); } catch (e) {}
-        if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
-        throw new Error((j && j.error && j.error.message) || (j && j.message) || ("Backup failed (" + r.status + ")"));
-      });
-      included = r.headers.get("x-ebp-wallet-included") === "true";
-      var cd = r.headers.get("content-disposition") || "";
-      var m = /filename="([^"]+)"/.exec(cd);
-      return r.blob().then(function (b) { return { blob: b, name: m ? m[1] : "ebp-backup.ebpbackup" }; });
-    })
-    .then(function (f) {
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(f.blob); a.download = f.name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
-      $("bk-admin").value = ""; $("bk-code").value = "";
-      say("bk-msg", "Saved as " + f.name + ". " + (included ? "It includes your wallet files." : "Your wallet runs outside this app, so its files are NOT inside; your recovery words are its backup.") + " Keep it somewhere safe, away from this server.");
-    })
-    .catch(function (e) { say("bk-msg", e.message, true); })
-    .then(function () { btn.disabled = false; });
-});
-
-$("ck-go").addEventListener("click", function () {
-  var f = $("ck-file").files[0], pw = $("ck-pw").value;
-  if (!f) { say("ck-msg", "Choose the backup file first.", true); return; }
-  if (!pw) { say("ck-msg", "Type the password for that backup.", true); return; }
-  var btn = $("ck-go"); btn.disabled = true; say("ck-msg", "Opening the backup\u2026 this can take a few seconds.");
-  var pwBytes = new TextEncoder().encode(pw);
-  var head = new Uint8Array(4); new DataView(head.buffer).setUint32(0, pwBytes.length, false);
-  fetch("/admin/backup/check", { method: "POST", credentials: "same-origin",
-    headers: { "content-type": "application/octet-stream", "x-ebp-csrf": csrf },
-    body: new Blob([head, pwBytes, f]) })
-    .then(function (r) {
-      return r.text().then(function (t) {
-        var j = null; try { j = JSON.parse(t); } catch (e) {}
-        if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
-        if (r.status === 413) throw new Error("That file is too large to be one of this app\u2019s backups.");
-        if (!r.ok) throw new Error((j && j.error && j.error.message) || (j && j.message) || ("Check failed (" + r.status + ")"));
-        return j;
-      });
-    })
-    .then(function (j) {
-      $("ck-pw").value = "";
-      var holds = [j.has_database ? "your order history and settings" : null, j.has_key ? "the key that protects them" : null, j.wallet_included ? "your wallet files" : null].filter(Boolean).join(", ");
-      say("ck-msg", "This backup is good. It opens and holds " + j.file_count + " files: " + holds + "." + (j.wallet_included ? "" : " Your wallet runs outside this app, so its files are not inside; your recovery words are its backup."));
-    })
-    .catch(function (e) { say("ck-msg", e.message, true); })
-    .then(function () { btn.disabled = false; });
-});
-
-$("sweep-go").addEventListener("click", function () {
-  if (!window.confirm("Move everything in the till to your payout address now?")) return;
-  $("sweep-go").disabled = true;
-  api("POST", "/admin/sweep", {}).then(function (r) {
-    say("sweep-msg", r.swept_sats ? "Sent " + fmtSats(r.swept_sats) + " to your payout address. It can take a few minutes to arrive." : (r.note || "Nothing to move right now."));
-  }).catch(function (e) { say("sweep-msg", e.message, true); }).then(function () { $("sweep-go").disabled = false; });
-});
-
-function loadPayout() {
-  api("GET", "/api/v1/payout").then(function (p) {
-    var KINDNAME = { ark: "an Ark address", onchain: "an on-chain Bitcoin address" };
-    $("po-now").textContent = p.address ? "Current address (" + KINDNAME[p.kind] + "): " + p.address + "." : "No payout address yet — money stays in the till until you add one.";
-    var kinds = $("po-kinds"); clear(kinds);
-    [["Ark address (recommended)", "starts with ark1… (tark1… for play money) — instant and almost free, so only a small amount is ever held on this server."],
-     ["On-chain Bitcoin address", "starts with bc1… (tb1… for play money) — the most widely understood option. Withdrawals wait for network fees to be low. Every withdrawal goes to this same address, which is easy to use but lets outsiders link your payouts together (a privacy trade-off)."]].forEach(function (k) {
-      var d = document.createElement("div"); var b = document.createElement("strong"); b.textContent = k[0] + ": "; d.appendChild(b); d.appendChild(document.createTextNode(k[1])); kinds.appendChild(d);
-    });
-    $("sweep-box").classList.toggle("hidden", !p.address);
-    $("cap-box").classList.toggle("hidden", !p.address);
-    if (p.address) {
-      $("cap-now").textContent = "This server keeps up to " + fmtSats(p.cap_sats) + " and sends what is above that on to your payout address once enough has built up" + (p.cap_is_custom ? " (your setting)" : " (the default)") + ". Changing it needs your admin password and takes effect right away; it cannot send money anywhere new.";
-      $("cap-new").placeholder = "number of sats";
-      $("cap-reset").classList.toggle("hidden", !p.cap_is_custom);
-    }
-    var pend = p.pending_address;
-    $("po-pending").classList.toggle("hidden", !pend);
-    $("po-cancel-box").classList.toggle("hidden", !pend);
-    if (pend) { var m = $("po-pending"); m.className = "msg bad"; m.textContent = "A change to " + pend + " takes effect " + when(p.pending_effective_at * 1000) + ". Until then the current address is used."; }
-    $("po-form").classList.toggle("hidden", !!p.set_by_server_config);
-    if (p.set_by_server_config) $("po-now").textContent += " (set in the server's configuration; change it there)";
-  }).catch(function (e) { $("po-now").textContent = e.message; });
-}
-$("po-go").addEventListener("click", function () {
-  var b = $("po-go"); b.disabled = true;
-  api("POST", "/admin/payout", { address: $("po-addr").value, admin_password: $("po-pw").value, code: $("po-code").value }).then(function (r) {
-    $("po-addr").value = ""; $("po-pw").value = ""; $("po-code").value = "";
-    say("po-msg", r.applied_now ? "Saved. Payouts now go to the new address." : "Saved. For safety it takes effect in about " + r.change_delay_hours + " hours; you can cancel until then.");
-    loadPayout();
-  }).catch(function (e) { say("po-msg", e.message, true); }).then(function () { b.disabled = false; });
-});
-function saveCap(value, btn) {
-  btn.disabled = true;
-  api("POST", "/admin/payout/cap", { cap_sats: value, admin_password: $("cap-pw").value, code: $("cap-code").value }).then(function (r) {
-    $("cap-new").value = ""; $("cap-pw").value = ""; $("cap-code").value = "";
-    say("cap-msg", value === null ? "Saved. The server is back to its default amount." : "Saved. The server now keeps up to " + fmtSats(r.cap_sats) + ".");
-    loadPayout();
-  }).catch(function (e) { say("cap-msg", e.message, true); }).then(function () { btn.disabled = false; });
-}
-$("cap-go").addEventListener("click", function () {
-  var raw = $("cap-new").value.trim();
-  var n = Number(raw);
-  if (!raw || !Number.isInteger(n) || n < 1) { say("cap-msg", "Type a whole number of sats, for example 1000.", true); return; }
-  saveCap(n, $("cap-go"));
-});
-$("cap-reset").addEventListener("click", function () { saveCap(null, $("cap-reset")); });
-$("po-cancel").addEventListener("click", function () {
-  api("POST", "/admin/payout/cancel", {}).then(function () { say("po-msg", "Cancelled. Nothing changed."); loadPayout(); }).catch(function (e) { say("po-msg", e.message, true); });
-});
-
-// ---- Pause new payments (added because of the PHP2Shell bugs that can take over a PHP shop; see docs/dev/SHOP_COMPROMISE.md) ----
-function setPaused(p, btn) {
-  if (btn) btn.disabled = true;
-  api("POST", "/admin/pause", { paused: p }).then(function () { paused = p; renderPause(); })
-    .catch(function (e) { say("pause-msg", e.message, true); if (btn) btn.disabled = false; });
-}
-function renderPause() {
-  var box = $("pause-card"), top = $("paused-card"); clear(box); clear(top);
-  top.classList.toggle("hidden", !paused);
-  if (paused) {
-    top.appendChild(el("strong", "New Bitcoin payments are paused", "bad"));
-    top.appendChild(el("p", "Customers can't start a new Bitcoin payment. Payments already started still finish.", "muted"));
-    var tb = el("div", "", "btns"); tb.appendChild(button("Resume payments", function (b) { setPaused(false, b); }, "primary")); top.appendChild(tb);
-    box.appendChild(el("p", "Paused. Customers can't start new Bitcoin payments; ones already started still finish.", "muted"));
-    var rb = el("div", "", "btns"); rb.appendChild(button("Resume payments", function (b) { setPaused(false, b); }, "primary")); box.appendChild(rb);
-  } else {
-    box.appendChild(el("p", "Bitcoin payments are on. If you think your shop was hacked, or something looks wrong, pause here first: customers can't start a new Bitcoin payment (ones already started still finish). You can resume any time.", "muted"));
-    var pb = el("div", "", "btns"); pb.appendChild(button("Pause new payments", function (b) { setPaused(true, b); })); box.appendChild(pb);
-  }
-  var m = el("p", "", "msg hidden"); m.id = "pause-msg"; box.appendChild(m);
-}
-
-// ---- Limit the shop's key to the shop's address ----
-function loadKeylock() {
-  api("POST", "/admin/keylock/status", {}).then(showKeylock).catch(function () {});
-}
-function showKeylock(r) {
-  if (document.activeElement !== $("kl-addr")) $("kl-addr").value = (r.addresses || []).join(", ");
-  var b = $("kl-blocked");
-  if (r.last_blocked_address) { b.textContent = "A request with your shop key from " + r.last_blocked_address + " (" + when(r.last_blocked_at * 1000) + ") was refused. If that is your shop, add this address."; b.classList.remove("hidden"); }
-  else b.classList.add("hidden");
-}
-$("kl-save").addEventListener("click", function () {
-  var btn = $("kl-save"); btn.disabled = true;
-  api("POST", "/admin/keylock/save", { addresses: $("kl-addr").value }).then(function (r) {
-    showKeylock(r);
-    say("kl-msg", (r.addresses || []).length ? "Saved. Only these addresses can use your shop's key. Test your shop checkout now." : "Saved. No limit: the key works from anywhere.");
-  }).catch(function (e) { say("kl-msg", e.message, true); }).then(function () { btn.disabled = false; });
-});
-
-// ---- Two-step sign-in ----
-function applyTwofa(on, declined) {
-  twofaOn = on; twofaDeclined = declined;
-  var f = document.querySelectorAll(".needcode");
-  for (var i = 0; i < f.length; i++) f[i].classList.toggle("hidden", !on);
-}
-function loadTwofa() {
-  fetch("/admin/session", { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
-    applyTwofa(!!s.twofa, !!s.twofa_declined);
-    paused = !!s.paused; renderPause();
-    renderPrompt();
-    if (!twofaBusy) renderTwofaCard();
-  }).catch(function () {});
-}
-var twofaBusy = false;
-function field(id, label, type, ph) {
-  var w = el("div");
-  var l = el("label", label); l.setAttribute("for", id); w.appendChild(l);
-  var i = document.createElement("input"); i.id = id; i.type = type || "text"; i.autocomplete = "off"; i.spellcheck = false;
-  if (type === "tel") { i.inputMode = "numeric"; i.autocomplete = "one-time-code"; }
-  if (ph) i.placeholder = ph;
-  w.appendChild(i); return w;
-}
-function button(text, fn, cls) { var b = el("button", text); b.type = "button"; if (cls) b.className = cls; b.addEventListener("click", function () { fn(b); }); return b; }
-var LESS_SECURE = "Password only is less secure: anyone who learns your password can sign in and change where your money goes. You can turn on two-step sign-in any time in Settings.";
-
-function renderPrompt() {
-  var box = $("twofa-prompt"); clear(box);
-  if (twofaOn || twofaDeclined || !csrf) { box.classList.add("hidden"); return; }
-  box.classList.remove("hidden");
-  box.appendChild(el("strong", "Add a second lock to your account"));
-  box.appendChild(el("p", "Right now only your password protects this page. With two-step sign-in you also type a 6-digit code from an app on your phone, so someone who finds out your password still can't get in or change where your money goes. It takes about two minutes.", "muted"));
-  var btns = el("div", "", "btns");
-  btns.appendChild(button("Turn on (recommended)", function () { show("set"); startTwofaForm(); $("twofa-card").scrollIntoView(); }, "primary"));
-  btns.appendChild(button("Skip, use password only", function () {
-    clear(box);
-    box.appendChild(el("strong", "Use password only?"));
-    var w = el("p", LESS_SECURE, "muted warnbox"); box.appendChild(w);
-    var b2 = el("div", "", "btns");
-    b2.appendChild(button("Turn on instead (recommended)", function () { show("set"); startTwofaForm(); $("twofa-card").scrollIntoView(); }, "primary"));
-    b2.appendChild(button("Skip anyway", function (b) {
-      b.disabled = true;
-      api("POST", "/admin/2fa/skip", {}).then(function () { applyTwofa(false, true); renderPrompt(); renderTwofaCard(); }).catch(function (e) { b.disabled = false; w.textContent = e.message; });
-    }));
-    box.appendChild(b2);
-  }));
-  box.appendChild(btns);
-}
-
-function renderTwofaCard() {
-  var box = $("twofa-card"); clear(box);
-  if (twofaOn) {
-    box.appendChild(el("p", "On. Signing in needs your password and a 6-digit code from your authenticator app. Changing your payout address, password or downloading a backup asks for a code too.", "muted"));
-    var left = el("p", "", "muted"); box.appendChild(left);
-    api("POST", "/admin/2fa/status", {}).then(function (s) { left.textContent = "Backup codes left: " + s.recovery_left + " of 10."; }).catch(function () {});
-    var out = el("div"); box.appendChild(out);
-    box.appendChild(el("div", "", "btns")).appendChild(button("Turn off", function () {
-      clear(out);
-      out.appendChild(el("p", LESS_SECURE, "muted warnbox"));
-      out.appendChild(field("tf-off-pw", "Admin password", "password"));
-      out.appendChild(field("tf-off-code", "Code from your authenticator app (or a backup code)", "tel", "6 digits"));
-      var b = el("div", "", "btns");
-      b.appendChild(button("Turn off two-step sign-in", function (btn) {
-        btn.disabled = true;
-        api("POST", "/admin/2fa/disable", { admin_password: $("tf-off-pw").value, code: $("tf-off-code").value })
-          .then(function () { applyTwofa(false, true); renderPrompt(); renderTwofaCard(); })
-          .catch(function (e) { say("tf-msg", e.message, true); btn.disabled = false; });
-      }));
-      out.appendChild(b);
-      var m = el("p", "", "msg hidden"); m.id = "tf-msg"; out.appendChild(m);
-    }));
-    return;
-  }
-  box.appendChild(el("p", twofaDeclined ? "Off (password only). Anyone who learns your password can sign in. Turn it on to also require a 6-digit code from an app on your phone." : "Off. Turn it on to also require a 6-digit code from an app on your phone when you sign in.", "muted"));
-  box.appendChild(el("div", "", "btns")).appendChild(button("Turn on", startTwofaForm, "primary"));
-}
-
-function startTwofaForm() {
-  twofaBusy = true;
-  var box = $("twofa-card"); clear(box);
-  box.appendChild(el("p", "First, confirm it's you.", "muted"));
-  box.appendChild(field("tf-pw", "Admin password", "password"));
-  var b = el("div", "", "btns");
-  b.appendChild(button("Continue", function (btn) {
-    btn.disabled = true;
-    api("POST", "/admin/2fa/start", { admin_password: $("tf-pw").value }).then(function (r) { showTwofaSetup(r); })
-      .catch(function (e) { say("tf-msg", e.message, true); btn.disabled = false; });
-  }, "primary"));
-  b.appendChild(button("Cancel", function () { twofaBusy = false; renderTwofaCard(); }));
-  box.appendChild(b);
-  var m = el("p", "", "msg hidden"); m.id = "tf-msg"; box.appendChild(m);
-}
-
-function showTwofaSetup(r) {
-  var box = $("twofa-card"); clear(box);
-  box.appendChild(el("p", "1. Install an authenticator app on your phone if you don't have one (for example Google Authenticator, Microsoft Authenticator, Authy or 1Password).", "muted"));
-  box.appendChild(el("p", "2. In the app, add a new account. Scan this picture, or type the key under it.", "muted"));
-  var qr = el("div", "", "qrbox");
-  try {
-    var img = document.createElement("img"); img.alt = "QR code to add this account to your authenticator app";
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(window.ebpQrSvg(r.uri));
-    qr.appendChild(img);
-  } catch (e) {}
-  box.appendChild(qr);
-  var key = el("div", r.secret.replace(/(.{4})/g, "$1 ").trim(), "secret"); key.id = "tf-key"; box.appendChild(key);
-  var row2 = el("div", "", "btns");
-  var copy = el("button", "Copy key", "small"); copy.type = "button"; copy.setAttribute("data-copy", "tf-key"); row2.appendChild(copy);
-  var open = el("a", "Open in my authenticator app"); open.href = r.uri; row2.appendChild(open);
-  box.appendChild(row2);
-  box.appendChild(el("p", "3. Type the 6-digit code the app now shows (it changes every 30 seconds).", "muted"));
-  box.appendChild(field("tf-code", "6-digit code", "tel", "6 digits"));
-  var b = el("div", "", "btns");
-  b.appendChild(button("Turn on two-step sign-in", function (btn) {
-    btn.disabled = true;
-    api("POST", "/admin/2fa/confirm", { code: $("tf-code").value }).then(function (res) { applyTwofa(true, false); showRecovery(res.recovery_codes); renderPrompt(); })
-      .catch(function (e) { say("tf-msg", e.message, true); btn.disabled = false; });
-  }, "primary"));
-  b.appendChild(button("Cancel", function () { twofaBusy = false; renderTwofaCard(); }));
-  box.appendChild(b);
-  var m = el("p", "", "msg hidden"); m.id = "tf-msg"; box.appendChild(m);
-}
-
-function showRecovery(codes) {
-  var box = $("twofa-card"); clear(box);
-  box.appendChild(el("strong", "Two-step sign-in is on."));
-  box.appendChild(el("p", "Save these 10 backup codes somewhere safe, like your password manager. If you lose your phone, each one lets you sign in once. They are shown only now.", "muted"));
-  var c = el("div", codes.join("\n"), "secret codes"); c.id = "tf-codes"; box.appendChild(c);
-  var b = el("div", "", "btns");
-  var copy = el("button", "Copy codes", "small"); copy.type = "button"; copy.setAttribute("data-copy", "tf-codes"); b.appendChild(copy);
-  b.appendChild(button("I saved them", function () { twofaBusy = false; renderTwofaCard(); }, "primary"));
-  box.appendChild(b);
-}
-
-function loadAudit() {
-  api("GET", "/api/v1/audit-log?limit=15").then(function (list) {
-    var a = $("audit"); clear(a);
-    list.forEach(function (x) { a.appendChild(row(String(x.action).replace(/[._]/g, " "), when(x.created_at))); });
-    if (!list.length) a.appendChild(el("span", "Nothing yet.", "muted"));
-  }).catch(function (e) { $("audit").textContent = e.message; });
-}
-
-boot();
-})();
-</script>
+<script src="/assets/dashboard.js"></script>
 </body>
 </html>

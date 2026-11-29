@@ -62,6 +62,11 @@
 
 use std::sync::{OnceLock, RwLock};
 
+/// Settings key: this wizard has asked barkd to make the wallet at least once.
+const WALLET_CREATE_TRIED_KEY: &str = "setup_wallet_create_tried";
+/// Shown when barkd already holds a wallet this wizard never made.
+pub const WALLET_NOT_OURS: &str = "The wallet service already holds a wallet that this setup did not make, so it was not used: someone else may have its recovery words. Set up a fresh server (an empty wallet folder) and run setup there.";
+
 const SETUP_HTML: &str = include_str!("../../assets/setup.html");
 use std::time::Duration;
 
@@ -112,6 +117,64 @@ const PATH_WALLET_MNEMONIC: &str = "/wallet/mnemonic";
 
 /// Default ASP in test mode: Second's public signet Ark server.
 const DEFAULT_SIGNET_ASP: &str = "https://ark.signet.2nd.dev";
+/// Default ASP in live mode: Second's mainnet Ark server
+/// (connection-details; measured with the pinned barkd 0.8.0 on
+/// 11 Nov 2026 by the `mainnet-compat-check` workflow).
+const DEFAULT_MAINNET_ASP: &str = "https://ark.second.tech";
+
+/// The network, Ark server and server mode a new (or restored) wallet gets,
+/// from the owner's choice on the setup page: `signet` (play money, test
+/// mode) or `mainnet` (real bitcoin, live mode). Nothing chosen means the
+/// default for how the server was started (`EBP_MODE`, itself `test` by
+/// default). A barkd wallet belongs to one network for good, so mainnet
+/// needs the owner's explicit "I understand" and the Ark server must belong
+/// to the chosen network. An empty server address means Second's server for
+/// that network.
+fn resolve_wallet_choice(
+    default_mode: &str,
+    network: Option<&str>,
+    asp_url: Option<&str>,
+    mainnet_understood: bool,
+) -> Result<(String, String, &'static str), AppError> {
+    let network = match network.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => n.to_lowercase(),
+        None if default_mode == "live" => "mainnet".to_string(),
+        None => "signet".to_string(),
+    };
+    let (network, mode, default_asp) = match network.as_str() {
+        "signet" => ("signet".to_string(), "test", DEFAULT_SIGNET_ASP),
+        "mainnet" | "bitcoin" => ("mainnet".to_string(), "live", DEFAULT_MAINNET_ASP),
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "network \"{other}\" is not offered: choose signet (play money) or mainnet (real bitcoin)"
+            )))
+        }
+    };
+    if mode == "live" && !mainnet_understood {
+        return Err(AppError::BadRequest(
+            "Mainnet means real bitcoin, and this server stays on mainnet for good. Tick the box to confirm you understand, or choose signet.".into(),
+        ));
+    }
+    let asp_url = match asp_url.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => default_asp.to_string(),
+    };
+    let signet_server = asp_url.to_lowercase().contains("signet");
+    if (mode == "live" && signet_server) || (mode == "test" && asp_url == DEFAULT_MAINNET_ASP) {
+        return Err(AppError::BadRequest(format!(
+            "that Ark server is not on {network}: leave the Ark server box as the page fills it in"
+        )));
+    }
+    Ok((network, asp_url, mode))
+}
+
+/// The server's mode as the setup page sees it: the network chosen on this
+/// page (saved when the wallet was made) wins over how the server was
+/// started, because the wallet itself is on that network.
+async fn wizard_mode(state: &AppState) -> Result<String, AppError> {
+    let saved = state.db.call(|c| crate::config::saved_mode(c)).await?;
+    Ok(saved.unwrap_or_else(|| state.config.mode.clone()))
+}
 
 // ---------------------------------------------------------------------------
 // The runtime token override
@@ -194,6 +257,8 @@ pub struct SetupStatus {
     pub managed: bool,
     /// `"test"` (signet, play money) or `"live"`.
     pub mode: String,
+    /// The network was chosen on the setup page and is now fixed.
+    pub mode_chosen: bool,
 }
 
 /// GET /setup — the mobile-first wizard page.
@@ -208,8 +273,13 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<SetupStatus>, 
 
     // Best-effort live probe (read-only): with a token we can ask barkd
     // directly whether a wallet exists. The flag itself is only persisted
-    // by the wallet/token steps.
-    if !snapshot.wallet_created && token.is_some() {
+    // by the wallet step. Only a wallet this wizard may have made counts: one
+    // that was there before it ever tried is refused at the wallet step.
+    let tried = state
+        .db
+        .call(|conn| settings::get_bool(conn, WALLET_CREATE_TRIED_KEY))
+        .await?;
+    if !snapshot.wallet_created && tried && token.is_some() {
         if let Some(base_url) = barkd_base_url(&state.config) {
             if let Some(status) = barkd_get(&base_url, PATH_WALLET_BALANCE, token.as_deref()).await
             {
@@ -222,7 +292,12 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<SetupStatus>, 
 
     snapshot.barkd_token_present = token.is_some();
     snapshot.restore_refused = crate::backup::restore_refused_reason().map(str::to_string);
-    snapshot.mode = state.config.mode.clone();
+    snapshot.mode = wizard_mode(&state).await?;
+    snapshot.mode_chosen = state
+        .db
+        .call(|c| crate::config::saved_mode(c))
+        .await?
+        .is_some();
     snapshot.setup_code_required = state.config.setup_token.is_some() && !snapshot.setup_complete;
     snapshot.managed = crate::managed_barkd::get().is_some();
     snapshot.https_required = !state.config.setup_transport_ok() && !snapshot.setup_complete;
@@ -246,6 +321,7 @@ fn wizard_snapshot(conn: &rusqlite::Connection) -> Result<SetupStatus, AppError>
         https_required: false,      // filled by the caller
         managed: false,             // filled by the caller
         mode: String::new(),        // filled by the caller
+        mode_chosen: false,         // filled by the caller
     })
 }
 
@@ -255,11 +331,11 @@ fn wizard_snapshot(conn: &rusqlite::Connection) -> Result<SetupStatus, AppError>
 
 #[derive(Deserialize)]
 pub struct CreateWalletRequest {
-    /// Bitcoin network. Defaults per `mode`: "signet" in test, "mainnet" in
-    /// live.
+    /// Bitcoin network. Must match `mode`: "signet" in test, "mainnet" in
+    /// live (the default for each); anything else is refused.
     pub network: Option<String>,
-    /// Ark Service Provider URL. Defaults to Second's public signet ASP in
-    /// test mode; required in live mode.
+    /// Ark Service Provider URL. Empty or missing means Second's server for
+    /// the network: `ark.signet.2nd.dev` in test, `ark.second.tech` in live.
     pub asp_url: Option<String>,
     /// RESTORE an existing wallet from its recovery words instead of making a
     /// new one. Typed by the owner; passed straight to barkd; never stored,
@@ -270,6 +346,10 @@ pub struct CreateWalletRequest {
     /// exist (this stands in for the "I wrote the words down" step).
     #[serde(default)]
     pub paper_copies_exist: bool,
+    /// Mainnet only: the owner ticked "real bitcoin, and this server stays
+    /// on mainnet for good".
+    #[serde(default)]
+    pub mainnet_understood: bool,
 }
 
 // Manual Debug: the words must never reach a log line, panic message or `{:?}`.
@@ -280,6 +360,7 @@ impl std::fmt::Debug for CreateWalletRequest {
             .field("asp_url", &self.asp_url)
             .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
             .field("paper_copies_exist", &self.paper_copies_exist)
+            .field("mainnet_understood", &self.mainnet_understood)
             .finish()
     }
 }
@@ -490,8 +571,8 @@ pub async fn wallet_mnemonic(State(state): State<AppState>) -> Response {
             set_runtime_barkd_token(&t);
         }
         if m.restart(true).await.is_err() {
-            // Best effort: never leave a half-opened window behind.
-            let _ = m.restart(false).await;
+            // Never leave a half-opened window behind.
+            close_mnemonic_window(&managed).await;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(MnemonicResponse::not_exposed(
@@ -586,7 +667,19 @@ async fn close_mnemonic_window(
     managed: &Option<std::sync::Arc<crate::managed_barkd::ManagedBarkd>>,
 ) {
     if let Some(m) = managed {
-        let _ = m.restart(false).await;
+        // Tried twice; if it still fails the words stay readable over
+        // barkd's own (token-protected, not public) API until barkd restarts,
+        // so it is logged loudly rather than passed over.
+        for attempt in 1..=2 {
+            match m.restart(false).await {
+                Ok(_) => return,
+                Err(err) => tracing::error!(
+                    attempt,
+                    error = %err,
+                    "could not close the recovery-words window (barkd restart without --expose-mnemonic failed)"
+                ),
+            }
+        }
     }
 }
 
@@ -725,35 +818,20 @@ pub async fn create_wallet(
 ) -> Result<Response, AppError> {
     ensure_wizard_open(&state).await?;
 
-    let network = match req.network.as_deref() {
-        Some(network) => network.trim().to_lowercase(),
-        None if state.config.mode == "live" => "mainnet".to_string(),
-        None => "signet".to_string(),
-    };
-    // EXPERIMENTAL/signet-only posture: this build must never create a
-    // mainnet wallet. `mode = "live"` is reserved for a future audited
-    // release; until then the wizard only provisions signet.
-    if state.config.mode == "live" {
-        return Err(AppError::BadRequest(
-            "live mode is disabled in this experimental build — use signet or regtest only".into(),
-        ));
-    }
-    let allowed = "signet";
-    if network != allowed {
-        return Err(AppError::BadRequest(format!(
-            "network \"{network}\" is not supported in this experimental build — expected \"{allowed}\""
-        )));
-    }
-
-    let asp_url = match req.asp_url.as_deref() {
-        Some(url) => url.trim().trim_end_matches('/').to_string(),
-        None if state.config.mode == "live" => {
+    let (network, asp_url, mode) = resolve_wallet_choice(
+        &state.config.mode,
+        req.network.as_deref(),
+        req.asp_url.as_deref(),
+        req.mainnet_understood,
+    )?;
+    // Once a network was chosen it is fixed: switching needs a new server.
+    if let Some(saved) = state.db.call(|c| crate::config::saved_mode(c)).await? {
+        if saved != mode {
             return Err(AppError::BadRequest(
-                "asp_url is required in live mode — the address of the Ark server this wallet will use".into(),
+                "This server already uses the other network, and that cannot change. To switch, set up a new server.".into(),
             ));
         }
-        None => DEFAULT_SIGNET_ASP.to_string(),
-    };
+    }
 
     // Restoring: tidy and shape-check the words BEFORE anything is sent.
     let restore_words = match req.mnemonic.as_deref().map(str::trim) {
@@ -775,27 +853,128 @@ pub async fn create_wallet(
     };
 
     let token = effective_barkd_token(&state.config);
-    let outcome = create_till_wallet(
+    // Remember, BEFORE barkd is asked, that this wizard is making the wallet.
+    // A wallet that is already there is adopted only when an earlier attempt
+    // by this wizard may have made it (the answer was lost). One that was
+    // there before the wizard ever tried is treated as someone else's.
+    let tried_before = state
+        .db
+        .call(|conn| {
+            let before = settings::get_bool(conn, WALLET_CREATE_TRIED_KEY)?;
+            if !before {
+                settings::set(conn, WALLET_CREATE_TRIED_KEY, "true")?;
+            }
+            Ok(before)
+        })
+        .await?;
+    let outcome = match create_till_wallet_checked(
         &base_url,
         &network,
         &asp_url,
         restore_words.as_deref(),
         token.as_deref(),
+        tried_before,
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err((err, nothing_made)) => {
+            // Nothing was made, so forget the attempt: a wallet that someone else makes
+            // before the next try must not be taken for ours. (A timeout or a lost answer
+            // keeps the memory: that wallet may be ours.)
+            if nothing_made && !tried_before {
+                let _ = state
+                    .db
+                    .call(|conn| {
+                        conn.execute(
+                            "DELETE FROM settings WHERE key = ?1",
+                            rusqlite::params![WALLET_CREATE_TRIED_KEY],
+                        )?;
+                        Ok(())
+                    })
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+
+    // A wallet that was already there (made by hand, or an earlier wizard
+    // run) is adopted only if it really is on the chosen network: the mode
+    // saved below follows the wallet for good, and a real-money wallet under
+    // a play-money label would mislabel every amount and unlock the
+    // emergency withdrawal on real coins.
+    if outcome.already_exists && !tried_before {
+        // Not made by this wizard: forget the attempt, so trying again does
+        // not adopt it either.
+        state
+            .db
+            .call(|conn| {
+                conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    rusqlite::params![WALLET_CREATE_TRIED_KEY],
+                )?;
+                Ok(())
+            })
+            .await?;
+        tracing::warn!("setup: a wallet already existed before the wizard made one; not adopted");
+        return Err(AppError::Conflict(WALLET_NOT_OURS.into()));
+    }
+    if outcome.already_exists {
+        // The same token the existence probe just used (none for a barkd
+        // that runs without one).
+        let client =
+            crate::wallet::barkd::BarkdClient::new(crate::wallet::barkd::BarkdConfig::new(
+                base_url.clone(),
+                token.clone().unwrap_or_default(),
+            ))
+            .ok();
+        let wallet_net = match client {
+            Some(c) => c.ark_network().await.ok().flatten(),
+            None => None,
+        };
+        let wants_real = network == "mainnet";
+        match wallet_net.as_deref() {
+            Some(net) if crate::wallet::barkd::is_mainnet_network(net) != wants_real => {
+                return Err(AppError::Conflict(format!(
+                    "This server already has a wallet on {}, but {} was chosen. The network cannot be changed: choose the wallet's network, or set up a new server.",
+                    if wants_real { "signet (play money)" } else { "real Bitcoin (mainnet)" },
+                    network
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(AppError::Internal(
+                    "A wallet already exists but its network could not be read, so it was not adopted. Check `docker compose logs barkd` and try again.".into(),
+                ));
+            }
+        }
+    }
 
     // Record progress. The mnemonic is NOT stored — it exists only in the
     // response below, once. A restore also records that the owner typed the
     // words (so they hold them) and said the paper copies exist; that stands
     // in for the "write the words down" step, which has nothing to show.
     let restored = restore_words.is_some();
+    // A restore carried on from an earlier attempt: the words this wallet
+    // holds were not typed in this request, so the backup step still shows
+    // them for checking.
+    let restored_now = restored && !outcome.already_exists;
     drop(restore_words);
+    // The wallet is now on this network: the server's mode follows it for
+    // good. A running server applies a changed mode after one restart, at the
+    // end of setup (payments stay closed until then).
+    if mode != state.config.mode {
+        request_restart_after_setup();
+    }
     state
         .db
         .call(move |conn| {
+            crate::config::save_mode(conn, mode)?;
             settings::set(conn, "setup_wallet_created", "true")?;
             if restored {
                 settings::set(conn, "setup_wallet_restored", "true")?;
+            }
+            if restored_now {
                 settings::set(conn, "setup_backup_verified", "true")?;
                 settings::set(conn, "setup_backup_confirmed", "true")?;
             }
@@ -861,13 +1040,42 @@ struct CreateWalletOutcome {
 /// Request body per the pinned OpenAPI (`network`, `ark_server`); the
 /// response carries only a `fingerprint`, so the mnemonic lookup below is a
 /// harmless fallback and the words come from the mnemonic endpoint.
+#[cfg(test)]
 async fn create_till_wallet(
     base_url: &str,
     network: &str,
     asp_url: &str,
     restore_words: Option<&str>,
     token: Option<&str>,
+    tried_before: bool,
 ) -> Result<CreateWalletOutcome, AppError> {
+    create_till_wallet_checked(
+        base_url,
+        network,
+        asp_url,
+        restore_words,
+        token,
+        tried_before,
+    )
+    .await
+    .map_err(|(err, _)| err)
+}
+
+/// [`create_till_wallet`], but a failure also says whether it is certain that nothing was made
+/// (`true`): barkd was never reached, or it answered with a clear refusal and no wallet is there.
+/// Only then may the "this wizard has tried" memory be wiped, so a wallet that someone else
+/// makes in the gap is not adopted on the next try. A timeout or a lost answer stays `false`:
+/// the wallet may be ours, and carrying on with it is how a lost answer is recovered.
+async fn create_till_wallet_checked(
+    base_url: &str,
+    network: &str,
+    asp_url: &str,
+    restore_words: Option<&str>,
+    token: Option<&str>,
+    // This wizard asked barkd before: a wallet now there may be the result
+    // of that earlier restore, whose answer was lost.
+    tried_before: bool,
+) -> Result<CreateWalletOutcome, (AppError, bool)> {
     // A restore may have to scan the chain for the wallet's coins, so it is
     // allowed far longer than making a new, empty wallet.
     let client = reqwest::Client::builder()
@@ -877,7 +1085,12 @@ async fn create_till_wallet(
             60
         }))
         .build()
-        .map_err(|err| AppError::Internal(format!("could not build the barkd client: {err}")))?;
+        .map_err(|err| {
+            (
+                AppError::Internal(format!("could not build the barkd client: {err}")),
+                true,
+            )
+        })?;
 
     let mut request = client
         .post(format!("{base_url}{PATH_WALLET_CREATE}"))
@@ -902,14 +1115,21 @@ async fn create_till_wallet(
         // Log the detail; return a generic message (no internal URL) to
         // the unauthenticated caller (R9).
         tracing::warn!(error = %err, "setup: could not reach barkd");
-        AppError::Internal("could not reach the wallet service".into())
+        // A connection that never opened means barkd never saw the request.
+        (
+            AppError::Internal("could not reach the wallet service".into()),
+            err.is_connect(),
+        )
     })?;
 
     if response.status().is_success() {
         let body: serde_json::Value = response.json().await.map_err(|err| {
-            AppError::Internal(format!(
-                "barkd's wallet-create answer was not valid JSON: {err}"
-            ))
+            (
+                AppError::Internal(format!(
+                    "barkd's wallet-create answer was not valid JSON: {err}"
+                )),
+                false, // barkd said yes: the wallet is there and may be ours
+            )
         })?;
         // The pinned spec returns no words here; kept as a tolerant fallback.
         let mnemonic = ["mnemonic", "seed_phrase", "recovery_phrase"]
@@ -938,15 +1158,32 @@ async fn create_till_wallet(
             Some(probe) if probe.is_success()
         );
         tracing::warn!(%status, wallet_exists = exists, "setup: restore from recovery words was refused");
-        return Err(if exists {
-            AppError::Conflict(
-                "This server already has a wallet, so it cannot restore a different one. Restore onto a fresh server with an empty data folder.".into(),
-            )
-        } else {
-            AppError::BadRequest(
-                "The wallet service did not accept those words. Check every word and its order against your paper copy, then try again. Nothing was changed.".into(),
-            )
-        });
+        if exists && tried_before {
+            // Most likely this wizard's own earlier restore, whose answer was
+            // lost. It is carried on with, but the words are shown again
+            // next (the backup step), so the owner checks them against the
+            // paper copy before taking payments.
+            return Ok(CreateWalletOutcome {
+                created: false,
+                already_exists: true,
+                mnemonic: None,
+            });
+        }
+        // Either way nothing was made by this request, as long as barkd gave a clear
+        // refusal (a 4xx answer); a 5xx is not clear.
+        let nothing_made = status.is_client_error();
+        return Err((
+            if exists {
+                AppError::Conflict(
+                    "This server already has a wallet, so it cannot restore a different one. Restore onto a fresh server with an empty data folder.".into(),
+                )
+            } else {
+                AppError::BadRequest(
+                    "The wallet service did not accept those words. Check every word and its order against your paper copy, then try again. Nothing was changed.".into(),
+                )
+            },
+            nothing_made,
+        ));
     }
     if let Some(probe) = barkd_get(base_url, PATH_WALLET_BALANCE, token).await {
         if probe.is_success() {
@@ -957,10 +1194,13 @@ async fn create_till_wallet(
             });
         }
     }
-    Err(AppError::Internal(format!(
-        "barkd refused to create the wallet (HTTP {status}). Check `docker compose logs barkd`; \
-         if a wallet already exists, re-run — the wizard will detect it."
-    )))
+    Err((
+        AppError::Internal(format!(
+            "barkd refused to create the wallet (HTTP {status}). Check `docker compose logs barkd`; \
+             if a wallet already exists, re-run — the wizard will detect it."
+        )),
+        status.is_client_error(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,15 +1407,12 @@ pub async fn set_token(
     let restart_required = state.config.barkd_token.as_deref() != Some(token.as_str());
     set_runtime_barkd_token(&token);
 
-    let wallet_probe = barkd_get(&base_url, PATH_WALLET_BALANCE, Some(&token)).await;
-
     let setup_complete = state
         .db
         .call(move |conn| {
             settings::set(conn, "setup_token_verified", "true")?;
-            if matches!(wallet_probe, Some(status) if status.is_success()) {
-                settings::set(conn, "setup_wallet_created", "true")?;
-            }
+            // A wallet that answers is NOT recorded as made here: only the
+            // wallet step (which checks the network and who made it) may.
             recompute_setup_complete(conn)
         })
         .await?;
@@ -1250,6 +1487,56 @@ pub struct CreateStoreRequest {
     /// does not finish without a valid one (checked for the network mode).
     #[serde(default)]
     pub payout_address: Option<String>,
+    /// The owner saw that the address failed a check and chose to continue
+    /// anyway (for example on a test server). Only then is a failing
+    /// address saved; sweeps still refuse one that is malformed.
+    #[serde(default)]
+    pub accept_risky_payout: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckPayoutRequest {
+    pub address: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckPayoutResponse {
+    /// `verified`, `unverified` or `failed`.
+    pub verdict: &'static str,
+    pub message: String,
+}
+
+/// `POST /setup/check-payout` — judge a payout address while the wizard is
+/// open: well formed, right network, and (for Ark) the same Ark server as this
+/// wallet. Never blocks anything: the page decides what to do with the verdict.
+pub async fn check_payout(
+    State(state): State<AppState>,
+    Json(req): Json<CheckPayoutRequest>,
+) -> Result<Json<CheckPayoutResponse>, AppError> {
+    ensure_wizard_open(&state).await?;
+    let mode = wizard_mode(&state).await?;
+    // The wallet's Ark server key decides which Ark addresses belong to it.
+    // If the wallet cannot be reached we say "could not verify", never
+    // "verified".
+    let reference = match (crate::managed_barkd::get(), barkd_base_url(&state.config)) {
+        (Some(m), Some(base)) => match m.token().await {
+            Ok(token) => {
+                match crate::wallet::barkd::BarkdClient::new(
+                    crate::wallet::barkd::BarkdConfig::new(base, token),
+                ) {
+                    Ok(client) => client.ark_server_pubkey().await.ok().flatten(),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let verdict = crate::payout::assess(&req.address, &mode, reference.as_deref());
+    Ok(Json(CheckPayoutResponse {
+        verdict: verdict.name(),
+        message: verdict.message().to_string(),
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -1301,24 +1588,44 @@ pub async fn create_store(
     }
     // Validate the payout address BEFORE creating anything, so a typo does
     // not leave a half-finished setup behind.
-    let payout_address =
+    let wizard = wizard_mode(&state).await?;
+    let (payout_address, risky) =
         match req.payout_address.as_deref().map(str::trim) {
-            Some(a) if !a.is_empty() => crate::payout::validate(a, &state.config.mode)?,
+            Some(a) if !a.is_empty() => match crate::payout::check(a, &wizard) {
+                Ok(normalized) => (normalized, false),
+                // The owner was shown the warning and chose to go on.
+                Err(_) if req.accept_risky_payout => (a.to_string(), true),
+                Err(why) => return Err(AppError::BadRequest(why)),
+            },
             _ => return Err(AppError::BadRequest(
                 "Add the address of a wallet you control (an Ark or Bitcoin address) to continue."
                     .into(),
             )),
         };
     let admin_password = req.admin_password.clone();
-    let mode = state.config.mode.clone();
+    let mode = wizard;
     let iterations = state.config.password_hash_iterations;
     let (created, setup_complete) = state
         .db
         .call(move |conn| {
             let created = insert_first_store(conn, &name)?;
-            crate::payout::set_initial(conn, &payout_address, &mode)?;
+            // When the shop already exists (an earlier run of this step, a
+            // restored backup), a payout address or admin password that is
+            // already set stays as it is: change those in Settings, where the
+            // safety delay and sign-in apply. Only what is missing is set.
+            let fresh = created.is_some();
+            let has_payout = crate::payout::effective(conn, None, &mode)?.is_some();
+            if fresh || !has_payout {
+                if risky {
+                    crate::payout::set_initial_unchecked(conn, &payout_address)?;
+                } else {
+                    crate::payout::set_initial(conn, &payout_address, &mode)?;
+                }
+            }
             if let Some(pw) = admin_password.as_deref() {
-                crate::admin_auth::set_password(conn, pw, iterations)?;
+                if fresh || !crate::admin_auth::password_is_set(conn)? {
+                    crate::admin_auth::set_password(conn, pw, iterations)?;
+                }
             }
             let complete = recompute_setup_complete(conn)?;
             Ok((created, complete))
@@ -1899,6 +2206,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             None,
             None,
+            false,
         ))
         .unwrap();
         assert!(outcome.created);
@@ -1918,6 +2226,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             None,
             None,
+            false,
         ))
         .unwrap();
         assert!(outcome.created);
@@ -1966,6 +2275,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             None,
             Some("token"),
+            false,
         ))
         .unwrap();
         assert!(outcome.already_exists);
@@ -2054,6 +2364,7 @@ mod tests {
             asp_url: None,
             mnemonic: Some(WORDS12.to_string()),
             paper_copies_exist: true,
+            mainnet_understood: false,
         };
         let shown = format!("{req:?}");
         assert!(shown.contains("REDACTED"));
@@ -2069,6 +2380,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             Some(WORDS12),
             Some("tok"),
+            false,
         ))
         .unwrap();
         assert!(outcome.created);
@@ -2094,6 +2406,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             None,
             None,
+            false,
         ))
         .unwrap();
         let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2116,6 +2429,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             Some(WORDS12),
             Some("tok"),
+            false,
         ))
         .err()
         .expect("must fail");
@@ -2168,6 +2482,7 @@ mod tests {
             DEFAULT_SIGNET_ASP,
             Some(WORDS12),
             Some("tok"),
+            false,
         ))
         .err()
         .expect("must fail");
@@ -2176,6 +2491,63 @@ mod tests {
     }
 
     // -- the runtime token override ----------------------------------------
+
+    #[test]
+    fn signet_is_the_default_and_mainnet_needs_the_tick_box() {
+        // Nothing chosen: signet, unless the server was started in live mode.
+        let (net, asp, mode) = resolve_wallet_choice("test", None, None, false).unwrap();
+        assert_eq!(
+            (net.as_str(), asp.as_str(), mode),
+            ("signet", DEFAULT_SIGNET_ASP, "test")
+        );
+        let (net, _, mode) = resolve_wallet_choice("live", None, None, true).unwrap();
+        assert_eq!((net.as_str(), mode), ("mainnet", "live"));
+        // Choosing mainnet on a server started in test mode works, with the
+        // tick-box, and gets Second's mainnet server.
+        let err = resolve_wallet_choice("test", Some("mainnet"), Some(""), false).unwrap_err();
+        let AppError::BadRequest(msg) = err else {
+            panic!("expected a plain refusal")
+        };
+        assert!(msg.contains("Tick the box"), "{msg}");
+        let (net, asp, mode) =
+            resolve_wallet_choice("test", Some(" Mainnet "), Some("  "), true).unwrap();
+        assert_eq!(
+            (net.as_str(), asp.as_str(), mode),
+            ("mainnet", DEFAULT_MAINNET_ASP, "live")
+        );
+        // Choosing signet on a server started in live mode works too.
+        let (net, asp, mode) = resolve_wallet_choice("live", Some("signet"), None, false).unwrap();
+        assert_eq!(
+            (net.as_str(), asp.as_str(), mode),
+            ("signet", DEFAULT_SIGNET_ASP, "test")
+        );
+        let (_, asp, _) = resolve_wallet_choice(
+            "test",
+            Some("mainnet"),
+            Some("https://ark.second.tech/"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(asp, "https://ark.second.tech");
+    }
+
+    #[test]
+    fn only_signet_and_mainnet_are_offered_and_the_server_must_match() {
+        for net in ["testnet", "regtest", "bitcoin-ish"] {
+            assert!(
+                resolve_wallet_choice("test", Some(net), None, true).is_err(),
+                "{net}"
+            );
+        }
+        // A signet Ark server with mainnet (or the reverse) is refused.
+        assert!(
+            resolve_wallet_choice("test", Some("mainnet"), Some(DEFAULT_SIGNET_ASP), true).is_err()
+        );
+        assert!(
+            resolve_wallet_choice("test", Some("signet"), Some(DEFAULT_MAINNET_ASP), false)
+                .is_err()
+        );
+    }
 
     #[test]
     fn runtime_token_overrides_the_env_token() {

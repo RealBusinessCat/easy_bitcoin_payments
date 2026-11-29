@@ -28,6 +28,10 @@ class EBP_Client {
 			'timeout' => 15,
 			'headers' => array( 'Accept' => 'application/json' ),
 		);
+		if ( defined( 'EBP_BITCOIN_VERSION' ) ) {
+			// Lets the payment server tell you on its Home page when this plugin is older than it is.
+			$args['headers']['X-EBP-Plugin-Version'] = EBP_BITCOIN_VERSION;
+		}
 		if ( $auth ) {
 			$args['headers']['Authorization'] = 'Bearer ' . $this->api_key;
 		}

@@ -42,7 +42,7 @@ class EBP_Gateway extends WC_Payment_Gateway {
 					. '<li>' . esc_html__( 'ON YOUR WOOCOMMERCE SITE (this page): copy "Your shop\'s notification address" shown further down this page. ON YOUR PAYMENT SERVER: paste it into card 3 ("Your shop\'s webhook address") and press Save address. A box labelled "Signing secret" appears once: press Copy, and save it in your password manager too. ON YOUR WOOCOMMERCE SITE: paste it into the Signing secret box below. No box? On your payment server press "New signing secret" instead.', 'ebp-bitcoin' ) . '</li>'
 					. '<li>' . esc_html__( 'ON YOUR WOOCOMMERCE SITE: tick Enable and press Save changes. A green message means it works; a red one says what to fix. Then ON YOUR PAYMENT SERVER press Send a test notification on the Connect tab.', 'ebp-bitcoin' ) . '</li>'
 					. '</ol>'
-					. '<p><strong>' . esc_html__( 'Test version: use play-money (signet) coins only.', 'ebp-bitcoin' ) . '</strong></p>',
+					. '<p><strong>' . esc_html__( 'Experimental software. A payment server in test mode takes play-money (signet) coins only; one set to real money takes real bitcoin: keep amounts small.', 'ebp-bitcoin' ) . '</strong></p>',
 			),
 			'enabled'        => array(
 				'title'   => __( 'Enable', 'ebp-bitcoin' ),
@@ -227,18 +227,26 @@ class EBP_Gateway extends WC_Payment_Gateway {
 				'meta_value' => $invoice_id, // phpcs:ignore WordPress.DB.SlowDBQuery
 			)
 		);
-		if ( empty( $orders ) ) {
-			$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ' ignored: no order here has that invoice.' );
-			$this->reply( 200, 'unknown invoice' );
-		}
-		$order = $orders[0];
-
 		// Source of truth: ask the server, do not trust the notification alone.
 		$invoice = $this->client()->get_invoice( $invoice_id );
 		if ( is_wp_error( $invoice ) ) {
-			$this->log( 'warning', 'Payment notice for order ' . $order->get_id() . ': could not confirm with the payment server (' . $invoice->get_error_message() . ').' );
+			$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ': could not confirm with the payment server (' . $invoice->get_error_message() . ').' );
 			$this->reply( 503, 'could not confirm with the payment server' );
 		}
+		if ( empty( $orders ) ) {
+			// Not the order's newest invoice: the server makes a new one when an
+			// order's amount changes, and an older one can still be paid. Find the
+			// order by the reference on the server's own record of the invoice
+			// (the amounts are still checked before anything is marked paid).
+			$by_ref = wc_get_order( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) );
+			if ( ! $by_ref || $this->id !== $by_ref->get_payment_method() ) {
+				$this->log( 'warning', 'Payment notice for invoice ' . $invoice_id . ' ignored: no order here has that invoice.' );
+				$this->reply( 200, 'unknown invoice' );
+			}
+			$this->log( 'info', 'Payment notice for an earlier invoice (' . $invoice_id . ') of order ' . $by_ref->get_id() . '.' );
+			$orders = array( $by_ref );
+		}
+		$order = $orders[0];
 		if ( EBP_Core::order_id_from_ref( isset( $invoice['order_id'] ) ? $invoice['order_id'] : '' ) !== $order->get_id() ) {
 			$this->log( 'warning', 'Payment notice for order ' . $order->get_id() . ' ignored: the invoice belongs to order reference "' . ( isset( $invoice['order_id'] ) ? (string) $invoice['order_id'] : '' ) . '".' );
 			$this->reply( 200, 'invoice does not belong to this order' );
@@ -320,6 +328,21 @@ class EBP_Gateway extends WC_Payment_Gateway {
 		}
 		$invoice = $this->client()->get_invoice( $invoice_id );
 		if ( is_wp_error( $invoice ) ) {
+			$data = $invoice->get_error_data();
+			$code = is_array( $data ) && isset( $data['status'] ) ? (int) $data['status'] : 0;
+			if ( 401 === $code || 403 === $code || 429 === $code ) {
+				// About the connection, not this order (wrong API key, a blocked
+				// address, too many requests): stop for this hour; every order is
+				// asked again next hour.
+				$this->log( 'warning', 'Hourly check: the payment server refused the request (HTTP ' . $code . ': ' . $invoice->get_error_message() . '). Check the API key in the plugin settings. Trying again next hour.' );
+				return false;
+			}
+			if ( $code >= 400 && $code < 500 ) {
+				// The server answered, about this one order (for example an invoice
+				// it no longer has): skip it this hour, and keep checking the others.
+				$this->log( 'warning', 'Hourly check for order ' . $order->get_id() . ': the payment server does not know invoice ' . $invoice_id . ' (' . $invoice->get_error_message() . ').' );
+				return true;
+			}
 			$this->log( 'warning', 'Hourly check for order ' . $order->get_id() . ': could not reach the payment server (' . $invoice->get_error_message() . ').' );
 			return false;
 		}

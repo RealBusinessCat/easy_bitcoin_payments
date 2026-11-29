@@ -38,22 +38,22 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The payer wallet (signet play money only) is kept between runs so
       # coins you send are never lost with the machine. Signet coins expire
       # after about a day, so use them within a day.
       - name: Restore the saved payer wallet
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: payer-wallet
           key: signet-payer-none
           restore-keys: signet-payer-
       - name: Build and start the stack
         env:
-          # Small cap and fast checks so the automatic transfer to the
-          # payout wallet shows up during the drill.
-          EBP_HOT_WALLET_CAP_SATS: "3000"
+          # Fast checks so the automatic transfer to the payout wallet shows
+          # up during the drill (it sends everything once 1,500 sats are held).
           EBP_SETTLEMENT_INTERVAL_SECS: "30"
-          EBP_ONCHAIN_SWEEP_CAP_SATS: "1000"
           # Allow switching the payout address without the 24-hour wait.
           EBP_PAYOUT_CHANGE_DELAY_SECS: "0"
           # Signet coins live about a day, shorter than the real-world 7-day
@@ -96,7 +96,7 @@ jobs:
           rm -f payer-wallet/debug.log payer-wallet/auth_token payer-wallet/LOCK payer-wallet/barkd.lock
       - name: Keep the saved payer wallet
         if: always()
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: payer-wallet
           key: signet-payer-${{ github.run_id }}-${{ github.run_attempt }}

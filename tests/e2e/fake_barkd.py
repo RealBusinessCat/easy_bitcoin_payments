@@ -232,6 +232,8 @@ def handle(method, path, query, body):
                 "lightning_send": {"min_fee_sat": 20, "base_fee_sat": 0, "ppm_expiry_table": table},
             },
             "max_vtxo_exit_depth": 100,
+            # New required field in the barkd 0.9.0 spec (a refresh takes at most this many coins).
+            "max_round_participation_outputs": 1000,
             "tos_link": None,
             "max_offboard_inputs": 100,
             "vtxo_expiry_delta": 144,
@@ -258,6 +260,8 @@ def handle(method, path, query, body):
             "pending_lightning_send_sat": z,
             "pending_offboard_sat": z,
         }
+    if path == "/onchain/sync":
+        return 200, {}
     if path == "/onchain/balance":
         c = S["onchain_confirmed"]
         return 200, {
@@ -272,9 +276,36 @@ def handle(method, path, query, body):
         return 200, list(S["vtxos"])
     if path == "/history":
         return 200, list(reversed(S["moves"]))
+    if path == "/notifications/wait":
+        # A short long-poll: answer as soon as a new movement appears (as barkd does),
+        # or with nothing after 2 seconds.
+        # (The waiting happens in _serve, outside the lock, so nothing else is held up.)
+        since = (query.get("since") or [None])[0]
+        if len(S["moves"]) < S.get("notified", 0):
+            S["notified"] = len(S["moves"])  # the test reset the wallet
+        new = S["moves"][S.get("notified", 0):]
+        if not new:
+            return 200, {"notifications": [], "last_pushed_at": since}
+        S["notified"] = len(S["moves"])
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return 200, {"notifications": [{"type": "movement-created", "movement": m} for m in new],
+                     "last_pushed_at": stamp}
     if path == "/onchain/transactions":
         return 200, list(S["txs"])
     if path in ("/wallet/refresh/all", "/wallet/refresh/vtxos"):
+        # The round completes at once in the fake: the refreshed coins are
+        # replaced by fresh ones (new ids, new expiry), as after a real round.
+        wanted = body.get("vtxos") if path == "/wallet/refresh/vtxos" else None
+        inputs = []
+        for v in S["vtxos"]:
+            if v["state"]["type"] != "spendable":
+                continue
+            if wanted is not None and v["id"] not in wanted:
+                continue
+            inputs.append(v["id"])
+            S["n_vtxo"] += 1
+            v["id"] = f"{txid_for('vtxo%d' % S['n_vtxo'])}:0"
+            v["expiry_height"] = S["tip"] + 4000
         return 200, {
             "id": 1,
             "state": "pending",
@@ -283,8 +314,23 @@ def handle(method, path, query, body):
             "funding_tx_hex": None,
             "scheduled_height": None,
             "unlock_hash": None,
-            "participation": {"inputs": [], "outputs": []},
+            "participation": {"inputs": inputs, "outputs": []},
         }
+    if path == "/exits/status/live":
+        # No emergency withdrawal running.
+        return 200, []
+    if path == "/exits/fee":
+        return 200, {
+            "exit_broadcast_fee_sat": 4200,
+            "claim_fee_sat": 800,
+            "total_fee_sat": 5000,
+            "fee_rate_sat_per_vb": 2.0,
+            "txs_to_broadcast": 3,
+            "fundable": False,
+        }
+    if path == "/wallet/rounds":
+        # Rounds finish instantly in the fake, so none is ever in progress.
+        return 200, []
     if path == "/wallet/send":
         amt = body.get("amount_sat") or 0
         S["moves"].append(
@@ -402,6 +448,12 @@ class H(BaseHTTPRequestHandler):
             while S.get("hang") and waited < 120:
                 time.sleep(0.1)
                 waited += 0.1
+        if u.path == "/api/v1/notifications/wait":
+            # barkd holds this request until a movement appears; wait (up to 2 s)
+            # WITHOUT the lock, so the rest of the fake keeps answering meanwhile.
+            end = time.time() + 2
+            while time.time() < end and len(S.get("moves", [])) <= S.get("notified", 0):
+                time.sleep(0.05)
         with LOCK:
             if u.path == "/__ctl":
                 return self._send(200, control(body))
@@ -443,9 +495,12 @@ class H(BaseHTTPRequestHandler):
                 VIOLATIONS.append(f"{method} {path}: fake has no handler")
                 return self._send(501, {"message": "not implemented in fake"})
             code, obj = res
-            rsp = (op.get("responses") or {}).get(str(code), {}).get("content", {}).get("application/json", {}).get("schema")
+            rsp_def = (op.get("responses") or {}).get(str(code), {})
+            rsp = rsp_def.get("content", {}).get("application/json", {}).get("schema")
             if rsp is not None:
                 _check(obj, rsp, f"response {method} {path} {code}")
+            elif "content" not in rsp_def and not obj:
+                pass  # the spec says this answer has no body (e.g. POST /onchain/sync): an empty one is right
             else:
                 VIOLATIONS.append(f"{method} {path}: spec defines no {code} response body")
             return self._send(code, obj)

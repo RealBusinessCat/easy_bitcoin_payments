@@ -6,58 +6,34 @@
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex, nofollow">
 <title>Pay with Bitcoin</title>
-<style>
-:root{--accent:#f7931a;--bg:#fff;--fg:#14161a;--muted:#5b6472;--line:#e3e6eb;--ok:#12855b;--warn:#a35a00;--err:#b3261e;--radius:14px}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#f2f4f8;--muted:#9aa4b2;--line:#242a33}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-text-size-adjust:100%;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
-main{max-width:480px;margin:0 auto;padding:20px 18px 40px}header{display:flex;align-items:center;gap:10px;padding-bottom:16px;border-bottom:1px solid var(--line)}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--accent)}.store{font-weight:600;font-size:15px}
-.amount{margin:22px 0 4px;font-size:34px;font-weight:700;overflow-wrap:anywhere}.sats,.store,.status{overflow-wrap:anywhere}.sats{color:var(--muted);font-size:15px}.countdown{margin-top:10px;font-size:14px;color:var(--muted)}
-.card{margin-top:20px;border:1px solid var(--line);border-radius:var(--radius);padding:16px}.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
-.tab{flex:1 1 40%;min-height:44px;padding:10px 8px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--fg);font:inherit;font-size:13px;cursor:pointer}
-.tab[aria-selected="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);font-weight:600}
-.qr.on{border:0;padding:0;background:#fff}.qr img{width:100%;height:auto;display:block;border-radius:8px}
-.qr{display:grid;place-items:center;aspect-ratio:1/1;max-width:260px;margin:0 auto 14px;border:1px dashed var(--line);border-radius:12px;color:var(--muted);font-size:13px;text-align:center;padding:16px}
-.address{display:block;width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--fg);font:13px/1.4 ui-monospace,Menlo,monospace;word-break:break-all;text-align:left;cursor:pointer}
-.ln-fee,footer{font-size:13px;color:var(--muted)}footer{margin-top:26px}
-.status{margin-top:20px;padding:14px 16px;border-radius:var(--radius);border:1px solid var(--line);font-size:15px}
-.back{margin:16px 0 0;text-align:center}.back a{display:inline-block;padding:12px 18px;border-radius:var(--radius);border:1px solid var(--line);color:inherit;text-decoration:none}.back a.done{border-color:var(--ok);color:var(--ok);font-weight:600}
-.status.ok{border-color:var(--ok);color:var(--ok)}.status.warn{border-color:var(--warn);color:var(--warn)}.status.err{border-color:var(--err);color:var(--err)}
-.tip{border-bottom:1px dotted var(--muted);cursor:help}
-.method{margin:0 0 12px;font-size:14px;color:var(--muted);text-align:center}.method b{color:var(--fg)}
-.lead{margin:0 0 12px;font-size:15px}.lead b{font-weight:650}
-.btn{display:block;width:100%;padding:14px 16px;border-radius:var(--radius);border:1px solid var(--line);background:transparent;color:var(--fg);font:inherit;font-size:16px;text-align:center;text-decoration:none;cursor:pointer;margin-top:10px}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#111;font-weight:650}
-details{margin-top:16px}summary{cursor:pointer;color:var(--muted);font-size:14px;padding:6px 0}
-.tab-help{margin:0 0 12px;font-size:14px;color:var(--muted)}.help p{margin:6px 0 12px;font-size:14px;color:var(--muted)}.help b{color:var(--fg)}
-.test-banner{margin:14px 0 14px;padding:10px 14px;border:1px solid var(--warn);border-radius:10px;color:var(--warn);font-size:13px;font-weight:600;text-align:center}.hidden{display:none!important}
-</style>
+<link rel="stylesheet" href="/assets/checkout.css">
 </head>
 <body>
 <main>
-<div class="test-banner hidden" id="test-banner" role="note" title="Signet is a practice version of Bitcoin whose coins have no value.">TEST MODE: practice money only. Nothing here is real.</div>
+<div class="test-banner hidden" id="test-banner" role="note" title="Signet is a practice version of Bitcoin whose coins have no value.">TEST MODE: play money (signet). Nothing here is real.</div>
 <header><span class="dot" aria-hidden="true"></span><span class="store" id="store-name">Loading…</span></header>
 <div class="amount" id="amount">—</div>
 <div class="sats" id="sats"></div>
 <div class="countdown" id="countdown" title="Bitcoin's price moves, so the store holds today's price for a short time."></div>
+<div class="mascot hidden" id="mascot" aria-hidden="true"></div>
 <section class="card" id="pay-card">
-<p class="lead"><b>Pay from your Bitcoin wallet app.</b> Scan this code with it, or tap the button below if you are on your phone.</p>
+<div class="choices hidden" id="ark-choice" role="radiogroup" aria-label="How do you want to pay?">
+<button class="choice on" id="pick-ln" type="button" role="radio" aria-checked="true" title="Lightning: a fast way to send Bitcoin with a tiny fee. Your wallet must support it. (Technical: a Lightning invoice.)"><span class="tick" aria-hidden="true"></span><span>Lightning (fast)</span></button>
+<button class="choice" id="pick-ark" type="button" role="radio" aria-checked="false" title="Ark: a newer, fast way to send Bitcoin. Your wallet must support it. (Technical: an Ark address.)"><span class="tick" aria-hidden="true"></span><span>Ark (also fast)</span></button>
+</div>
+<p class="lead" id="lead"><b>Pay from your Bitcoin wallet app.</b> Scan this code with it, or tap the button below if you are on your phone.</p>
+<div class="ark-amount hidden" id="ark-amount" role="note">
+<p class="aa-top">Your wallet will ask how much to send. Type exactly:</p>
+<p class="aa-num" id="ark-sats"></p>
+<p class="aa-why">An Ark code does not carry the amount, so you have to enter it yourself.</p>
+<button class="btn small" id="copy-ark-amount" type="button">Copy amount</button>
+</div>
 <div class="qr" id="qr">Use the button below to pay.</div>
+<p class="tab-help hidden" id="tab-help"></p>
 <p class="method" id="method"></p>
 <p class="ln-fee hidden" id="ln-fee"></p>
 <a class="btn primary hidden" id="open-wallet" href="#">Open in my wallet app</a>
-<button class="btn" id="copy-btn" type="button">Copy payment details</button>
-<details id="other">
-<summary>Other ways to pay</summary>
-<div class="tabs" role="tablist" aria-label="Way to pay">
-<button class="tab" role="tab" id="tab-ln" aria-selected="false" aria-controls="panel" hidden title="Lightning: a fast way to send small Bitcoin payments, usually with a tiny fee. (Technical: a BOLT 11 invoice.)">Lightning (fast)</button>
-<button class="tab" role="tab" id="tab-bip321" aria-selected="true" aria-controls="panel" title="One code that tries to work with any wallet. (Technical: a BIP 321 payment link.)">One code, any wallet</button>
-<button class="tab" role="tab" id="tab-ark" aria-selected="false" aria-controls="panel" title="Ark: a newer, fast way to send Bitcoin. Your wallet must support it. (Technical: an Ark address.)">Ark (fast)</button>
-<button class="tab" role="tab" id="tab-chain" aria-selected="false" aria-controls="panel" title="On-chain: the regular Bitcoin network. Works with every wallet but is slower. (Technical: a BIP 21 payment link.)">Regular Bitcoin (slower)</button>
-</div>
-<p class="tab-help" id="tab-help"></p>
-</details>
+<button class="btn" id="copy-btn" type="button">Copy invoice</button>
 <details>
 <summary>Show payment details</summary>
 <button class="address" id="address" type="button" title="Tap to copy">—</button>
@@ -69,176 +45,14 @@ details{margin-top:16px}summary{cursor:pointer;color:var(--muted);font-size:14px
 <summary>Help</summary>
 <p><b>I need a Bitcoin wallet.</b> You pay from a Bitcoin wallet app on your phone that already holds some bitcoin. If you do not have one, go back to the shop and choose another way to pay.</p>
 <p><b>What is a sat?</b> A tiny piece of a bitcoin. 100 million sats make one bitcoin.</p>
-<p><b>Which way should I choose?</b> We start with Lightning, which is fast and usually costs a tiny fee. If your wallet cannot pay Lightning, open "Other ways to pay": "One code, any wallet" works with most wallets, Ark is fast, and regular Bitcoin works everywhere but can take 10 to 60 minutes to confirm.</p>
+<p><b>Which way should I choose?</b> We start with Lightning, which is fast and usually costs a tiny fee. If your wallet cannot pay Lightning but supports Ark, choose "Ark (also fast)" at the top of the payment box. You can switch back to Lightning at any time. This store does not take regular Bitcoin payments.</p>
 <p><b>Why is there a timer?</b> The price of bitcoin moves, so the store holds today's price for a short time. If it runs out, go back to the shop and start again.</p>
-<p><b>Technical details.</b> "One code, any wallet" is a BIP 321 payment link: one code carrying a regular Bitcoin address (BIP 21), plus a Lightning invoice (BOLT 11) and an Ark address when available, so your wallet can use the method it supports best. "Regular Bitcoin" is an on-chain payment (BIP 21 link), settled when it has the confirmations the store requires.</p>
+<p><b>Technical details.</b> The code is a Lightning invoice (BOLT 11) until you choose "Ark (also fast)", which shows an Ark address instead.</p>
 <p><b>I paid but it still says waiting.</b> Give it a minute. If nothing changes, contact the store and tell them the time you paid.</p>
 </details>
 <footer><p>Bitcoin payments cannot be reversed, so refunds are up to the store. We do not ask for an account or email, and we do not track you.</p></footer>
 </main>
 <script src="/assets/qr.js"></script>
-<script>
-(function () {
-"use strict";
-var id = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
-function $(x) { return document.getElementById(x); }
-var els = { method: $("method"), store: $("store-name"), amount: $("amount"), sats: $("sats"), cd: $("countdown"), addr: $("address"), st: $("status"), fee: $("ln-fee"), banner: $("test-banner"), back: $("back"), backLink: $("back-link"), open: $("open-wallet"), copy: $("copy-btn"), help: $("tab-help") };
-var tabs = { bip321: $("tab-bip321"), ln: $("tab-ln"), ark: $("tab-ark"), chain: $("tab-chain") };
-// Default = the combined payment link (one QR that most wallets understand).
-// The per-method tabs are a second choice under "Other ways to pay".
-var s = { tab: "bip321", data: null, ln: null, uri: "", deadline: 0, poll: null, delay: 1000, t0: Date.now() };
-var methodName = { ln: "Lightning", bip321: "one code for any wallet", ark: "Ark", chain: "regular Bitcoin" };
-var helpText = {
-  bip321: "This one code carries every way to pay; your wallet picks the one it supports best.",
-  ln: "Lightning is fast and usually costs a tiny fee. Your wallet must support Lightning.",
-  ark: "Ark is fast and adds no extra fee. Your wallet must support Ark.",
-  chain: "Regular Bitcoin works with every wallet, but it can take 10 to 60 minutes to confirm."
-};
-function setStatus(t, k) { els.st.textContent = t; els.st.className = "status" + (k ? " " + k : ""); }
-// QR from the vendored generator (assets/qr.js, same-origin so the CSP holds).
-// Rendered as an <img> data URI: no innerHTML. On failure fall back to text.
-function drawQr(text) {
-  var box = $("qr");
-  try {
-    if (!text || !window.ebpQrSvg) throw 0;
-    var img = document.createElement("img");
-    img.alt = "QR code for this payment";
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(window.ebpQrSvg(text));
-    box.replaceChildren(img); box.classList.add("on");
-  } catch (e) {
-    box.textContent = "Use the button below to pay."; box.classList.remove("on");
-  }
-}
-// A link that opens the customer's wallet app, for the chosen way to pay.
-// "1,000 sats ($0.40)" when the server knows a dollar price (and the shop is not already pricing in dollars).
-function fmtSats(n) {
-  n = Number(n);
-  var out = n.toLocaleString("en-US") + " sats";
-  var rate = s.data && Number(s.data.usd_per_btc);
-  if (!(rate > 0) || !isFinite(n) || (s.data.fiat_currency || "").toUpperCase() === "USD") return out;
-  var usd = Math.abs(n) / 1e8 * rate;
-  return out + " (" + (usd > 0 && usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })) + ")";
-}
-function walletLink(shown) {
-  if (!shown) return "";
-  if (s.tab === "bip321") return /^bitcoin:/i.test(shown) ? shown : "";
-  if (s.tab === "ln") return "lightning:" + shown;
-  if (s.tab === "chain" && s.data && s.data.amount_sats) return "bitcoin:" + shown + "?amount=" + (Number(s.data.amount_sats) / 1e8).toFixed(8);
-  return "";
-}
-function render() {
-  var m = { bip321: s.uri, ln: s.ln && s.ln.bolt11, ark: s.data && s.data.ark_address, chain: s.data && s.data.onchain_address };
-  var shown = (s.data ? m[s.tab] : "") || "";
-  els.addr.textContent = shown || "—";
-  drawQr(shown);
-  var link = walletLink(shown);
-  if (link) { els.open.href = link; els.open.classList.remove("hidden"); } else { els.open.classList.add("hidden"); }
-  els.method.textContent = shown ? "Paying with " + methodName[s.tab] + (Object.keys(tabs).filter(function (j) { return !tabs[j].hidden; }).length > 1 ? ". Not what your wallet supports? Open \u201cOther ways to pay\u201d." : ".") : "";
-  els.help.textContent = helpText[s.tab] || "";
-  els.help.classList.toggle("hidden", !helpText[s.tab]);
-  if (s.tab === "ln" && s.ln && typeof s.ln.fee_estimate_sat === "number" && s.ln.fee_estimate_sat > 0) {
-    // The Lightning invoice already includes the fee (the customer pays it).
-    els.fee.textContent = "Lightning adds a small network fee of about " + fmtSats(s.ln.fee_estimate_sat) +
-      ", so your wallet will show " + fmtSats(Number(s.data.amount_sats) + s.ln.fee_estimate_sat) +
-      ". The fee goes to the network, not to this store.";
-    els.fee.classList.remove("hidden");
-  } else { els.fee.classList.add("hidden"); }
-}
-function select(k) {
-  s.tab = k;
-  Object.keys(tabs).forEach(function (j) { tabs[j].setAttribute("aria-selected", String(j === k)); });
-  render();
-}
-Object.keys(tabs).forEach(function (k) { tabs[k].addEventListener("click", function () { select(k); }); });
-function copyNow() {
-  var t = els.addr.textContent;
-  if (t === "—") return;
-  var done = function () { var o = els.copy.textContent; els.copy.textContent = "Copied!"; setTimeout(function () { els.copy.textContent = "Copy payment details"; }, 1500); };
-  try { navigator.clipboard.writeText(t).then(done, function () {}); } catch (e) {}
-}
-els.addr.addEventListener("click", copyNow);
-els.copy.addEventListener("click", copyNow);
-// Once a payment is finished (paid, expired or cancelled) the pay details go
-// away, so nobody sends money to a request that is no longer open.
-function closeCard() { $("pay-card").classList.add("hidden"); els.cd.textContent = ""; s.deadline = 0; }
-function goBackLabel(text) {
-  if (s.back) { els.backLink.textContent = text; els.back.classList.remove("hidden"); }
-}
-fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "application/json" } })
-  .then(function (r) { return r.ok ? r.json() : null; })
-  .then(function (d) {
-    if (!d) { setStatus("We could not find this payment. Please go back to the shop and try again.", "err"); return; }
-    s.data = d; s.uri = d.bip321 || ""; s.deadline = d.expires_at_unix || 0;
-    if (d.lightning && d.lightning.bolt11) { s.ln = d.lightning; tabs.ln.hidden = false; }
-    // Lightning first when there is an invoice for it; otherwise the one combined code.
-    s.tab = s.ln ? "ln" : "bip321";
-    Object.keys(tabs).forEach(function (j) { tabs[j].setAttribute("aria-selected", String(j === s.tab)); });
-    // On-chain is off by default (server config onchain_rail_enabled): hide its tab.
-    if (!d.onchain_enabled) tabs.chain.hidden = true;
-    if (d.test_mode) els.banner.classList.remove("hidden");
-    els.store.textContent = d.store_name || "This store";
-    // Only plain http(s) links are ever followed (the server checks too).
-    if (d.return_url && /^https?:\/\//i.test(d.return_url)) {
-      s.back = d.return_url;
-      els.backLink.href = d.return_url;
-      goBackLabel("Back to " + (d.store_name || "the shop"));
-    }
-    var satTip = "sats are tiny pieces of a bitcoin: 100 million sats make one bitcoin.";
-    els.amount.textContent = d.fiat_amount ? d.fiat_currency + " " + d.fiat_amount : fmtSats(d.amount_sats);
-    els.sats.textContent = (d.fiat_amount ? "about " : "") + fmtSats(d.amount_sats);
-    els.sats.title = satTip;
-    render();
-  })
-  .catch(function () { setStatus("We could not load this payment. Please check your connection, or go back to the shop and try again.", "err"); });
-setInterval(function () {
-  if (!s.deadline) return;
-  var left = Math.max(0, s.deadline - Math.floor(Date.now() / 1000));
-  els.cd.textContent = left > 0 ? "Price held for " + Math.floor(left / 60) + ":" + ("0" + (left % 60)).slice(-2) : "";
-}, 1000);
-// Poll /status ~1/s while pending, stop on paid/expired, back off (x2, cap
-// 30s) after 5 minutes.
-function stop() { if (s.poll) { clearTimeout(s.poll); s.poll = null; } }
-function again() {
-  if (Date.now() - s.t0 > 300000) s.delay = Math.min(s.delay * 2, 30000);
-  s.poll = setTimeout(poll, s.delay);
-}
-function poll() {
-  fetch("/i/" + encodeURIComponent(id) + "/status", { headers: { "accept": "application/json" } })
-    .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (b) {
-      if (!b) throw 0;
-      if (b.status === "paid" || b.status === "overpaid") {
-        setStatus("Paid. Thank you! " + (b.status === "overpaid" ? "You sent a little extra, so please contact the store about the difference. " : "") + "Bitcoin payments cannot be reversed, so any refund is up to the store.", "ok");
-        els.backLink.classList.add("done"); goBackLabel("Done: return to " + (s.data && s.data.store_name ? s.data.store_name : "the shop"));
-        closeCard();
-        return stop();
-      }
-      if (b.status === "underpaid") {
-        setStatus("We received part of your payment, but not all of it. Please contact the store so they can help.", "warn");
-        return again();
-      }
-      if (b.status === "pending" && b.onchain_confirmations !== null && b.onchain_confirmations !== undefined) {
-        setStatus("We can see your payment. Now waiting for the Bitcoin network to confirm it (" + b.onchain_confirmations + " of " + b.onchain_confirmations_required + " confirmations). This usually takes 10 to 60 minutes. You can keep this page open.", "");
-        return again();
-      }
-      if (b.status === "expired") {
-        setStatus("This payment request has expired, so the price is no longer held. Please go back to the shop and start a new payment. If you already paid, contact the store.", "err");
-        goBackLabel("Back to " + (s.data && s.data.store_name ? s.data.store_name : "the shop") + " to try again");
-        closeCard();
-        return stop();
-      }
-      if (b.status === "cancelled") {
-        setStatus("This payment request was cancelled, so please do not send money to it. Go back to the shop and start a new payment. If you already paid, contact the store.", "err");
-        goBackLabel("Back to " + (s.data && s.data.store_name ? s.data.store_name : "the shop") + " to try again");
-        closeCard();
-        return stop();
-      }
-      again();
-    })
-    .catch(again);
-}
-poll();
-})();
-</script>
+<script src="/assets/checkout.js"></script>
 </body>
 </html>

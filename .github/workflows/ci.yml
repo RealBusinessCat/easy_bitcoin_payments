@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
@@ -28,6 +30,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
         run: cargo fmt --all -- --check
+
+      - name: SQL values are bound, never pasted into the query text
+        run: python3 scripts/check_sql_safety.py
 
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -58,6 +63,41 @@ jobs:
       # (server mocked; also needs the browser installed above).
       - name: Checkout page states
         run: python3 tests/e2e/checkout_states.py
+
+      # The setup wizard's new behaviours (restore question, word counter, Copy
+      # buttons, loading labels), server mocked.
+      - name: Setup wizard states
+        run: python3 tests/e2e/setup_wizard_states.py
+
+      # The admin page's confirmations, messages and retry buttons, server mocked.
+      - name: Admin page states
+        run: python3 tests/e2e/dashboard_states.py
+
+      # The Home tab's Update card: two decisions, signature and versions shown first, clear refusals.
+      - name: Update card states
+        run: python3 tests/e2e/update_card.py
+
+      # The Home tab's payment cheer: quiet on first look, once a minute at most, fails quietly.
+      - name: Payment cheer
+        run: python3 tests/e2e/payment_cheer.py
+
+      # The Invoices tab (in testing): off until turned on, text without the customer
+      # name, the picture, the send-privately warning, copy, run-out Lightning.
+      - name: Invoices tab
+        run: python3 tests/e2e/invoices_tab.py
+      - name: Settings, Use your own address (in testing)
+        run: python3 tests/e2e/own_address.py
+
+      # Settings, "Where your money goes": current address in groups, Ark / On-chain cards,
+      # the matching card selected when an address is pasted.
+      - name: Payout form
+        run: python3 tests/e2e/payout_form.py
+
+      # Real-money (mainnet) wording and guards on the setup and admin pages,
+      # server mocked: the tick-box, the REAL MONEY banners, address hints and the
+      # danger box, the emergency withdrawal being off.
+      - name: Mainnet screens
+        run: python3 tests/e2e/mainnet_screens.py
 
       # Mistakes in settings or commands: a plain message, never a crash.
       - name: Startup and command-line mistakes
@@ -90,6 +130,7 @@ jobs:
         run: |
           for f in $(find integrations -name '*.php'); do php -l "$f" >/dev/null; done
           php integrations/woocommerce/tests/core-test.php
+          php integrations/woocommerce/tests/hourly-check-test.php
           # The plugin's version must agree in all three places it is written.
           d=integrations/woocommerce/ebp-bitcoin
           v1=$(sed -n 's/^ \* Version: *//p' "$d/ebp-bitcoin.php")
@@ -123,6 +164,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The packages named in deploy/cloud-init.yaml must exist on the image a
       # beginner picks (Ubuntu 24.04). A typo here would break every install.
@@ -136,7 +179,7 @@ jobs:
           PY
           )"
           echo "packages: $pkgs"
-          docker run --rm ubuntu:24.04 bash -c "apt-get update -qq && apt-get install -s $pkgs | tail -3"
+          docker run --rm ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289 bash -c "apt-get update -qq && apt-get install -s $pkgs | tail -3"
 
       # The real script, real compose stack, real Caddy: only the public
       # certificate is replaced by Caddy's local one (domain `localhost`).
@@ -166,6 +209,11 @@ jobs:
           echo "http redirects to: $loc"
           case "$loc" in https://localhost*) ;; *) echo "plain http must redirect to https"; exit 1;; esac
 
+      # docker-compose.yml locks the containers down; this proves it on the real running
+      # stack, and starts the wallet program (barkd) under the same limits.
+      - name: The container is locked down and the wallet program still runs
+        run: sudo /opt/ebp/scripts/verify_container_lockdown.sh --with-barkd
+
       - name: Re-running keeps the saved address
         run: |
           sudo EBP_SKIP_SYSTEM=1 EBP_CURL_OPTS=-k EBP_INFO_FILE=/tmp/ebp-info2.txt \
@@ -183,16 +231,27 @@ jobs:
         run: docker compose logs --no-color --tail 80 || true
 
   upgrade:
-    name: upgrade + backup/restore (previous build to this build)
+    name: upgrade + backup/restore (${{ matrix.name }} to this build)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest build kept in the test: before the audit log, admin
+          # login and most migrations, so every migration runs in one go.
+          - name: oldest build
+            baseline: 6681165
+          # The last release people actually run. Move this forward with every
+          # release (RC_CHECKLIST.md), so each update is tested from where
+          # testers really are.
+          - name: last release
+            baseline: v0.3.4-rc1
     env:
-      # The "previous release" until a real one exists: the build from before
-      # the audit log, admin login and later migrations. Move this forward to
-      # the last published release tag once there is one.
-      BASELINE_REF: 6681165
+      BASELINE_REF: ${{ matrix.baseline }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Check out the previous version beside this one
         run: git worktree add /tmp/ebp-old "$BASELINE_REF"
@@ -211,27 +270,27 @@ jobs:
         run: python3 tests/upgrade/run_upgrade.py /tmp/ebp-old/target/release/ebp target/release/ebp
 
   docker:
-    name: docker image builds (amd64 + arm64)
+    name: docker image builds (amd64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      # Both release architectures, so a build that only works on the CI
-      # runner's native arch (or regresses on arm64, the tester's VPS arch)
-      # fails here — never on a tester's first `docker compose build`.
-      # Slow on purpose: the arm64 half runs under QEMU (expect 20–40 min).
-      - name: Build image (amd64 + arm64)
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # x86-64 only for now (the DigitalOcean target); arm64 returns at v1.0
+      # (docs/KNOWN_ISSUES.md). A build that fails here fails before a
+      # tester's first `docker compose build`.
+      - name: Build image (amd64)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: false
           tags: easy-bitcoin-payments:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # The multi-arch build above only proves the image BUILDS. Load the
+      # The build above only proves the image BUILDS. Load the
       # amd64 managed image (the default, beginner-facing target) and run it:
       # the binary starts, and the checksum-pinned barkd inside it runs.
       - name: Smoke-run the managed image (amd64)
@@ -254,30 +313,76 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Checks Cargo.lock against the RustSec advisory database. A known
       # vulnerability in any dependency fails the build; warnings (for
       # example an unmaintained crate) are reported but do not.
       # Always the latest cargo-audit: an old one cannot parse newer
       # advisory-database entries and fails before checking anything.
+      # quinn (HTTP/3) is listed in Cargo.lock only because reqwest names it
+      # behind a feature we do not turn on (Cargo keeps such entries in the
+      # lockfile). This proves it, and its extra rand/getrandom family, are
+      # not part of what we build. If this ever fails, a feature change
+      # pulled HTTP/3 in: turn it back off rather than shipping it.
+      - name: HTTP/3 (quinn) is not compiled in
+        run: |
+          if cargo tree --locked -e normal,build --prefix none | grep -E '^(quinn|quinn-proto|quinn-udp) '; then
+            echo "quinn is part of the build. See the comment above this step."; exit 1
+          fi
+          echo "quinn is in Cargo.lock only, not in the build."
       - name: Install cargo-audit
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-audit
 
       - name: Audit Cargo.lock
         run: cargo audit
+      # Every crate comes from crates.io (no git or other registries), no
+      # wildcard versions, and no OpenSSL. Settings and reasons: deny.toml.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-deny
+      - name: Crate sources and bans (cargo deny)
+        run: cargo deny --locked check sources bans
 
   shellcheck:
     name: shellcheck (scripts)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Shellcheck every shipped script
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
           shellcheck -S warning scripts/*.sh
       - name: Automatic-https helper writes the right settings
         run: bash scripts/test_start_https.sh
+      - name: The update script refuses downgrades, bad digests and bad signatures
+        run: bash scripts/test_update.sh
+      - name: The update helper reads requests strictly, never goes backwards, installs only the approved digest
+        run: bash scripts/test_update_helper.sh
+      - name: address helper (moving to your own domain)
+        run: bash scripts/test_address_helper.sh
+      - name: The pinned cosign (if any) still matches its fingerprint
+        run: bash scripts/get-cosign.sh --check
+      - name: install.sh pins the same cosign as get-cosign.sh
+        run: |
+          for v in COSIGN_VERSION COSIGN_SHA256_AMD64; do
+            a=$(grep "^$v=" scripts/get-cosign.sh); b=$(grep "^$v=" scripts/install.sh)
+            [ -n "$a" ] && [ "$a" = "$b" ] || { echo "$v differs: get-cosign.sh '$a' vs install.sh '$b'"; exit 1; }
+          done
+      # The real thing, against real published releases: download, check the
+      # signature for that exact tag, check the sum, install.
+      - name: install.sh installs a real release only after checking its signature
+        run: |
+          for v in 0.3.1 latest; do
+            d="$RUNNER_TEMP/inst-$v"
+            EBP_INSTALL_DIR="$d" bash scripts/install.sh "$v"
+            "$d/ebp" --help | grep -qi usage
+          done
       - name: Render blueprints keep a paid plan, a disk and manual deploys
         run: |
           python3 -m pip install --user pyyaml
@@ -288,17 +393,55 @@ jobs:
         run: |
           sudo apt-get install -y -qq cloud-init >/dev/null
           cloud-init schema --config-file deploy/cloud-init.yaml
+      - name: Container images are pinned by digest
+        run: |
+          # A tag can be moved upstream; a digest cannot. Every Dockerfile base
+          # image, every compose image and every public image CI pulls must
+          # carry @sha256:. On failure, print the current digest of each one
+          # so it can be checked and pasted in.
+          # (No pipe: CI's default shell has no pipefail, so `| tee` would
+          # hide a failure.)
+          if ! python3 scripts/check_image_pins.py > "$RUNNER_TEMP/pins.txt"; then
+            cat "$RUNNER_TEMP/pins.txt"
+            echo "Current digests (verify before pinning):"
+            for ref in $(sed -n 's/^  [^ ]*: //p' "$RUNNER_TEMP/pins.txt" | sort -u); do
+              d=$(docker buildx imagetools inspect "$ref" | sed -n 's/^Digest: *//p' | head -n 1)
+              echo "  $ref@$d"
+            done
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/pins.txt"
       - name: Caddyfile is valid
         run: |
-          docker run --rm -e EBP_DOMAIN=203-0-113-7.sslip.io \
+          # The same Caddy image the merchant's server runs.
+          caddy_image=$(sed -nE 's/^\s*image:\s*(caddy:[^ ]+).*/\1/p' docker-compose.yml)
+          # One name (a fresh install) and two (own domain plus the sslip.io backup).
+          for names in "203-0-113-7.sslip.io" "pay.myshop.com, 203-0-113-7.sslip.io"; do
+            docker run --rm -e EBP_SITE_NAMES="$names" \
+              -v "$PWD/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \
+              "$caddy_image" caddy validate --config /etc/caddy/Caddyfile
+          done
+          # Both names are served, and plain http passes only the check page on.
+          docker run --rm -e EBP_SITE_NAMES="pay.myshop.com, 203-0-113-7.sslip.io" \
             -v "$PWD/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \
-            caddy:2.10 caddy validate --config /etc/caddy/Caddyfile
+            "$caddy_image" caddy adapt --config /etc/caddy/Caddyfile > "$RUNNER_TEMP/caddy.json"
+          python3 - "$RUNNER_TEMP/caddy.json" <<'PY'
+          import json, sys
+          cfg = json.load(open(sys.argv[1]))
+          text = json.dumps(cfg)
+          assert "pay.myshop.com" in text and "203-0-113-7.sslip.io" in text, "both names served"
+          assert "/.well-known/ebp-check/*" in text, "check path passed on over plain http"
+          assert "https://{http.request.host}{http.request.uri}" in text, "everything else redirected to https"
+          print("Caddy serves both names; plain http only passes the check page on")
+          PY
 
   barkd-drift:
     name: barkd openapi drift check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check the barkd client's paths against the pinned OpenAPI spec
         run: bash scripts/check_barkd_drift.sh
 

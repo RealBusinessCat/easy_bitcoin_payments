@@ -14,6 +14,9 @@
 //!
 //! - one, several or all sources failing is fine: the median of those that
 //!   answered is used, and if none answered the last good price stays;
+//! - a price is only set from nothing (first start, or after an hour without
+//!   one) when at least two sources agree, so one wrong or hijacked source
+//!   can never set the price on its own;
 //! - a price is kept for up to 24 hours without a successful refresh, then
 //!   dollar amounts disappear and orders priced in a currency are refused
 //!   (orders priced in sats keep working);
@@ -51,8 +54,9 @@ pub const OLD_AFTER_SECS: i64 = 3_600;
 const MAX_JUMP: f64 = 0.25;
 
 /// When only ONE source answered, its price is taken only if it is within
-/// this of a recent price (or there is no recent price at all). One source
-/// on its own can be wrong; two or more are checked by the median.
+/// this of a recent price. One source on its own can be wrong; two or more
+/// are checked by the median. With no recent price to compare against, at
+/// least two sources must agree within this of their median.
 const SINGLE_SOURCE_MAX_MOVE: f64 = 0.05;
 
 const SETTINGS_KEY: &str = "btc_price";
@@ -74,6 +78,26 @@ struct Entry {
     rate: f64,
     at: i64,
     sources: Vec<String>,
+}
+
+/// The saved price for `currency` straight from the database (what the price
+/// keeper last wrote), for bookkeeping at the moment a transfer is recorded.
+/// `None` when there is none or it is older than [`MAX_AGE_SECS`]: a missing
+/// price is left blank, never guessed.
+pub fn saved_quote(conn: &rusqlite::Connection, currency: &str, now: i64) -> Option<RateQuote> {
+    let json = crate::settings::get(conn, SETTINGS_KEY).ok()??;
+    let saved: BTreeMap<String, Entry> = serde_json::from_str(&json).ok()?;
+    let currency = currency.trim().to_uppercase();
+    let entry = saved.get(&currency)?;
+    if now - entry.at > MAX_AGE_SECS || !(entry.rate.is_finite() && entry.rate > 0.0) {
+        return None;
+    }
+    Some(RateQuote {
+        currency,
+        fiat_per_btc: entry.rate,
+        source: format!("median({})", entry.sources.join(",")),
+        quoted_at: entry.at,
+    })
 }
 
 /// The stored Bitcoin price. Create it with [`RateService::new`], then call
@@ -163,6 +187,16 @@ impl RateService {
         }
     }
 
+    /// The currencies that have a recent price right now, in the usual order
+    /// (USD first). Only what the server already looks up; never asks for more.
+    pub fn available_currencies(&self) -> Vec<String> {
+        CURRENCIES
+            .iter()
+            .filter(|c| self.quote(c).is_ok())
+            .map(|c| c.to_string())
+            .collect()
+    }
+
     /// Dollars per bitcoin for "(about $0.40)" labels, or `None` when unknown.
     pub fn usd_per_btc(&self) -> Option<f64> {
         self.quote("USD").ok().map(|q| q.fiat_per_btc)
@@ -196,15 +230,30 @@ impl RateService {
             let Some(rate) = median(answers.iter().map(|(_, r)| *r).collect()) else {
                 continue;
             };
-            if let Some(previous) = prices.get(&currency) {
-                let recent = now - previous.at < OLD_AFTER_SECS;
-                let moved = ((rate / previous.rate) - 1.0).abs();
+            let recent = prices
+                .get(&currency)
+                .filter(|previous| now - previous.at < OLD_AFTER_SECS)
+                .map(|previous| previous.rate);
+            if let Some(previous_rate) = recent {
+                let moved = ((rate / previous_rate) - 1.0).abs();
                 let limit = if answers.len() < 2 {
                     SINGLE_SOURCE_MAX_MOVE
                 } else {
                     MAX_JUMP
                 };
-                if recent && moved > limit {
+                if moved > limit {
+                    outcome.rejected.push(currency);
+                    continue;
+                }
+            } else {
+                // Nothing recent to compare with (first start, or an hour
+                // without a price): two sources must agree. Until they do, an
+                // older price (under a day) stays in use.
+                let agreeing = answers
+                    .iter()
+                    .filter(|(_, r)| ((r / rate) - 1.0).abs() <= SINGLE_SOURCE_MAX_MOVE)
+                    .count();
+                if agreeing < 2 {
                     outcome.rejected.push(currency);
                     continue;
                 }
@@ -560,6 +609,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_currencies_with_a_price_are_offered_in_the_usual_order() {
+        assert!(RateService::new().available_currencies().is_empty());
+        let r =
+            RateService::seeded_for_tests(&[("EUR", 60_000.0), ("USD", 65_000.0), ("XYZ", 1.0)]);
+        assert_eq!(r.available_currencies(), vec!["USD", "EUR"]);
+    }
+
+    #[test]
     fn fiat_amounts_beyond_the_money_supply_are_rejected() {
         // 95,000 per BTC: 1e12 fiat ≈ 1.05e7 BTC ≈ 1.05e15 sats is still
         // possible, but 1e13 fiat exceeds 21M BTC.
@@ -745,9 +802,19 @@ mod tests {
             "one wild source is ignored"
         );
 
+        // From nothing, one answer is not enough: one source can be wrong.
         let single = RateService::new();
-        single.merge(samples(&[("only", 77.0)]), now);
-        assert_eq!(single.usd_per_btc(), Some(77.0), "one answer is enough");
+        let out = single.merge(samples(&[("only", 77.0)]), now);
+        assert_eq!(out.rejected, vec!["USD".to_string()]);
+        assert_eq!(single.usd_per_btc(), None, "one answer alone sets no price");
+
+        // Two answers that disagree set nothing either; two that agree do.
+        let out = single.merge(samples(&[("a", 77.0), ("b", 99.0)]), now);
+        assert_eq!(out.rejected, vec!["USD".to_string()]);
+        assert_eq!(single.usd_per_btc(), None);
+        let out = single.merge(samples(&[("a", 77.0), ("b", 78.0), ("c", 400.0)]), now);
+        assert_eq!(out.updated, vec!["USD".to_string()]);
+        assert_eq!(single.usd_per_btc(), Some(78.0));
     }
 
     #[test]
@@ -771,11 +838,15 @@ mod tests {
         assert_eq!(out.updated, vec!["USD".to_string()]);
         assert_eq!(service.usd_per_btc(), Some(52_000.0));
 
-        // after an hour without a refresh, a big move is believed
+        // after an hour without a refresh, a big move is believed, but only
+        // when two sources agree on it; one alone leaves the older price
         service.write().get_mut("USD").unwrap().at -= OLD_AFTER_SECS + 5;
         let out = service.merge(samples(&[("a", 90_000.0)]), now);
+        assert_eq!(out.rejected, vec!["USD".to_string()]);
+        assert_eq!(service.usd_per_btc(), Some(52_000.0));
+        let out = service.merge(samples(&[("a", 90_000.0), ("b", 90_500.0)]), now);
         assert_eq!(out.updated, vec!["USD".to_string()]);
-        assert_eq!(service.usd_per_btc(), Some(90_000.0));
+        assert_eq!(service.usd_per_btc(), Some(90_250.0));
     }
 
     #[test]
@@ -883,5 +954,177 @@ mod tests {
         assert!(report.answered.is_empty());
         assert!(report.updated.is_empty());
         assert_eq!(service.usd_per_btc(), Some(100_100.0));
+    }
+
+    // Found by mutation testing (26 November 2026).
+    #[test]
+    fn fiat_to_sats_says_why_and_takes_its_exact_limits() {
+        let e = fiat_to_sats(f64::NAN, 60_000.0).unwrap_err();
+        assert!(
+            matches!(&e, AppError::BadRequest(m) if m.contains("positive")),
+            "{e:?}"
+        );
+        let e = fiat_to_sats(-3.0, 60_000.0).unwrap_err();
+        assert!(
+            matches!(&e, AppError::BadRequest(m) if m.contains("positive")),
+            "{e:?}"
+        );
+        // A bad price is our fault, not the customer's.
+        assert!(matches!(
+            fiat_to_sats(10.0, -5.0),
+            Err(AppError::Internal(_))
+        ));
+        assert!(matches!(
+            fiat_to_sats(10.0, f64::NAN),
+            Err(AppError::Internal(_))
+        ));
+        // Exactly 1 sat and exactly the whole money supply are allowed.
+        assert_eq!(fiat_to_sats(1.0, 100_000_000.0).unwrap(), 1);
+        assert_eq!(
+            fiat_to_sats(21_000_000.0, 1.0).unwrap(),
+            crate::invoice::MAX_INVOICE_SATS
+        );
+    }
+
+    #[test]
+    fn zero_sats_show_zero_dollars() {
+        assert_eq!(sats_with_usd(0, Some(60_000.0)), "0 sats ($0.00)");
+        assert_eq!(sats_with_usd(1, Some(60_000.0)), "1 sats (<$0.01)");
+    }
+
+    #[test]
+    fn every_source_has_a_web_address() {
+        for s in default_sources() {
+            assert!(s.url.starts_with("https://"), "{}", s.url);
+        }
+    }
+
+    #[test]
+    fn a_saved_price_from_the_future_or_older_than_the_one_held_is_ignored() {
+        let now = now_unix();
+        let future = RateService::new();
+        future.load_json(&format!(
+            r#"{{"USD":{{"rate":60000.0,"at":{},"sources":[]}}}}"#,
+            now + 3_600
+        ));
+        assert_eq!(
+            future.usd_per_btc(),
+            None,
+            "an hour in the future is ignored"
+        );
+        let near = RateService::new();
+        near.load_json(&format!(
+            r#"{{"USD":{{"rate":60000.0,"at":{},"sources":[]}}}}"#,
+            now + 60
+        ));
+        assert_eq!(
+            near.usd_per_btc(),
+            Some(60_000.0),
+            "a minute of clock skew is fine"
+        );
+        let zero = RateService::new();
+        zero.load_json(&format!(
+            r#"{{"USD":{{"rate":0.0,"at":{now},"sources":[]}}}}"#
+        ));
+        assert_eq!(zero.usd_per_btc(), None, "a price of zero is ignored");
+        let held = RateService::seeded_for_tests(&[("USD", 61_000.0)]);
+        held.load_json(&format!(
+            r#"{{"USD":{{"rate":1.0,"at":{},"sources":[]}}}}"#,
+            now - 600
+        ));
+        assert_eq!(
+            held.usd_per_btc(),
+            Some(61_000.0),
+            "an older saved price never replaces a newer one"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_saved_price_read_for_bookkeeping_is_checked() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let now = now_unix();
+        let at = |rate: f64, age: i64| {
+            format!(
+                r#"{{"USD":{{"rate":{rate},"at":{},"sources":[]}}}}"#,
+                now - age
+            )
+        };
+        for (json, want) in [
+            (at(60_000.0, 0), Some(60_000.0)),
+            (at(60_000.0, MAX_AGE_SECS), Some(60_000.0)),
+            (at(60_000.0, MAX_AGE_SECS + 1), None),
+            (at(-5.0, 0), None),
+            (at(0.0, 0), None),
+        ] {
+            let got = db
+                .call(move |c| {
+                    crate::settings::set(c, SETTINGS_KEY, &json)?;
+                    Ok(saved_quote(c, "usd", now).map(|q| q.fiat_per_btc))
+                })
+                .await
+                .unwrap();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_round_saves_new_prices_and_only_new_prices() {
+        let base = mock_server().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let saved = || {
+            let db = db.clone();
+            async move {
+                db.call(|c| crate::settings::get(c, SETTINGS_KEY))
+                    .await
+                    .unwrap()
+            }
+        };
+        let service = RateService::new();
+        let dead = vec![Source {
+            kind: SourceKind::Kraken,
+            url: format!("{base}/broken"),
+        }];
+        service.run_round(&client, &dead, &db).await;
+        assert_eq!(saved().await, None, "nothing new, nothing saved");
+        let good = vec![
+            Source {
+                kind: SourceKind::MempoolSpace,
+                url: format!("{base}/mempool"),
+            },
+            Source {
+                kind: SourceKind::Coinbase,
+                url: format!("{base}/coinbase"),
+            },
+        ];
+        service.run_round(&client, &good, &db).await;
+        let json = saved()
+            .await
+            .expect("new prices are saved for the next start");
+        let restarted = RateService::new();
+        restarted.load_json(&json);
+        assert_eq!(restarted.usd_per_btc(), Some(100_100.0));
+    }
+
+    #[test]
+    fn a_bad_price_shows_sats_only() {
+        // Second mutation run (26 November 2026).
+        assert_eq!(sats_with_usd(1_000, Some(-5.0)), "1,000 sats");
+        assert_eq!(sats_with_usd(1_000, Some(0.0)), "1,000 sats");
+        assert_eq!(sats_with_usd(1_000, Some(f64::NAN)), "1,000 sats");
+    }
+
+    #[test]
+    fn a_newer_saved_price_replaces_an_older_one() {
+        let held = RateService::seeded_for_tests(&[("USD", 61_000.0)]);
+        held.write().get_mut("USD").unwrap().at -= 600;
+        held.load_json(&format!(
+            r#"{{"USD":{{"rate":62000.0,"at":{},"sources":[]}}}}"#,
+            now_unix()
+        ));
+        assert_eq!(held.usd_per_btc(), Some(62_000.0));
     }
 }

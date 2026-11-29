@@ -9,6 +9,8 @@ labels: ""
 password, an API key, a signing secret, or your SETUP CODE.** If you are not sure,
 leave it out.
 
+> We only test with Google Chrome and Brave (with and without the Mullvad and Obscura VPNs) and do not plan to support other browsers. Please do not open issues about other browsers.
+
 ## What were you trying to do?
 (For example: "set up on DigitalOcean", "connect my WooCommerce shop", "pay a test order")
 
@@ -23,7 +25,7 @@ leave it out.
 - [ ] Paying from my wallet
 
 ## Helpful details
-- Version (the release you downloaded, for example v0.1.0-rc1):
+- Version (the release you downloaded, for example v0.2.0-rc3):
 - Hosting (DigitalOcean / other / my own computer):
 - Play-money (signet) or real money:
 - The text of the **Home** tab (the green/orange/red lines):
