@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.4-rc2 — Lightning labelled right, instant Invoices tab, a shorter Home, a 24-hour payout safety wait on real money, and a plugin warning that works on more hosts (29 November 2026)
+
+**No breaking changes and no database change.** You can go back to 0.3.4-rc1. Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
+
 **Seven small changes for users (a safety wait on real-money servers, update details in the activity log, the old-plugin warning on more hosts, a plain "safe to share" line on the doctor report, a faster Invoices tab, Lightning payments labelled Lightning, and a shorter Home page); the rest is tests and checks.**
 
 - **Real-money servers: a changed payout address always waits at least 24 hours.** Until now the wait came from a server setting (`EBP_PAYOUT_CHANGE_DELAY_SECS`, 24 hours unless someone changed it), and `0` made a change take effect at once. That setting could not be reached from the admin page, but a real-money server set to a short wait had no safety delay at all. Now a real-money server ignores any value under 24 hours and keeps a longer one. **Not breaking, and nothing for you to do:** the default was already 24 hours, so you are affected only if you set a shorter wait on a real-money server. Then the server logs one line at start-up, Home shows "Payout address changes always wait 24 hours here" until you remove the setting, and the doctor report says what was asked and what applies. Test (signet) servers are unchanged: the setting still works there, including `0`, which the automatic signet drill uses. The rule is one of the machine-checked payout rules (`src/payout_rule.rs`): the proofs show that on a real-money server the wait is never under 24 hours for any setting. No database change.
