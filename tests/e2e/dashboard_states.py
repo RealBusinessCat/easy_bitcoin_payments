@@ -296,6 +296,26 @@ def main():
 
         ok &= run_case(pw, "transfers: a held-back transfer that went out later says Sent later, not Waiting", sent_later_handler, c_sent_later)
 
+        def five_handler(path, req, calls):
+            if path == "/api/v1/admin/settlements":
+                kind = "upkeep" if "group=upkeep" in (req.url or "") else "transfers"
+                rows = []
+                for i in range(6):
+                    rows.append({"kind": "sweep_ark" if kind == "transfers" else "refresh", "amount_sats": 1001 + i, "status": "broadcast", "detail": None,
+                                 "destination": "ark1x", "created_at": "2026-11-2%dT20:36:20Z" % (9 - i), "sent_later": False})
+                return 200, rows
+            return signed_in(path, req, calls)
+
+        def c_five(p, pr, calls):
+            p.wait_for_timeout(300)
+            for box in ("#sweeps", "#upkeep"):
+                txt = p.inner_text(box)
+                want(pr, box + " shows the newest five", txt, "1,005")
+                if "1,006" in txt: pr.append(box + " shows a sixth row on the first page: " + txt)
+                want(pr, box + " offers older rows", txt, "Older")
+
+        ok &= run_case(pw, "Home: transfers and routine upkeep show only the 5 newest, with Older for the rest", five_handler, c_five)
+
         # On-chain transfers: pending with a mempool.space link, waiting with its reason.
         TXID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
         def onchain_handler(path, req, calls):

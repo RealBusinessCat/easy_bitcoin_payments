@@ -115,7 +115,7 @@ function when(s) { if (!s) return ""; var d = new Date(s); return isNaN(d) ? s :
 // buttons. Each list asks for one row more than a page so it knows whether an
 // older page exists.
 var PAGE = { orders: 0, deliveries: 0, audit: 0, sweeps: 0, upkeep: 0 };
-var PAGE_SIZE = { orders: 15, deliveries: 15, audit: 15, sweeps: 10, upkeep: 10 };
+var PAGE_SIZE = { orders: 15, deliveries: 15, audit: 15, sweeps: 5, upkeep: 5 };
 function pageQuery(key) { return "limit=" + (PAGE_SIZE[key] + 1) + "&offset=" + (PAGE[key] * PAGE_SIZE[key]); }
 // True (after asking again for page 1) when the page we were on no longer exists.
 function pageGone(key, count, reload) {
