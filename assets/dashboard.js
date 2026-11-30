@@ -2433,7 +2433,7 @@ function invShare(text, cv, name, msgId) {
 // While an open invoice is on screen, ask the server for it every 15 seconds, so the
 // owner can leave it up and watch it turn Paid. Stops when it closes or the tab changes.
 var INV_POLL_MS = 15000;
-function invStopWatch() { if (INV.watch) { clearInterval(INV.watch); INV.watch = null; } }
+function invStopWatch() { if (INV.watch) { clearInterval(INV.watch); INV.watch = null; } INV.waitTok = null; }
 function invSig(r) {
   return JSON.stringify([r.status, r.paid_sats, r.lightning_invoice, r.can_refresh_lightning,
     (r.payments || []).map(function (p) { return [p.amount_sats, p.counted, p.handled]; })]);
@@ -2449,18 +2449,33 @@ function invFetch(id) { return api("GET", "/api/v1/admin/invoices/" + encodeURIC
 function invWatch(r) {
   invStopWatch();
   if (!invOpen(r)) return;
-  var sig = invSig(r);
+  var sig = invSig(r), tok = {};
+  INV.waitTok = tok;
+  // The "time left" line ticks on its own; it asks the server for nothing.
   INV.watch = setInterval(function () {
     if (!INV.cur || INV.cur.id !== r.id || $("v-inv").classList.contains("hidden")) { invStopWatch(); return; }
     var left = $("inv-left"); if (left) left.textContent = invLeft(r);
-    if (document.hidden) return;
-    invFetch(r.id).then(function (x) {
-      if (!INV.cur || INV.cur.id !== r.id || invSig(x) === sig) return;
-      var nowPaid = x.status === "paid" || x.status === "overpaid";
-      renderInvoice(x); loadInvList();
-      if (nowPaid) say("inv-out-msg", "Paid. The money is in your wallet.");
-    }).catch(function () {});
   }, INV_POLL_MS);
+  // The server holds this request until the invoice changes (like the checkout page's), or for 15
+  // seconds, so a payment shows up at once. Answered at once by an older server: then wait a few
+  // seconds before asking again, as the old timer did.
+  var ask = function () {
+    if (INV.waitTok !== tok) return;
+    if (!INV.cur || INV.cur.id !== r.id || $("v-inv").classList.contains("hidden")) { invStopWatch(); return; }
+    if (document.hidden) { setTimeout(ask, 3000); return; }
+    var t0 = Date.now();
+    api("GET", "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "?wait=15&seen=" + encodeURIComponent(r.status) + "&got=" + (Number(r.paid_sats) || 0)).then(function (x) {
+      if (INV.waitTok !== tok) return;
+      if (invSig(x) !== sig) {
+        var nowPaid = x.status === "paid" || x.status === "overpaid";
+        renderInvoice(x); loadInvList();
+        if (nowPaid) say("inv-out-msg", "Paid. The money is in your wallet.");
+        return;
+      }
+      setTimeout(ask, Date.now() - t0 < 1000 ? INV_POLL_MS / 5 : 0);
+    }).catch(function () { setTimeout(ask, INV_POLL_MS / 3); });
+  };
+  ask();
 }
 
 // Fill the "new invoice" form from an earlier invoice (Invoice again, or the rest of a

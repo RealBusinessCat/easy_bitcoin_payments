@@ -116,7 +116,7 @@ const MAX_WAIT_SECS: u64 = 25;
 /// at once (the page then simply asks again a second later, as before).
 const MAX_WAITERS: usize = 500;
 
-static WAITERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+pub(crate) static WAITERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_WAITERS)));
 
 /// Does the answer still say what the page already shows?

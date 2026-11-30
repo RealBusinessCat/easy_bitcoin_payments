@@ -1350,11 +1350,13 @@ impl HistoryEntry {
                 .enumerate()
                 .map(|(index, d)| {
                     // Rail: an "invoice" destination is a Lightning receive
-                    // via the ASP gateway — its HTLC settles as an Ark VTXO,
-                    // so it rides the Ark rail (pinned by the LN drill).
+                    // via the ASP gateway. Its HTLC settles as an Ark VTXO, but
+                    // it is Lightning that the payer used, so it is recorded
+                    // as Lightning (the page says "by Lightning"). Money rules
+                    // treat it like Ark: they only tell on-chain apart.
                     // An "address" destination is arkon/offchain by prefix.
                     let rail = if d.kind == "invoice" {
-                        Rail::Ark
+                        Rail::Lightning
                     } else {
                         rail_from_address(&d.value)
                     };
@@ -2927,7 +2929,10 @@ mod tests {
             p.address
         );
         assert_eq!(p.amount_sats, 5000);
-        assert!(matches!(p.rail, Rail::Ark));
+        assert!(
+            matches!(p.rail, Rail::Lightning),
+            "a Lightning receive is recorded as Lightning, not Ark"
+        );
         assert!(
             p.vtxo_id.as_deref().unwrap_or("").contains(':'),
             "dedupe key is the HTLC outpoint"

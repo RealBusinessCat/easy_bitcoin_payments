@@ -925,6 +925,103 @@ async fn a_waiting_checkout_page_hears_about_a_payment_at_once() {
 }
 
 #[tokio::test]
+async fn an_open_invoice_on_the_invoices_tab_hears_about_a_payment_at_once() {
+    use std::time::{Duration, Instant};
+    let client = reqwest::Client::new();
+    let (base, state, _store, _key) = serve().await;
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let on = client
+        .post(format!("{base}/api/v1/admin/invoices/enabled"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(on.status(), 200);
+    let made: serde_json::Value = client
+        .post(format!("{base}/api/v1/admin/invoices"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .header("x-ebp-csrf", &csrf)
+        .json(&serde_json::json!({"sats": 3_000}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let url = format!("{base}/api/v1/admin/invoices/{id}");
+    let ask = |q: &str| {
+        let (client, url, cookie) = (client.clone(), format!("{url}?{q}"), cookie.clone());
+        async move {
+            let t = Instant::now();
+            let res = client
+                .get(url)
+                .header("host", "localhost")
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            let v: serde_json::Value = res.json().await.unwrap();
+            (v, t.elapsed())
+        }
+    };
+
+    // The page shows something else already: answered at once.
+    let (v, took) = ask("wait=15&seen=underpaid&got=0").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    // No wait asked for: answered at once, as before.
+    let (v, took) = ask("").await;
+    assert_eq!(v["status"], "pending");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+
+    // Nothing changed: held, then answered the moment the invoice is paid.
+    let waiting = tokio::spawn(ask("wait=15&seen=pending&got=0"));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!waiting.is_finished(), "held while nothing changed");
+    let paid = id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 3000 WHERE id = ?1",
+                [&paid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    easy_bitcoin_payments::wake::invoice_changed();
+    let (v, took) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("answered once paid")
+        .unwrap();
+    assert_eq!(v["status"], "paid");
+    assert_eq!(v["paid_sats"], 3000);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    // Nothing changes: answered when the wait runs out (never longer than 15 seconds, however
+    // long the page asks for).
+    let (v, took) = ask("wait=1&seen=paid&got=3000").await;
+    assert_eq!(v["status"], "paid");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // No sign-in is refused, as before.
+    let no_cookie = client
+        .get(format!("{url}?wait=1&seen=paid&got=3000"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cookie.status(), 401);
+}
+
+#[tokio::test]
 async fn every_response_carries_browser_hardening_headers() {
     let (base, _s, _store, _key) = serve().await;
     let client = reqwest::Client::new();

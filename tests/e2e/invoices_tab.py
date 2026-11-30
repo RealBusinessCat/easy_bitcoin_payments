@@ -92,6 +92,7 @@ def run(pw, name, steps, clock=False):
         if path.startswith("/api/v1/admin/invoices/") and req.method == "GET":
             iid = path.rsplit("/", 1)[1]
             state["gets"].append(iid)
+            state.setdefault("queries", []).append(req.url.split("?", 1)[1] if "?" in req.url else "")
             found = state["one"].get(iid) or next((x for x in state["list"] if x["id"] == iid), None)
             if found is None:
                 return route.fulfill(status=404, content_type="application/json", body="{}")
@@ -287,6 +288,9 @@ def main():
             # Nothing changed: the screen stays as it is.
             p.clock.fast_forward(16000); p.wait_for_timeout(300)
             if "inv_9" not in st["gets"]: pr.append("an open invoice on screen is asked for again")
+            # It asks the server to answer the moment the invoice changes, and says what it shows now.
+            if not any("wait=15" in q and "seen=pending" in q and "got=0" in q for q in st.get("queries", [])):
+                pr.append(f"an open invoice asks to be told when it changes: {st.get('queries')!r}")
             # The customer pays: it turns Paid by itself.
             paid = inv(9, status="paid")
             st["one"]["inv_9"] = paid; st["list"] = [paid]

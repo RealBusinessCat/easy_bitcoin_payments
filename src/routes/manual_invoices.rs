@@ -557,19 +557,71 @@ pub async fn fresh_lightning(
     Ok(Json(to_response(&m, &state, &auth.store.name)))
 }
 
-/// `GET /api/v1/admin/invoices/{id}` — one invoice, as it is now. The page
-/// asks every few seconds while an open invoice is on screen, so the owner
-/// sees it turn Paid. Readable even while the tab is off, like the list.
+/// What the Invoices tab may add to `GET /api/v1/admin/invoices/{id}` to be told the moment the
+/// invoice changes (the same wake-up the checkout page uses) instead of asking on a timer.
+#[derive(Debug, Default, Deserialize)]
+pub struct InvoiceWait {
+    /// Hold the answer up to this many seconds (at most [`MAX_WAIT_SECS`]) while nothing has
+    /// changed. Absent or 0: answer at once, as before.
+    wait: Option<u64>,
+    /// The status the page shows now.
+    seen: Option<String>,
+    /// The received sats the page shows now.
+    got: Option<i64>,
+}
+
+/// The longest an Invoices-tab request is held. Short on purpose: a change that sends no wake-up
+/// (a payment that is not counted, say) is then at most this late, as the old timer was.
+const MAX_WAIT_SECS: u64 = 15;
+
+/// Does the invoice still say what the page already shows?
+fn unchanged(m: &ManualInvoice, q: &InvoiceWait) -> bool {
+    q.seen.is_some()
+        && q.seen.as_deref() == Some(m.invoice.status.as_str())
+        && q.got.is_none_or(|g| g == m.invoice.paid_sats)
+}
+
+/// `GET /api/v1/admin/invoices/{id}` — one invoice, as it is now. The page asks while an open
+/// invoice is on screen, so the owner sees it turn Paid. With `?wait=15&seen=pending&got=0` the
+/// answer is held until the invoice changes (a payment is credited: see
+/// [`crate::wake::invoice_changed`]) or the wait runs out, so the page hears about a payment at
+/// once. Without `wait` it answers at once. Readable even while the tab is off, like the list.
 pub async fn get_one(
     State(state): State<AppState>,
     auth: OwnerAuth,
     Path(id): Path<String>,
+    Query(q): Query<InvoiceWait>,
 ) -> Result<Json<ManualInvoiceResponse>, AppError> {
+    // Listen before the first read, so a change in between is not missed.
+    let mut changes = crate::wake::invoices();
+    let mut stopping = crate::wake::shutdown();
     let store_id = auth.store.id.clone();
-    let m = state
-        .db
-        .call(move |conn| manual_invoice::get(conn, &store_id, &id)?.ok_or(AppError::NotFound))
-        .await?;
+    let load = || {
+        let (store_id, id) = (store_id.clone(), id.clone());
+        state
+            .db
+            .call(move |conn| manual_invoice::get(conn, &store_id, &id)?.ok_or(AppError::NotFound))
+    };
+    let mut m = load().await?;
+    let wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
+    if wait > 0 && unchanged(&m, &q) && !*stopping.borrow() {
+        // Beyond the limit, answer at once (the page then asks again a little later).
+        if let Ok(_slot) = crate::routes::checkout::WAITERS.clone().try_acquire_owned() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+            loop {
+                tokio::select! {
+                    changed = tokio::time::timeout_at(deadline, changes.changed()) => {
+                        m = load().await?;
+                        // Timed out, or some invoice changed and it is this one: answer.
+                        if !matches!(changed, Ok(Ok(()))) || !unchanged(&m, &q) {
+                            break;
+                        }
+                    }
+                    _ = stopping.changed() => break,
+                }
+            }
+        }
+    }
     Ok(Json(to_response(&m, &state, &auth.store.name)))
 }
 
