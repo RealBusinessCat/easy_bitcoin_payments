@@ -5468,10 +5468,12 @@ async fn the_invoices_tab_is_owner_only_off_by_default_and_numbers_invoices() {
     assert!(first["ark_address"].as_str().is_some_and(|a| !a.is_empty()));
     let created = chrono_secs(first["created_at"].as_str().unwrap());
     let expires = chrono_secs(first["expires_at"].as_str().unwrap());
-    assert_eq!(
-        expires - created,
-        24 * 3600,
-        "an invoice can be paid for 24 hours"
+    // `created_at` and `expires_at` come from two separate clock reads, so
+    // they can land either side of a second boundary: allow one second.
+    let paid_for = expires - created;
+    assert!(
+        (24 * 3600 - 1..=24 * 3600).contains(&paid_for),
+        "an invoice can be paid for 24 hours (got {paid_for} seconds)"
     );
 
     // A used number (any case) is refused; a typed label is fine; counting goes on.
