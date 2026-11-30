@@ -7,6 +7,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Stay on cosign-installer v3 until every server's update.sh checks the commit through
+      # cosign itself (see the comment in release.yml). A major bump changes the signature format.
+      - dependency-name: "sigstore/cosign-installer"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: cargo
     directory: /
     schedule:

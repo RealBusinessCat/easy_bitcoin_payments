@@ -48,11 +48,17 @@ F
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_WORK/cosign.log"
 [ "${FAKE_COSIGN_FAIL:-}" = 1 ] && exit 1
+# Like the real cosign: --certificate-github-workflow-sha X is refused unless the certificate says X.
+want=""; prev=""
+for a in "$@"; do [ "$prev" = --certificate-github-workflow-sha ] && want="$a"; prev="$a"; done
+[ -n "$want" ] && [ "$want" != "$FAKE_SHA" ] && exit 1
+# FAKE_NO_EXT=1: a newer signature format whose certificate fields cosign does not print.
+if [ "${FAKE_NO_EXT:-}" = 1 ]; then echo "[{\"critical\":{},\"optional\":{}}]"; exit 0; fi
 echo "[{\"critical\":{},\"optional\":{\"githubWorkflowSha\":\"${FAKE_SHA}\"}}]"
 F
   chmod +x "$work/bin/"*
   export FAKE_WORK="$work" FAKE_SHA="$sha" FAKE_REF="$REF_OK" FAKE_RUNNING="0.2.0-rc5"
-  unset FAKE_COSIGN_FAIL FAKE_START_FAILS
+  unset FAKE_COSIGN_FAIL FAKE_START_FAILS FAKE_NO_EXT
 }
 run() { PATH="$work/bin:$PATH" ./scripts/update.sh "$@" 2>&1 || true; }
 no_change() { # what: .env untouched and start.sh never ran
@@ -135,6 +141,22 @@ rm -rf "$work"; trap - EXIT
 new_sandbox; FAKE_SHA="$(rep b 40)"; export FAKE_SHA
 out="$(run --yes 0.2.1-rc1)"; printf '%s' "$out" | grep -q 'different commit' || fail "commit mismatch accepted: $out"
 no_change commit; echo "ok  commit mismatch refused"
+rm -rf "$work"; trap - EXIT
+
+# 8b. a signature in the newer format (cosign prints no certificate fields) is accepted when
+#     cosign itself confirms the tag's commit; this is the format release 0.3.4-rc2 was signed in
+new_sandbox; export FAKE_NO_EXT=1
+out="$(run --check 0.2.1-rc1)"
+printf '%s' "$out" | grep -q 'signature   : OK' || fail "newer signature format refused: $out"
+printf '%s' "$out" | grep -q "commit ${sha:0:12}" || fail "the commit was not shown for the newer format: $out"
+grep -q -- "--certificate-github-workflow-sha $sha" "$work/cosign.log" || fail "cosign was not asked to check the tag's commit: $(cat "$work/cosign.log")"
+no_change newformat; echo "ok  newer signature format accepted, commit checked by cosign"
+rm -rf "$work"; trap - EXIT
+
+# 8c. the same newer format, but built from another commit than the tag: refused
+new_sandbox; export FAKE_NO_EXT=1; FAKE_SHA="$(rep d 40)"; export FAKE_SHA
+out="$(run --yes 0.2.1-rc1)"; printf '%s' "$out" | grep -q 'different commit' || fail "newer format with a wrong commit accepted: $out"
+no_change newformat_commit; echo "ok  newer format with the wrong commit refused"
 rm -rf "$work"; trap - EXIT
 
 # 9. --check shows the facts and changes nothing; cosign got the exact identity

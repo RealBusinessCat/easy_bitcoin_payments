@@ -248,21 +248,37 @@ main() {
     fi
   fi
   local identity="https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${tag}"
+  # The files in this folder must come from the very commit the image was built from.
+  # So the tag's commit is read first, and the signature is checked FOR that commit:
+  # cosign refuses the image unless its certificate names exactly that commit. (The
+  # certificate's commit is not printed by every cosign version or signature format,
+  # so asking cosign to enforce it is the check that works for all of them.)
+  git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub" fetch_failed
+  local want_sha built_sha
+  want_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
+  [ -n "$want_sha" ] || die "the release files for $tag are not on GitHub (no such tag)" no_tag
   say "Checking the signature (this asks the public Sigstore service, so it needs internet)..."
   local out
   if ! out="$("$cosign" verify "$ref" \
         --certificate-identity "$identity" \
-        --certificate-oidc-issuer "$OIDC_ISSUER" 2>/dev/null)"; then
+        --certificate-oidc-issuer "$OIDC_ISSUER" \
+        --certificate-github-workflow-sha "$want_sha" 2>/dev/null)"; then
+    # Say which of the two things failed: the signature itself, or the commit.
+    if "$cosign" verify "$ref" \
+        --certificate-identity "$identity" \
+        --certificate-oidc-issuer "$OIDC_ISSUER" >/dev/null 2>&1; then
+      die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
+    fi
     die "the signature check FAILED for $ref. This image was not signed by this project's release workflow for $tag. It was not used. If you are sure a release exists, try again in a few minutes; otherwise do not update and tell the project." signature_failed
   fi
-  # The files in this folder must come from the very commit the image was built from.
-  git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub" fetch_failed
-  local want_sha built_sha
-  want_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
-  built_sha="$(printf '%s' "$out" | sed -n 's/.*"githubWorkflowSha" *: *"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
-  [ -n "$want_sha" ] || die "the release files for $tag are not on GitHub (no such tag)" no_tag
-  [ -n "$built_sha" ] || die "the signature did not say which commit built the image, so the files could not be matched to it" no_commit
-  [ "$want_sha" = "$built_sha" ] || die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
+  # Cosign accepted the image for exactly this commit. If it also prints the commit
+  # (older signature format), that must agree too.
+  built_sha="$want_sha"
+  local printed
+  printed="$(printf '%s' "$out" | sed -n 's/.*"githubWorkflowSha" *: *"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
+  if [ -n "$printed" ] && [ "$printed" != "$want_sha" ]; then
+    die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
+  fi
   S_COMMIT="$built_sha"
   S_RUN_URL="$(printf '%s' "$out" | grep -Eo "https://github\.com/${REPO}/actions/runs/[0-9]+(/attempts/[0-9]+)?" | head -n 1 || true)"
 

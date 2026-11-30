@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**One fix for users: the Update button could not install 0.3.4-rc2. Everything else is tests and checks.**
+
+- **The Update button now accepts releases signed in the newer format, and checks the commit through the signature checker itself.** Pressing Update on a server running 0.3.4-rc1 or older, for 0.3.4-rc2, stopped at "the signature did not say which commit built the image" and changed nothing (the safe outcome). The cause: 0.3.4-rc2 was signed with a newer version of the signing tool (cosign 3, brought in with the automatic update of a release tool), and that format does not print the commit the update script used to read. `scripts/update.sh` now reads the tag's commit first and asks cosign to accept the image only if its certificate names exactly that commit (`--certificate-github-workflow-sha`), which works for both formats and was checked against the real rc1 and rc2 images. If the signature is fine but the commit is not, it still says "the tag points at a different commit"; if the signature itself fails, it still says so. New tests cover the newer format, with the right and the wrong commit. **To keep older servers able to update:** the release workflow goes back to the signing tool that rc1 and earlier used (cosign-installer v3), and Dependabot is told not to move it to v4 until the new update script is what everyone runs. A server on 0.3.4-rc2 or older still has the old script, so the next release (0.3.4-rc3) is signed in the older format and installs with the Update button. **Not breaking, no database change.** To install rc2 itself, use the Console route in `docs/UPGRADING.md` with `--from-source`.
+
 ## 0.3.4-rc2 — Lightning labelled right, instant Invoices tab, a shorter Home, a 24-hour payout safety wait on real money, and a plugin warning that works on more hosts (29 November 2026)
 
 **No breaking changes and no database change.** You can go back to 0.3.4-rc1. Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
