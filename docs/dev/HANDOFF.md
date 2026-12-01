@@ -4,7 +4,7 @@ For a new developer or agent. Read this first, then [TECHNICAL.md](TECHNICAL.md)
 
 ## Where things stand (29 November 2026)
 
-- **Latest release:** `v0.3.4-rc1` (pre-release, 29 November 2026; payments show as paid in about a second, use your own address (in testing), bookkeeping files, doctor report, fuzz tests; no migration since 0.3.3-rc6; verified: checksums, build record, and CI rebuilds the download byte for byte). Earlier: `v0.3.3-rc6`, `v0.1.0-rc1`, `-rc2`,
+- **Latest release:** `v0.3.4-rc3` (pre-release, 30 November 2026; the Update button works again from every earlier version; it contains everything in `v0.3.4-rc2` (invoices turn Paid at once, Lightning invoice payments labelled Lightning, a shorter Home, a payout-address wait of at least 24 hours on real-money servers, machine-checked crediting and payout rules, a whole-server simulator); no migration since 0.3.4-rc1; deliberately signed the older way so rc1 and rc2 servers can read the signature, while its update script reads both formats; verified: checksums, signature and commit, image digest, build record, and CI rebuilds the download byte for byte). Earlier: `v0.3.4-rc2` (cannot be installed with the Update button from an older version), `v0.3.4-rc1`, `v0.3.3-rc6`, `v0.1.0-rc1`, `-rc2`,
   `v0.2.0-rc1` to `-rc5`, `v0.2.1-rc1`, `-rc2`, `v0.2.2-rc1`, `v0.3.0-rc1` to `-rc4`, `v0.3.1`, `v0.3.2-rc1` to `-rc3`, `v0.3.3-rc1` to `-rc5`. The release process is in
   [RC_CHECKLIST.md](RC_CHECKLIST.md); [CHANGELOG.md](../../CHANGELOG.md) says what is in each.
 - **Experimental.** Signet (play money) is the default; mainnet is opt-in and has been tried end

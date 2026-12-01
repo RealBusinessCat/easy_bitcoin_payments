@@ -283,7 +283,7 @@ jobs:
           # release (RC_CHECKLIST.md), so each update is tested from where
           # testers really are.
           - name: last release
-            baseline: v0.3.4-rc1
+            baseline: v0.3.4-rc3
     env:
       BASELINE_REF: ${{ matrix.baseline }}
     steps:
