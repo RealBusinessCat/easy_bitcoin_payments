@@ -147,7 +147,7 @@ jobs:
       # server still running an older update.sh needs that line to accept an update, so none of them
       # could install rc2 with the Update button. Move to installer v4 only after the update script
       # that checks the commit through cosign (0.3.4-rc3 and later) is what everyone runs.
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
         if: startsWith(github.ref, 'refs/tags/v')
 
       # Signing the checksum file covers every tarball listed in it.
@@ -217,7 +217,7 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
 
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3 (see the comment above: stay on v3)
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3 (see the comment above: stay on v3)
         if: startsWith(github.ref, 'refs/tags/v')
       # Keyless signature bound to THIS workflow's identity (no key to steal).
       - name: Sign the image by digest
