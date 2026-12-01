@@ -448,6 +448,23 @@ pub async fn create(
     if state.config.mode == "test" {
         metadata.insert("test".into(), serde_json::Value::Bool(true));
     }
+    // An invoice made in sats has no price in money. Keep the market price in US
+    // dollars from this moment, so the bookkeeping files can give it an estimated
+    // value (labelled as an estimate there). It changes nothing about what is owed
+    // or how the payment is counted, and is left out if no price is known.
+    if fiat_currency.is_none() {
+        if let Ok(q) = state.rates.quote("USD") {
+            metadata.insert(
+                "est_price".into(),
+                serde_json::json!({
+                    "currency": "USD",
+                    "rate": format!("{:.2}", q.fiat_per_btc),
+                    "source": q.source,
+                    "at": q.quoted_at,
+                }),
+            );
+        }
+    }
     let new_invoice = NewInvoice {
         id: invoice_id.clone(),
         store_id: auth.store.id.clone(),

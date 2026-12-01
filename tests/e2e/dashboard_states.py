@@ -232,7 +232,7 @@ def main():
 
         def acct_handler(path, req, calls):
             if path == "/api/v1/admin/exports/summary":
-                return 200, {"payments": 5, "currencies": [{"code": "EUR", "payments": 3}, {"code": "USD", "payments": 1}], "without_price": 2}
+                return 200, {"payments": 5, "currencies": [{"code": "EUR", "payments": 3, "estimated": 2, "not_valued": 1}, {"code": "USD", "payments": 1, "estimated": 4, "not_valued": 0}], "without_price": 2}
             if path.startswith("/api/v1/admin/exports/"):
                 asked.append(req.url)
                 return 200, "Date,Description,Amount"
@@ -243,7 +243,14 @@ def main():
             p.click("#fold-acct summary"); p.wait_for_timeout(400)
             opts = p.eval_on_selector_all("#acct-cur option", "els => els.map(e => e.value)")
             if opts != ["EUR", "USD"]: pr.append(f"currencies, most used first: {opts}")
-            want(pr, "note about payments made in sats", p.inner_text("#acct-note"), "2 payments were made in sats")
+            note = p.inner_text("#acct-note")
+            want(pr, "note about estimated payments", note, "2 payments were not priced in EUR")
+            want(pr, "note asks the owner to check", note, "estimated value: please check")
+            want(pr, "note about a payment with no price near it", note, "1 payment has no bitcoin price on record")
+            p.select_option("#acct-cur", "USD")
+            want(pr, "note follows the chosen currency", p.inner_text("#acct-note"), "4 payments were not priced in USD")
+            if "no bitcoin price on record" in p.inner_text("#acct-note"): pr.append("USD has nothing left out, the note should not say so")
+            p.select_option("#acct-cur", "EUR")
             p.select_option("#acct-dates", "intl")
             p.fill("#acct-from", "2026-11-01")
             p.click("#acct-qb"); p.wait_for_timeout(400)

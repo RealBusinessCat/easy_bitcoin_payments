@@ -9,7 +9,7 @@ use axum::Json;
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use crate::accounting::{self, DateStyle, Line};
+use crate::accounting::{self, DateStyle, Line, RatePoint};
 use crate::error::AppError;
 use crate::routes::AppState;
 
@@ -26,8 +26,16 @@ pub struct ExportQuery {
     pub to: Option<String>,
 }
 
-/// The payments, and the transfers to the owner's own wallet that went out.
-async fn load(state: &AppState) -> Result<(Vec<Line>, Vec<(i64, i64)>), AppError> {
+/// What the files are made from: the payments, the transfers to the owner's own
+/// wallet that went out, and every bitcoin price on record (to estimate a value for
+/// a payment that was not priced in the chosen currency).
+struct Loaded {
+    lines: Vec<Line>,
+    transfers: Vec<(i64, i64)>,
+    points: Vec<RatePoint>,
+}
+
+async fn load(state: &AppState) -> Result<Loaded, AppError> {
     state
         .db
         .call(|conn| {
@@ -63,7 +71,48 @@ async fn load(state: &AppState) -> Result<(Vec<Line>, Vec<(i64, i64)>), AppError
             let transfers = stmt
                 .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok((accounting::lines(&invoices, &labels), transfers))
+            // Every price on record, from any invoice (paid or not) and any
+            // transfer: when it was quoted, the currency, and the price per bitcoin.
+            let mut points = Vec::new();
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(rate_locked_at, created_at), fiat_currency, rate FROM invoices
+                 WHERE rate IS NOT NULL AND fiat_currency IS NOT NULL LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![crate::invoice::EXPORT_MAX_ROWS], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (at, currency, rate) in rows {
+                points.extend(RatePoint::from_text(at, &currency, &rate));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT created_at, fiat_currency, rate FROM settlements
+                 WHERE rate IS NOT NULL AND fiat_currency IS NOT NULL LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![crate::invoice::EXPORT_MAX_ROWS], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (at, currency, rate) in rows {
+                points.extend(RatePoint::from_text(at, &currency, &rate));
+            }
+            let lines = accounting::lines(&invoices, &labels);
+            let points = accounting::merged_points(&lines, &points);
+            Ok(Loaded {
+                lines,
+                transfers,
+                points,
+            })
         })
         .await
 }
@@ -100,17 +149,31 @@ fn currency_of(q: &ExportQuery, lines: &[Line]) -> Result<String, AppError> {
 }
 
 /// `GET /api/v1/admin/exports/summary` — what the files will hold: the currencies
-/// the payments were priced in (most used first) and how many have no price kept.
+/// to choose from (the ones payments were priced in, most used first, and USD), how
+/// many payments each would have to estimate or leave out, and how many have no
+/// price kept.
 pub async fn summary(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     super::admin::authorize(&state, &headers).await?;
-    let (lines, _) = load(&state).await?;
+    let Loaded { lines, points, .. } = load(&state).await?;
     let without_price = lines.iter().filter(|l| l.value_cents.is_none()).count();
-    let currencies: Vec<Value> = accounting::currencies(&lines)
+    let mut menu = accounting::currencies(&lines);
+    if !menu.iter().any(|(c, _)| c == "USD") {
+        menu.push(("USD".to_string(), 0));
+    }
+    let currencies: Vec<Value> = menu
         .into_iter()
-        .map(|(c, n)| json!({ "code": c, "payments": n }))
+        .map(|(c, n)| {
+            let (estimated, not_valued) = accounting::estimate_counts(&lines, &points, &c);
+            json!({
+                "code": c,
+                "payments": n,
+                "estimated": estimated,
+                "not_valued": not_valued,
+            })
+        })
         .collect();
     Ok(Json(json!({
         "payments": lines.len(),
@@ -131,7 +194,11 @@ pub async fn file(
     let (from, to) = (valid_day(&q.from)?, valid_day(&q.to)?);
     let tz = q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60);
     let style = DateStyle::parse(q.dates.as_deref());
-    let (all, transfers) = load(&state).await?;
+    let Loaded {
+        lines: all,
+        transfers,
+        points,
+    } = load(&state).await?;
     let currency = currency_of(&q, &all)?;
     let lines: Vec<Line> = all
         .into_iter()
@@ -139,11 +206,11 @@ pub async fn file(
         .collect();
     let (csv, name, made) = match kind.as_str() {
         "quickbooks.csv" => {
-            let m = accounting::quickbooks(&lines, &currency, tz, style);
+            let m = accounting::quickbooks(&lines, &points, &currency, tz, style);
             (m.csv.clone(), "ebp-quickbooks", Some(m))
         }
         "xero.csv" => {
-            let m = accounting::xero(&lines, &currency, tz, style);
+            let m = accounting::xero(&lines, &points, &currency, tz, style);
             (m.csv.clone(), "ebp-xero", Some(m))
         }
         "monthly.csv" => {
@@ -155,7 +222,7 @@ pub async fn file(
                 })
                 .collect();
             (
-                accounting::monthly(&lines, &transfers, &currency, tz),
+                accounting::monthly(&lines, &points, &transfers, &currency, tz),
                 "ebp-monthly-statement",
                 None,
             )
@@ -176,11 +243,11 @@ pub async fn file(
     )
         .into_response();
     if let Some(m) = made {
-        // What had to be left out, so the page can say so.
+        // How many are estimates, and how many have no value, so the page can say so.
         let h = resp.headers_mut();
         for (k, v) in [
             ("x-ebp-included", m.included),
-            ("x-ebp-other-currency", m.other_currency),
+            ("x-ebp-estimated", m.estimated),
             ("x-ebp-without-price", m.without_price),
         ] {
             if let Ok(v) = axum::http::HeaderValue::from_str(&v.to_string()) {

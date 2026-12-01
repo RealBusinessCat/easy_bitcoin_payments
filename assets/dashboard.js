@@ -990,20 +990,32 @@ function downloadCsv(btnId, msgId, url, prefix) {
 }
 $("csv-go").addEventListener("click", function () { downloadCsv("csv-go", "csv-msg", "/api/v1/invoices.csv", "ebp-payments-"); });
 // Files for bookkeeping: the currency menu lists what payments were priced in.
-var ACCT = { loaded: false, withoutPrice: 0 };
+var ACCT = { loaded: false, by: {} };
+function acctNote() {
+  var c = $("acct-cur").value || "", info = ACCT.by[c] || {};
+  var est = Number(info.estimated) || 0, none = Number(info.not_valued) || 0;
+  var t = "Each payment's value is the price it was made at. In QuickBooks or Xero, import the file into a bank account you keep for bitcoin payments.";
+  if (est) t += " " + est + (est === 1 ? " payment was" : " payments were") + " not priced in " + c + " (made in sats, or priced in another currency), so " + (est === 1 ? "its value is" : "their values are") + " a good-faith estimate from the bitcoin price at about that time. " + (est === 1 ? "It is" : "They are") + " in the files, labelled \"estimated value: please check\". Please check " + (est === 1 ? "it" : "them") + " against your own records before you use the files for your books or taxes. Each one says in the file which price it used.";
+  if (none) t += " " + none + (none === 1 ? " payment has" : " payments have") + " no bitcoin price on record within 3 days to estimate from. " + (none === 1 ? "It is" : "They are") + " still in the files, with the amount left blank and a note to look the price up for that date: please fill in " + (none === 1 ? "its value" : "their values") + " by hand.";
+  $("acct-note").textContent = t;
+}
 function loadAcct() {
   if (ACCT.loaded) return;
   api("GET", "/api/v1/admin/exports/summary").then(function (s) {
-    ACCT.loaded = true; ACCT.withoutPrice = Number(s.without_price) || 0;
+    ACCT.loaded = true; ACCT.by = {};
     var sel = $("acct-cur"); clear(sel);
-    var codes = (s.currencies || []).map(function (c) { return String(c.code); });
-    if (!codes.length) codes = ["USD"];
-    codes.forEach(function (c) { var o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o); });
+    var cur = s.currencies || [];
+    if (!cur.length) cur = [{ code: "USD" }];
+    cur.forEach(function (c) {
+      var code = String(c.code); ACCT.by[code] = c;
+      var o = document.createElement("option"); o.value = code; o.textContent = code; sel.appendChild(o);
+    });
     try { var lang = navigator.language || ""; $("acct-dates").value = /^en-US/.test(lang) ? "us" : "intl"; } catch (e) {}
-    if (ACCT.withoutPrice) $("acct-note").textContent = "Each payment's value is the price it was made at. " + ACCT.withoutPrice + (ACCT.withoutPrice === 1 ? " payment was" : " payments were") + " made in sats, with no price kept: they are left out of the QuickBooks and Xero files (add them by hand) and listed in the monthly statement in sats.";
+    acctNote();
   }).catch(function (e) { say("acct-msg", e.message, true); });
 }
 $("fold-acct").addEventListener("toggle", function () { if ($("fold-acct").open) loadAcct(); });
+$("acct-cur").addEventListener("change", acctNote);
 function acctDownload(btnId, kind, prefix) {
   var q = "?currency=" + encodeURIComponent($("acct-cur").value || "") + "&dates=" + encodeURIComponent($("acct-dates").value) +
     "&tz=" + encodeURIComponent(-new Date().getTimezoneOffset());
@@ -1015,8 +1027,8 @@ function acctDownload(btnId, kind, prefix) {
     .then(function (r) {
       if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
       if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error((j.error && j.error.message) || ("The server could not make the file (error " + r.status + ").")); });
-      var inc = r.headers.get("x-ebp-included"), other = Number(r.headers.get("x-ebp-other-currency") || 0), none = Number(r.headers.get("x-ebp-without-price") || 0);
-      return r.blob().then(function (blob) { return { blob: blob, inc: inc, other: other, none: none }; });
+      var inc = r.headers.get("x-ebp-included"), est = Number(r.headers.get("x-ebp-estimated") || 0), none = Number(r.headers.get("x-ebp-without-price") || 0);
+      return r.blob().then(function (blob) { return { blob: blob, inc: inc, est: est, none: none }; });
     })
     .then(function (x) {
       var a = document.createElement("a"), url = URL.createObjectURL(x.blob), d = new Date();
@@ -1027,8 +1039,8 @@ function acctDownload(btnId, kind, prefix) {
       var msg = "Your file is downloading.";
       if (x.inc !== null) {
         msg += " " + x.inc + (x.inc === "1" ? " payment" : " payments") + " in it.";
-        if (x.other) msg += " " + x.other + " priced in another currency " + (x.other === 1 ? "is" : "are") + " left out (choose that currency for them).";
-        if (x.none) msg += " " + x.none + " made in sats with no price kept " + (x.none === 1 ? "is" : "are") + " left out: add " + (x.none === 1 ? "it" : "them") + " by hand.";
+        if (x.est) msg += " " + x.est + (x.est === 1 ? " of them has" : " of them have") + " an estimated value (a good-faith guess, labelled in the file): please check " + (x.est === 1 ? "it" : "them") + " against your own records.";
+        if (x.none) msg += " " + x.none + (x.none === 1 ? " payment has" : " payments have") + " no bitcoin price on record within 3 days, so " + (x.none === 1 ? "its" : "their") + " amount is blank and the row says to look the price up: please fill " + (x.none === 1 ? "it" : "them") + " in by hand.";
       }
       say("acct-msg", msg);
     })
