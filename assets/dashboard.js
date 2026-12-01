@@ -545,6 +545,7 @@ function phoneBtn(label, fn, plain) {
 function phoneAct(path, body, done) {
   api("POST", path, body || {}).then(function (r) { done(null, r); }).catch(function (e) { done(e); });
 }
+var phoneTopicChanged = false;
 function renderPhone(box, a, onHome) {
   clear(box);
   if (a.state === "undecided") {
@@ -590,6 +591,13 @@ function renderPhone(box, a, onHome) {
   var t = el("div", a.topic, "secret"); t.id = "phone-topic"; box.appendChild(t);
   var c = el("button", "Copy"); c.type = "button"; c.setAttribute("data-copy", "phone-topic"); box.appendChild(c);
   box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts.", "muted"));
+  // Kept through re-draws (opening the tab draws it again) until a test alert gets through or
+  // alerts are turned off, so the "subscribe now" note cannot vanish before it is read.
+  if (phoneTopicChanged) {
+    var moved = el("p", "This is your NEW topic name. Your phone is not getting alerts yet: subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
+    moved.id = "phone-moved";
+    box.appendChild(moved);
+  }
   var link = "ntfy://" + host + "/" + a.topic;
   var q = el("p", "On the same phone as the ntfy app, you can instead tap: ", "muted");
   var ln = el("a", "open in ntfy"); ln.href = link; q.appendChild(ln);
@@ -601,6 +609,7 @@ function renderPhone(box, a, onHome) {
       b.disabled = false; msg.classList.remove("hidden");
       msg.className = "msg " + (e ? "bad" : "ok");
       msg.textContent = e ? e.message : "Sent. It should appear on your phone in a few seconds.";
+      if (!e) { phoneTopicChanged = false; var mv = $("phone-moved"); if (mv) mv.remove(); }
     });
   }));
   // Turning working alerts off, or using an own server, asks for a code, but only
@@ -611,7 +620,7 @@ function renderPhone(box, a, onHome) {
   box.appendChild(cw);
   row2.appendChild(phoneBtn("Turn phone alerts off", function (b) {
     phoneAct("/admin/alerts/disable", { code: phoneCode() }, function (e) {
-      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else loadPhone();
+      if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else { phoneTopicChanged = false; loadPhone(); }
     });
   }, true));
   box.appendChild(row2);
@@ -641,6 +650,48 @@ function renderPhone(box, a, onHome) {
   }, true);
   d.appendChild(sv);
   box.appendChild(d);
+  // A new topic name, for when the old one got out (a screenshot, a shared screen) or a lost phone
+  // is still subscribed. It stops alerts reaching the phone until it subscribes again, so the
+  // warning comes first and nothing happens until the owner presses the second, red button.
+  var nt = document.createElement("details"); nt.id = "phone-newtopic";
+  nt.appendChild(el("summary", "Make a new topic name (if the old one got out, or a phone was lost)"));
+  nt.appendChild(el("p", "Warning: your phone will stop getting alerts until you subscribe it to the new name. Do it on your phone right after you press the button, and then press \"Send a test alert\". We send one last message to the old topic saying that alerts moved, and nothing more after that, so anyone who knew the old name hears nothing from now on.", "msg bad"));
+  nt.appendChild(el("p", "If you do nothing after pressing it, you will not hear about problems with your payments on your phone. You will only see them here.", "muted"));
+  var nrow = el("div", "", "btns");
+  var ask = phoneBtn("Make a new topic name", function (b) {
+    b.disabled = false; ask.classList.add("hidden"); sure.classList.remove("hidden");
+  }, true);
+  nrow.appendChild(ask);
+  nt.appendChild(nrow);
+  // The same three things, in the same order, as the payout address and the other protected
+  // actions: the admin password, then the code from the authenticator app (only while two-step
+  // sign-in is on; "Use a passkey instead" appears under it by itself), then the buttons.
+  var sure = el("div", "", "hidden"); sure.id = "phone-newtopic-box";
+  var pwf = field("nt-pw", "Admin password", "password");
+  pwf.querySelector("input").autocomplete = "current-password";
+  sure.appendChild(pwf);
+  var ncw = el("div"); ncw.className = "needcode" + (twofaOn ? "" : " hidden");
+  ncw.appendChild(field("nt-code", "Code from your authenticator app (or a backup code)", "tel", "6 digits"));
+  sure.appendChild(ncw);
+  var nmsg = el("p", "", "msg hidden"); nmsg.id = "phone-newtopic-msg";
+  var nbtns = el("div", "", "btns");
+  var go = phoneBtn("Yes, change it: I will subscribe my phone to the new name now", function (b) {
+    nmsg.className = "msg hidden";
+    phoneAct("/admin/alerts/new-topic", { admin_password: $("nt-pw").value, code: $("nt-code").value.trim() }, function (e) {
+      if (e) { b.disabled = false; nmsg.className = "msg bad"; nmsg.textContent = e.message; return; }
+      phoneTopicChanged = true; loadPhone(true);
+    });
+  });
+  go.id = "phone-newtopic-go";
+  var cancel = phoneBtn("Cancel", function (b) {
+    b.disabled = false; nmsg.className = "msg hidden";
+    $("nt-pw").value = ""; pkShowCodeBox($("nt-code"), true);
+    sure.classList.add("hidden"); ask.classList.remove("hidden");
+  }, true);
+  nbtns.appendChild(go); nbtns.appendChild(cancel);
+  sure.appendChild(nbtns); sure.appendChild(nmsg);
+  nt.appendChild(sure);
+  box.appendChild(nt);
 }
 function loadPhone(openSteps) {
   api("POST", "/admin/alerts/status", {}).then(function (a) {

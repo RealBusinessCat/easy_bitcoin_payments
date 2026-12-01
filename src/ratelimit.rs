@@ -254,6 +254,7 @@ const GOOD_TRY_GIVEN_BACK: &[&str] = &[
     "/admin/passkeys/disable",
     "/admin/password",
     "/admin/update/apply",
+    "/admin/alerts/new-topic",
 ];
 
 fn good_try_is_given_back(path: &str) -> bool {
@@ -268,6 +269,7 @@ mod tests {
     fn only_screens_that_prove_the_password_give_a_try_back() {
         assert!(good_try_is_given_back("/admin/payout/min"));
         assert!(good_try_is_given_back("/admin/update/apply"));
+        assert!(good_try_is_given_back("/admin/alerts/new-topic"));
         // Nothing here proves a password: these keep counting every request.
         for path in [
             "/admin/login",

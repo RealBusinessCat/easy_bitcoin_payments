@@ -1199,12 +1199,16 @@ def main():
             state = {"s": "undecided"}
             def h(path, req, calls):
                 if path == "/admin/alerts/status":
-                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": "ebp-faketopic123", "activity": "daily"}
+                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily"}
                 if path == "/admin/alerts/enable":
                     if fail: return 500, {"error": {"message": "Could not reach the alerts server."}}
                     state["s"] = "on"; return 200, {"ok": True}
                 if path == "/admin/alerts/disable":
                     state["s"] = "off"; return 200, {"ok": True}
+                if path == "/admin/alerts/new-topic":
+                    body = json.loads(req.post_data or "{}")
+                    if body.get("admin_password") != "my password": return 400, {"error": {"message": "that admin password isn't right"}}
+                    state["topic"] = "ebp-brandnewtopic456"; return 200, {"ok": True}
                 return signed_in(path, req, calls)
             return h
 
@@ -1219,6 +1223,39 @@ def main():
             want(pr, "steps are shown", p.inner_text("#phone-set"), "install the free")
             if p.locator("#phone-set img").count(): pr.append("no QR code in the phone-alert steps (a scanner cannot open ntfy:// links)")
             want(pr, "tap link kept", p.inner_text("#phone-set"), "open in ntfy")
+            # A new topic name: a clear warning first, two deliberate steps, and nothing is sent
+            # until the second one.
+            p.click("#phone-newtopic > summary"); p.wait_for_timeout(200)
+            want(pr, "new-topic warning", p.inner_text("#phone-newtopic"), "your phone will stop getting alerts until you subscribe it to the new name")
+            want(pr, "new-topic warning says the old name goes silent", p.inner_text("#phone-newtopic"), "anyone who knew the old name hears nothing")
+            if p.is_visible("#phone-newtopic-go"): pr.append("the confirm button must stay hidden until the owner asks for a new topic")
+            p.click("#phone-newtopic button:text-is(\"Make a new topic name\")"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-newtopic-go"): pr.append("asking for a new topic should show the confirm button")
+            if any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("nothing may be sent before the owner confirms")
+            p.click("#phone-newtopic button:text-is(\"Cancel\")"); p.wait_for_timeout(200)
+            if p.is_visible("#phone-newtopic-go"): pr.append("Cancel should hide the confirm button")
+            if any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("Cancel must send nothing")
+            p.click("#phone-newtopic button:text-is(\"Make a new topic name\")"); p.wait_for_timeout(200)
+            # Same layout as the payout address: the admin password first, then (only with two-step
+            # sign-in) the code, then the buttons.
+            labels = p.eval_on_selector_all("#phone-newtopic-box label", "els => els.map(e => e.textContent)")
+            if not labels or labels[0] != "Admin password": pr.append(f"the admin password must come first, saw {labels}")
+            if p.is_visible("#nt-code"): pr.append("no code box while two-step sign-in is off")
+            if p.get_attribute("#nt-pw", "type") != "password": pr.append("the password box must hide what is typed")
+            p.click("#phone-newtopic-go"); p.wait_for_timeout(500)
+            want(pr, "a wrong or empty password is refused in place", p.inner_text("#phone-newtopic-msg"), "admin password isn't right")
+            if p.is_disabled("#phone-newtopic-go"): pr.append("the button must work again after a refusal")
+            want(pr, "the old topic is still shown after a refusal", p.inner_text("#phone-topic"), "ebp-faketopic123")
+            p.fill("#nt-pw", "my password"); p.click("#phone-newtopic-go"); p.wait_for_timeout(700)
+            if not any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("confirming should ask the server for a new topic")
+            if json.loads([c for c in calls if c[1] == "/admin/alerts/new-topic"][-1][2]).get("admin_password") != "my password": pr.append("the admin password must be sent")
+            want(pr, "new topic shown", p.inner_text("#phone-topic"), "ebp-brandnewtopic456")
+            if not p.is_visible("#phone-moved"): pr.append("after the change the owner must be told to subscribe to the new name")
+            else: want(pr, "subscribe note", p.inner_text("#phone-moved"), "subscribe to it in the ntfy app now")
+            # Opening the tab again draws the section again; the note must survive that.
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(300)
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(500)
+            if not p.is_visible("#phone-moved"): pr.append("the subscribe note must stay until a test alert is sent")
 
         def c_phone_fail(p, pr, calls):
             p.wait_for_timeout(300)
@@ -1331,12 +1368,12 @@ def main():
         ok &= run_case(pw, "late payments: counted on Home, listed and explained in Alerts, can be marked handled", unmatched_handler, c_unmatched)
         # --- the second step: a code is only ever asked for while two-step
         # sign-in is on, so nobody without it meets a box they cannot fill in.
-        def second_step_handler(twofa, paused=False, alerts="on"):
+        def second_step_handler(twofa, paused=False, alerts="on", passkeys=False):
             def h(path, req, calls):
                 if path == "/admin/session":
-                    return 200, {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": twofa, "paused": paused}
+                    return 200, {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": twofa, "paused": paused, "passkeys": passkeys}
                 body = json.loads(req.post_data) if req.post_data else {}
-                needs_code = path in ("/admin/keylock/save", "/admin/alerts/disable") or (path == "/admin/pause" and not body.get("paused"))
+                needs_code = path in ("/admin/keylock/save", "/admin/alerts/disable", "/admin/alerts/new-topic") or (path == "/admin/pause" and not body.get("paused"))
                 if twofa and needs_code and not body.get("code"):
                     return 400, {"error": {"message": "Enter the 6-digit code from your authenticator app."}}
                 if path == "/admin/pause": return 200, {"paused": body.get("paused")}
@@ -1345,6 +1382,11 @@ def main():
                 if path == "/admin/alerts/status":
                     return 200, {"state": alerts, "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": "ebp-faketopic123", "activity": "daily"}
                 if path == "/admin/alerts/disable": return 200, {"ok": True}
+                if path == "/admin/alerts/new-topic": return 200, {"ok": True}
+                # The Settings card reads the passkey list too, and the page keeps "passkeys are on"
+                # from the last answer, so this must agree with the session above.
+                if path == "/admin/passkeys/status":
+                    return 200, {"two_step_on": twofa, "passkeys": [KEY] if passkeys else [], "max": 10, "unavailable": None}
                 return signed_in(path, req, calls)
             return h
 
@@ -1414,6 +1456,30 @@ def main():
 
         ok &= run_case(pw, "second step: turning alerts off needs no code without two-step sign-in", second_step_handler(False), phone_check(False))
         ok &= run_case(pw, "second step: turning working alerts off asks for the code with two-step sign-in", second_step_handler(True), phone_check(True))
+
+        def newtopic_check(twofa, passkeys):
+            def c(p, pr, calls):
+                p.click('#tabs button[data-v="alerts"]'); open_folds(p); p.wait_for_timeout(500)
+                p.click("#phone-newtopic > summary"); p.wait_for_timeout(200)
+                p.click('#phone-newtopic button:text-is("Make a new topic name")'); p.wait_for_timeout(300)
+                # Order on screen, top to bottom: password, code box, passkey button, buttons.
+                ys = {}
+                for name, sel in (("password", "#nt-pw"), ("code", "#nt-code"), ("passkey", "#phone-newtopic-box .pkuse button"), ("confirm", "#phone-newtopic-go")):
+                    if p.locator(sel).count() and p.is_visible(sel): ys[name] = p.evaluate("s => document.querySelector(s).getBoundingClientRect().top", sel)
+                want_order = ["password"] + (["code"] if twofa else []) + (["passkey"] if twofa and passkeys else []) + ["confirm"]
+                if sorted(ys, key=ys.get) != want_order: pr.append(f"on screen it should read {want_order}, it reads {sorted(ys, key=ys.get)}")
+                if twofa:
+                    p.fill("#nt-pw", "my password"); p.click("#phone-newtopic-go"); p.wait_for_timeout(400)
+                    want(pr, "asked for the code", p.inner_text("#phone-newtopic-msg"), "6-digit code")
+                    if p.is_disabled("#phone-newtopic-go"): pr.append("the button must work again after a refusal")
+                    p.fill("#nt-code", "333444"); p.click("#phone-newtopic-go"); p.wait_for_timeout(500)
+                    b = last_body(calls, "/admin/alerts/new-topic")
+                    if b.get("code") != "333444" or b.get("admin_password") != "my password": pr.append(f"the password and the code must both be sent, sent {b}")
+                    if not passkeys and p.locator("#phone-newtopic-box .pkuse").count(): pr.append("no passkey button when there are no passkeys")
+            return c
+
+        ok &= run_case(pw, "second step: a new alert topic asks for the password, then the code, then offers a passkey", second_step_handler(True, passkeys=True), newtopic_check(True, True))
+        ok &= run_case(pw, "second step: a new alert topic asks for the password and no code or passkey without two-step sign-in", second_step_handler(False), newtopic_check(False, False))
 
         # Home: a transfer whose outcome is unclear, and a payment that could not be saved.
         def unclear_handler(path, req, calls):

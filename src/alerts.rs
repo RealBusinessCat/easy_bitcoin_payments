@@ -462,6 +462,27 @@ pub fn disable(conn: &Connection) -> Result<(), AppError> {
     settings::set(conn, "alerts_state", "off")
 }
 
+/// Replace the topic name with a new random one (the owner's answer to "my topic name got out" or
+/// "a lost phone is still subscribed"). Only for alerts that are on. Returns the OLD topic, so the
+/// caller can tell it that alerts have moved, and the new one.
+///
+/// Anything still wrong is announced again, once, on the new topic: the new phone has not heard
+/// about problems that were announced before, and "alert once, repeat daily" would leave it
+/// waiting up to a day. The payment-activity position is kept, so no old payment is announced again.
+pub fn change_topic(conn: &Connection) -> Result<(String, String), AppError> {
+    if state(conn)? != State::On {
+        return Err(AppError::BadRequest("turn phone alerts on first".into()));
+    }
+    let old =
+        topic(conn)?.ok_or_else(|| AppError::BadRequest("turn phone alerts on first".into()))?;
+    let new = new_topic();
+    settings::set(conn, "alerts_topic", &new)?;
+    for r in rules(&Observation::default()) {
+        settings::set(conn, &format!("alert.active.{}", r.key), "0")?;
+    }
+    Ok((old, new))
+}
+
 fn load_announced(conn: &Connection) -> Result<HashMap<String, i64>, AppError> {
     let mut m = HashMap::new();
     for r in rules(&Observation::default()) {
@@ -534,6 +555,36 @@ pub async fn send_test(db: &Db) -> Result<(), AppError> {
     )
     .await
     .map_err(|e| AppError::BadRequest(format!("could not send the test alert: {e}")))
+}
+
+/// `POST /admin/alerts/new-topic` helper: say on the OLD topic that alerts have moved (so a phone
+/// that is still subscribed, or a surprised owner, learns of it), then switch. The notice never
+/// contains the new name, and a failed send never stops the change: the owner may be changing the
+/// topic precisely because the old one no longer works.
+pub async fn move_to_new_topic(db: &Db) -> Result<(), AppError> {
+    let (server, old) = db
+        .call(|c| {
+            Ok((
+                server(c).ok().and_then(|s| validate_server(&s).ok()),
+                topic(c)?,
+            ))
+        })
+        .await?;
+    let old = old.ok_or_else(|| AppError::BadRequest("turn phone alerts on first".into()))?;
+    if let Some(server) = server {
+        if let Err(e) = send(
+            &server,
+            &old,
+            "Alerts moved to a new topic",
+            "Your payment server now sends alerts to a new topic name. This one will be silent from now on. If you did not ask for this, sign in and check your alert settings.",
+            true,
+        )
+        .await
+        {
+            tracing::warn!(reason = %e, "could not tell the old alert topic that alerts moved");
+        }
+    }
+    db.call(|c| change_topic(c).map(|_| ())).await
 }
 
 // ------------------------------------------------------------------- engine
@@ -929,6 +980,44 @@ mod tests {
             enable(conn, None)?;
             assert_eq!(topic(conn)?.unwrap(), t1);
             assert_eq!(server(conn)?, DEFAULT_SERVER);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_topic_replaces_the_old_one_only_while_alerts_are_on_and_announces_open_problems_again(
+    ) {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            // Never turned on: nothing to change.
+            assert!(change_topic(conn).is_err());
+            enable(conn, None)?;
+            let t1 = topic(conn)?.unwrap();
+            let key = rules(&Observation::default())[0].key;
+            settings::set(conn, &format!("alert.active.{key}"), "1700000000")?;
+            settings::set(conn, "alerts_activity_cursor", "1699999999")?;
+            let (old, new) = change_topic(conn)?;
+            assert_eq!(old, t1);
+            assert_ne!(new, t1);
+            assert!(new.starts_with("ebp-") && new.len() >= 30);
+            assert_eq!(topic(conn)?.unwrap(), new);
+            assert_eq!(state(conn)?, State::On);
+            assert_eq!(
+                settings::get(conn, &format!("alert.active.{key}"))?.as_deref(),
+                Some("0"),
+                "a problem still open is announced again on the new topic"
+            );
+            assert_eq!(
+                settings::get(conn, "alerts_activity_cursor")?.as_deref(),
+                Some("1699999999"),
+                "old payments are not announced again"
+            );
+            // Turned off: nothing to change, and the stored name is left alone.
+            disable(conn)?;
+            assert!(change_topic(conn).is_err());
+            assert_eq!(topic(conn)?.unwrap(), new);
             Ok(())
         })
         .await

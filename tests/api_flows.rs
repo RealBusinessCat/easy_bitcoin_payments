@@ -3400,6 +3400,160 @@ async fn payment_summary_setting_defaults_to_daily_and_can_be_changed() {
 }
 
 #[tokio::test]
+async fn a_new_alert_topic_replaces_the_name_only_while_alerts_are_on() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let pw = || serde_json::json!({"admin_password": "a good long password"});
+    // The "alerts moved" notice goes to the alerts server; a nonsense address means it is skipped,
+    // so this test never reaches the internet.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    // Alerts never turned on: nothing to change.
+    let r = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // No session, no new topic.
+    let anon = client
+        .post(format!("{base}/admin/alerts/new-topic"))
+        .header("host", "localhost")
+        .json(&pw())
+        .send()
+        .await
+        .unwrap();
+    assert!(anon.status().as_u16() == 401 || anon.status().as_u16() == 403);
+
+    let on: serde_json::Value = post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1 = on["topic"].as_str().unwrap().to_string();
+    // With a wrong admin password nothing changes. (Wrong tries count against the password brake,
+    // five a minute, so this test keeps them few.)
+    let wrong = post(
+        "/admin/alerts/new-topic",
+        serde_json::json!({"admin_password": "not the password"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status().as_u16(), 400);
+    let still: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        still["topic"].as_str().unwrap(),
+        t1,
+        "a wrong password changes nothing"
+    );
+    let ok = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(ok.status().as_u16(), 200, "{:?}", ok.text().await);
+    let v: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2 = v["topic"].as_str().unwrap().to_string();
+    assert_ne!(t1, t2, "the name changes");
+    assert!(t2.starts_with("ebp-") && t2.len() >= 30);
+    assert_eq!(v["state"], "on", "alerts stay on");
+    // The status view agrees, and the name is stable afterwards.
+    let s: serde_json::Value = post("/admin/alerts/status", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s["topic"].as_str().unwrap(), t2);
+    // Off and on again keeps the NEW name.
+    post("/admin/alerts/disable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let again: serde_json::Value = post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["topic"].as_str().unwrap(), t2);
+    // Off: nothing to change.
+    post("/admin/alerts/disable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let r = post("/admin/alerts/new-topic", pw()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn right_tries_are_free_at_the_password_brake_and_wrong_ones_are_capped() {
+    // The brake lets a client make five wrong tries a minute (see ratelimit.rs). A try that
+    // succeeds is given back on the screens that prove the password, so the owner doing many
+    // things in a row is never held up, while wrong tries stay counted.
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    // Signing in is one counted try (a sign-in is never given back).
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    // The "alerts moved" notice is skipped (nonsense server), so no network call is made.
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    post("/admin/alerts/enable", serde_json::json!({}))
+        .await
+        .unwrap();
+    let right = || serde_json::json!({"admin_password": "a good long password"});
+    let wrong = || serde_json::json!({"admin_password": "not the password at all"});
+
+    // Twelve right tries in a row: all succeed, none held up.
+    for i in 0..12 {
+        let r = post("/admin/alerts/new-topic", right()).await.unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            200,
+            "right try {i} must not be held up"
+        );
+    }
+    // Wrong tries still count: with the sign-in that is five in the minute, so the fifth is
+    // answered normally (400) and the sixth is refused (429)...
+    for i in 0..4 {
+        let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "wrong try {i}");
+    }
+    let r = post("/admin/alerts/new-topic", wrong()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 429, "the wrong tries are capped");
+    // ...and once capped, even the right password waits: a guesser who stops at the limit and
+    // then gets lucky learns nothing.
+    let r = post("/admin/alerts/new-topic", right()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 429, "held until the window rolls");
+}
+
+#[tokio::test]
 async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pause_and_only_when_on(
 ) {
     use easy_bitcoin_payments::totp;
@@ -3521,6 +3675,37 @@ async fn the_second_step_guards_resume_the_address_lock_and_alerts_but_never_pau
             .unwrap()
         ),
         400
+    );
+    // A new topic name would silence alerts on the owner's phone if an attacker chose it, so it
+    // asks for a code too. (The alerts server is set to nonsense so the "alerts moved" notice is
+    // skipped and the test makes no network call.)
+    state
+        .db
+        .call(|c| easy_bitcoin_payments::settings::set(c, "alerts_server", "not-a-server"))
+        .await
+        .unwrap();
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/new-topic",
+                serde_json::json!({"admin_password": "a good long password"})
+            )
+            .await
+            .unwrap()
+        ),
+        400,
+        "a new topic name asks for a code"
+    );
+    assert_eq!(
+        code_of(
+            post(
+                "/admin/alerts/new-topic",
+                serde_json::json!({"admin_password": "a good long password", "code": codes[3]})
+            )
+            .await
+            .unwrap()
+        ),
+        200
     );
     assert_eq!(
         code_of(
@@ -3773,6 +3958,7 @@ async fn malformed_requests_never_cause_server_errors() {
         "/admin/alerts/enable",
         "/admin/alerts/disable",
         "/admin/alerts/activity",
+        "/admin/alerts/new-topic",
         "/admin/reconcile/status",
         "/admin/reconcile/done",
         "/admin/2fa/status",

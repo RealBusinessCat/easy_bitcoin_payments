@@ -222,7 +222,7 @@ All `POST`, all need a signed-in session and the CSRF header. Anything that move
 | Emergency withdrawal | `/admin/exit/status`, `/admin/exit/optin`, `/admin/exit/deposit-address`, `/admin/exit/prepare`, `/admin/exit/start`, `/admin/exit/cancel`, `/admin/exit/claim`, `/admin/exit/leftover` |
 | Sign-in | `/admin/2fa/status`, `/admin/2fa/skip`, `/admin/2fa/start`, `/admin/2fa/confirm`, `/admin/2fa/disable`; `/admin/passkeys/status`, `/begin`, `/finish`, `/remove`, `/disable`, `/stepup/begin`, `/stepup/finish` |
 | Shop | `/admin/pause`, `/admin/keylock/status`, `/admin/keylock/save` |
-| Alerts and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`; `/admin/reconcile/status`, `/admin/reconcile/done` |
+| Alerts and reconcile | `/admin/alerts/status`, `/enable`, `/disable`, `/test`, `/activity`, `/new-topic`; `/admin/reconcile/status`, `/admin/reconcile/done` |
 | Backup and update | `/admin/backup`, `/admin/update/check`, `/admin/update/apply` |
 
 ### Invoice states
