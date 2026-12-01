@@ -374,7 +374,7 @@ jobs:
           fi
           echo "quinn is in Cargo.lock only, not in the build."
       - name: Install cargo-audit
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
 
@@ -383,7 +383,7 @@ jobs:
       # Every crate comes from crates.io (no git or other registries), no
       # wildcard versions, and no OpenSSL. Settings and reasons: deny.toml.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-deny
       - name: Crate sources and bans (cargo deny)
