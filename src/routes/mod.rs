@@ -429,6 +429,13 @@ async fn security_headers(
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         ("referrer-policy", "no-referrer"),
+        // Nobody else's page may keep a handle on ours after opening it (a popup or a
+        // link), and nobody else's page may embed our files or read them through
+        // browser side channels. EBP opens no popups and is embedded nowhere: the shop
+        // plugin sends the customer here by a plain redirect, and the server-to-server
+        // calls are not browsers. Gap-filling like the others: a handler's own value wins.
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
         (
             "content-security-policy",
             "default-src 'none'; script-src 'self'; \

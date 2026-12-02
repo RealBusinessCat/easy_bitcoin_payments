@@ -627,6 +627,19 @@ def main():
             page.goto(f"{BASE}/i/{inv['id']}")
             wait_for(lambda: "paid" in page.inner_text("body").lower(), "checkout page shows paid")
 
+        @step("browser safety headers: the real server sends opener and resource policy (same-origin) on every kind of answer")
+        def _():
+            for path in ("/setup", "/admin", "/i/anything", "/assets/checkout.js", "/assets/dashboard.css",
+                         "/assets/mascot/dj.png", "/api/v1/health", "/no/such/route"):
+                try:
+                    r = urllib.request.urlopen(f"{BASE}{path}", timeout=10)
+                except urllib.error.HTTPError as e:
+                    r = e
+                h = {k.lower(): v for k, v in r.headers.items()}
+                assert h.get("cross-origin-opener-policy") == "same-origin", (path, h.get("cross-origin-opener-policy"))
+                assert h.get("cross-origin-resource-policy") == "same-origin", (path, h.get("cross-origin-resource-policy"))
+                assert h.get("x-frame-options") == "DENY", path
+
         @step("webhook retry: shop down when the payment lands, back later: delivered once, valid signature")
         def _():
             inv = new_invoice("hook-retry-1", 1800)

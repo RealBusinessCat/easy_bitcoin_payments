@@ -122,6 +122,12 @@ jobs:
       - name: Settings, Use your own address (in testing)
         run: python3 tests/e2e/own_address.py
 
+      # The cross-origin headers (opener and resource policy, both same-origin) in a real browser
+      # with two real local websites: the shop-to-checkout journey, Back, the page's own work,
+      # what another website can no longer embed, popups, and a control without the headers.
+      - name: Cross-origin headers
+        run: python3 tests/e2e/cross_origin_headers.py
+
       # Settings, "Where your money goes": current address in groups, Ark / On-chain cards,
       # the matching card selected when an address is pasted.
       - name: Payout form

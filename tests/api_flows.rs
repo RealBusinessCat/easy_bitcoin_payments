@@ -1159,6 +1159,38 @@ async fn every_response_carries_browser_hardening_headers() {
     }
 }
 
+// The cross-origin headers: on every kind of answer (a page, a script, an image, an API
+// answer, a 404). The pages are tested in real browsers by tests/e2e/cross_origin_headers.py.
+#[tokio::test]
+async fn every_response_says_same_origin_for_opener_and_resource_policy() {
+    let (base, _s, _store, _key) = serve().await;
+    let client = reqwest::Client::new();
+    for path in [
+        "/setup",
+        "/admin",
+        "/i/whatever",
+        "/assets/checkout.js",
+        "/assets/dashboard.css",
+        "/assets/mascot/dj.png",
+        "/setup/status",
+        "/api/v1/health",
+        "/no/such/route",
+    ] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        let h = resp.headers();
+        assert_eq!(h["cross-origin-opener-policy"], "same-origin", "{path}");
+        assert_eq!(h["cross-origin-resource-policy"], "same-origin", "{path}");
+        // And the older ones are still there next to them.
+        assert_eq!(h["x-frame-options"], "DENY", "{path}");
+        assert!(h.contains_key("content-security-policy"), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn webhook_config_and_key_rotation() {
     let (base, state, _store_id, key) = serve().await;

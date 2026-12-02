@@ -22,6 +22,13 @@ if "unsafe-inline" in CSP or "script-src 'self';" not in CSP:
     raise SystemExit("unexpected Content-Security-Policy: " + CSP)
 
 HEADERS = {"Content-Security-Policy": CSP}
+# The cross-origin headers the server also sends, read from the same place, so every
+# mocked-browser test runs its pages under them and a change to them is tested everywhere.
+for _name in ("cross-origin-opener-policy", "cross-origin-resource-policy"):
+    _h = re.search(r'"%s",\s*"([^"]+)"' % _name, _src)
+    if not _h or _h.group(1) != "same-origin":
+        raise SystemExit("could not find %s: same-origin in src/routes/mod.rs" % _name)
+    HEADERS[_name] = _h.group(1)
 _TYPES = {".js": "application/javascript", ".css": "text/css"}
 
 
