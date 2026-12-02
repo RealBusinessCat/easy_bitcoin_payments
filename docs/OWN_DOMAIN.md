@@ -61,7 +61,8 @@ Cloudflare password or any key.
   given up. We don't hold on to a free service we no longer need. You are warned 3 days before, with a
   **Keep the backup a little longer** button.
 - **Go back at any time** before then with one tap: the old address becomes the main one again. Your own
-  address keeps working, and you can try again later.
+  address keeps working, and you can try again later. Going back needs only that you are signed in: no password
+  and no second step, so it is quick when something is wrong.
 
 ## Any other DNS provider
 

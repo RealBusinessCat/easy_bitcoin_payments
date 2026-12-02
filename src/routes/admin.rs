@@ -279,9 +279,15 @@ pub async fn status(
                 "renewals_waiting":
                     count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,
             });
+            // `sent_later`: the same rule as the transfers list (see `settlements`).
             let mut stmt = conn.prepare(
-                "SELECT kind, amount_sats, destination, status, detail, created_at
-                 FROM settlements ORDER BY created_at DESC LIMIT 40",
+                "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
+                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
+                            SELECT 1 FROM settlements later
+                            WHERE later.kind LIKE 'sweep%'
+                              AND later.status IN ('broadcast', 'done', 'confirmed')
+                              AND later.created_at > s.created_at))
+                 FROM settlements s ORDER BY s.created_at DESC LIMIT 40",
             )?;
             let rows = stmt
                 .query_map(params![], |row| {
@@ -292,6 +298,7 @@ pub async fn status(
                         "status": row.get::<_, String>(3)?,
                         "detail": row.get::<_, Option<String>>(4)?,
                         "created_at": to_rfc3339(row.get::<_, i64>(5)?),
+                        "sent_later": row.get::<_, i64>(6)? != 0,
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

@@ -736,6 +736,29 @@ async fn a_held_back_transfer_shows_as_sent_once_a_later_transfer_went_out() {
     assert_eq!(later(16_339), ("broadcast".into(), false));
     assert_eq!(later(500), ("failed".into(), false));
 
+    // Home's status answer (which the doctor report is made from) says it too.
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/v1/admin/status"))
+        .header("host", "localhost")
+        .bearer_auth("adm1n")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let held = |sats: i64| {
+        status["recent_settlements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["amount_sats"] == sats)
+            .map(|x| x["sent_later"].as_bool().unwrap())
+            .unwrap()
+    };
+    assert!(held(168), "{status}");
+    assert!(!held(900) && !held(16_339), "{status}");
+
     // The transfers file says the same, in a new last column; `status` is as it was.
     let csv = client
         .get(format!("{base}/api/v1/admin/settlements.csv"))

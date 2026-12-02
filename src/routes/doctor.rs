@@ -19,7 +19,10 @@ pub async fn report(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-    // The same facts as Home (this also checks the sign-in).
+    // Only the signed-in owner (or the admin token) may read this report. Checked
+    // here on its own, so the rule does not depend on what `status` does.
+    super::admin::authorize(&state, &headers).await?;
+    // The same facts as Home.
     let Json(status) = super::admin::status(State(state.clone()), headers).await?;
     let cfg = &state.config;
     let now = now_unix();

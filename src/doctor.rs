@@ -259,12 +259,19 @@ pub fn render(status: &Value, extra: &Extra, hosts: &[String]) -> String {
         .flatten()
         .take(15)
     {
+        // A held-back transfer whose sats went out with a later one reads as sent
+        // later, as it does on Home, instead of "waiting" for ever.
+        let status = if s["sent_later"].as_bool() == Some(true) {
+            "sent later"
+        } else {
+            s["status"].as_str().unwrap_or("?")
+        };
         let mut l = format!(
             "{} {} {} sats {}",
             s["created_at"].as_str().unwrap_or("?"),
             s["kind"].as_str().unwrap_or("?"),
             s["amount_sats"],
-            s["status"].as_str().unwrap_or("?")
+            status
         );
         if let Some(d) = s["detail"].as_str().filter(|d| !d.is_empty()) {
             // Long wallet answers are cut: the reason is at the start.
@@ -391,5 +398,37 @@ mod tests {
         }
         assert!(!text.contains("tark1"), "an address leaked:\n{text}");
         assert!(!text.contains("pay.myshop.com"), "the host leaked:\n{text}");
+    }
+
+    #[test]
+    fn a_held_back_transfer_that_went_out_later_reads_as_sent_later() {
+        let status = json!({
+            "version": "0.3.4-rc3",
+            "mode": "live",
+            "checks": [],
+            "recent_settlements": [
+                {"kind": "sweep_ark", "amount_sats": 16339, "status": "broadcast", "sent_later": false, "detail": null, "created_at": "2026-11-25T04:36:20Z"},
+                {"kind": "sweep_ark", "amount_sats": 168, "status": "waiting", "sent_later": true, "detail": "Only 168 sats are free", "created_at": "2026-11-25T03:55:47Z"},
+                {"kind": "sweep_ark", "amount_sats": 400, "status": "waiting", "sent_later": false, "detail": null, "created_at": "2026-11-26T03:55:47Z"}
+            ],
+        });
+        let extra = Extra {
+            generated_at: "2026-12-01T00:00:00Z".into(),
+            https: true,
+            barkd_url_is_local: true,
+            config: vec![],
+            settings: vec![],
+            watcher_last_check_secs_ago: Some(1),
+            notifications: "working".into(),
+            database: vec![],
+        };
+        let text = render(&status, &extra, &[]);
+        assert!(text.contains("168 sats sent later"), "{text}");
+        assert!(!text.contains("168 sats waiting"), "{text}");
+        assert!(
+            text.contains("400 sats waiting"),
+            "one that has not gone out stays waiting: {text}"
+        );
+        assert!(text.contains("16339 sats broadcast"), "{text}");
     }
 }
