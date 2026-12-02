@@ -140,6 +140,11 @@ jobs:
       - name: Browser end-to-end test
         run: python3 tests/e2e/run_e2e.py target/release/ebp
 
+      # Hundreds of checkouts and payments at once: every invoice paid exactly
+      # once for its amount, nothing unmatched, nothing slow.
+      - name: Load test (300 payments at once)
+        run: python3 tests/e2e/load_payments.py target/release/ebp
+
       # The same flow in an emulated iPhone: the whole point is that a shop
       # owner can set this up and run it from a phone. Fails if a page scrolls
       # sideways; prints small tap targets and zoom-on-focus inputs as notes.

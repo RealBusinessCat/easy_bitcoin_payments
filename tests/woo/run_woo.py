@@ -21,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from http.cookiejar import CookieJar
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +34,8 @@ EBP_BIN = os.path.abspath(sys.argv[1])
 FAKE_PORT, EBP_PORT, WP_PORT = 18891, 18880, 18885
 TOKEN = "woo-token"
 NET = "woonet"
+WP_IMAGE = os.environ.get("EBP_WOO_WP_IMAGE") or "wordpress:latest"
+WC_VERSION = os.environ.get("EBP_WOO_WC_VERSION") or ""
 tmp = tempfile.mkdtemp(prefix="ebp-woo-")
 procs, results = [], []
 
@@ -119,7 +123,7 @@ def main():
        "-e", "WORDPRESS_DB_HOST=woo-db", "-e", "WORDPRESS_DB_USER=wp", "-e", "WORDPRESS_DB_PASSWORD=wp",
        "-e", "WORDPRESS_DB_NAME=wp",
        "-v", f"{PLUGIN_DIR}:/var/www/html/wp-content/plugins/ebp-bitcoin:ro",
-       "wordpress:latest")
+       WP_IMAGE)
 
     for name, argv in (
         ("fake", [sys.executable, os.path.join(ROOT, "tests", "e2e", "fake_barkd.py"), str(FAKE_PORT), TOKEN]),
@@ -168,7 +172,9 @@ def main():
     time.sleep(5)
     wpcli("core", "install", f"--url={wp}", "--title=Woo", "--admin_user=admin", "--admin_password=pw-admin-1",
           "--admin_email=a@example.com", "--skip-email")
-    wpcli("plugin", "install", "woocommerce", "--activate")
+    wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
+    print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("plugin", "get", "woocommerce", "--field=version")
+          + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
     wpcli("plugin", "activate", "ebp-bitcoin")
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
@@ -421,6 +427,140 @@ def main():
         assert status3() in ("processing", "completed"), status3()
         notes = wpcli("eval", f"foreach (wc_get_order_notes(['order_id'=>{order3}]) as $n) echo $n->content.'|';")
         assert "Found by the hourly check" in notes, notes[:500]
+
+    # ------------------------------------------------------------ order paths
+    cart_url = f"{wp}/?rest_route=/wc/store/v1/cart"
+    addr_for = lambda first, email: {"first_name": first, "last_name": "Tester", "address_1": "9 Main St", "city": "Austin",
+                                     "state": "TX", "postcode": "78701", "country": "US", "email": email, "phone": ""}
+
+    def place_order(first):
+        """A customer checks out with Bitcoin through the Store API; returns (order id, invoice id)."""
+        code, hdr, _c = jhttp("GET", cart_url)
+        h = {"Nonce": hdr.get("Nonce") or hdr.get("nonce"), "Cart-Token": hdr.get("Cart-Token") or hdr.get("cart-token")}
+        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/cart/add-item", {"id": int(pid), "quantity": 1}, h)
+        assert code in (200, 201), (code, str(r)[:300])
+        a = addr_for(first, f"{first.lower()}@example.com")
+        code, _, r = jhttp("POST", f"{wp}/?rest_route=/wc/store/v1/checkout", {
+            "billing_address": a, "shipping_address": a, "payment_method": "ebp_bitcoin", "payment_data": []}, h)
+        assert code == 200, (code, str(r)[:600])
+        return r["order_id"], r["payment_result"]["redirect_url"].rsplit("/", 1)[1]
+
+    order_state = lambda oid: wpcli("eval", f"echo wc_get_order({oid})->get_status();")
+    order_notes = lambda oid: wpcli("eval", f"foreach (wc_get_order_notes(['order_id'=>{oid}]) as $n) echo $n->content.'|';")
+    paid_states = ("processing", "completed")
+
+    def db_run(sql, *args):
+        c = sqlite3.connect(os.path.join(data, "ebp.sqlite3"), timeout=30)
+        try:
+            cur = c.execute(sql, args)
+            c.commit()
+            return cur.fetchall()
+        finally:
+            c.close()
+
+    def let_window_end(inv_id):
+        """The payment window ended five minutes ago; the server notices within a second."""
+        db_run("UPDATE invoices SET expires_at = CAST(strftime('%s','now') AS INTEGER) - 300 WHERE id = ?", inv_id)
+        wait_for(lambda: jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)[2].get("status") == "expired",
+                 "server to mark the invoice expired", timeout=30)
+
+    @step("classic (shortcode) checkout offers Bitcoin and sends the customer to the EBP checkout page")
+    def _():
+        page = wpcli("post", "create", "--post_type=page", "--post_title=Classic Checkout", "--post_status=publish",
+                     "--post_content=[woocommerce_checkout]", "--porcelain")
+        old_page = wpcli("option", "get", "woocommerce_checkout_page_id")
+        wpcli("option", "update", "woocommerce_checkout_page_id", page)
+        try:
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+
+            def fetch(url, form=None):
+                req = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode() if form else None)
+                try:
+                    with opener.open(req, timeout=60) as r:
+                        return r.status, r.read().decode(errors="replace")
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read().decode(errors="replace")
+
+            code, _ = fetch(f"{wp}/?add-to-cart={pid}")
+            assert code == 200, code
+            code, html = fetch(f"{wp}/?page_id={page}")
+            assert code == 200, code
+            assert "payment_method_ebp_bitcoin" in html, "the classic checkout does not list Bitcoin"
+            nonce = re.search(r'woocommerce-process-checkout-nonce"[^>]*?value="([^"]+)"', html)
+            assert nonce, "no checkout nonce on the classic checkout page"
+            code, body = fetch(f"{wp}/?wc-ajax=checkout", {
+                "billing_first_name": "Classic", "billing_last_name": "Tester", "billing_country": "US",
+                "billing_address_1": "9 Main St", "billing_city": "Austin", "billing_state": "TX", "billing_postcode": "78701",
+                "billing_phone": "5125550100", "billing_email": "classic@example.com", "order_comments": "",
+                "payment_method": "ebp_bitcoin", "woocommerce-process-checkout-nonce": nonce.group(1),
+                "_wp_http_referer": f"/?page_id={page}"})
+            res = json.loads(body[body.index("{"):])
+            assert res.get("result") == "success", str(res)[:600]
+            assert res["redirect"].startswith(f"{base}/i/"), res["redirect"]
+            inv_id = res["redirect"].rsplit("/", 1)[1]
+            oid = wpcli("eval", f"$o = wc_get_orders(['meta_key'=>'_ebp_invoice_id','meta_value'=>'{inv_id}','limit'=>1,'return'=>'ids']); echo $o ? $o[0] : '';")
+            assert oid, "the classic checkout made no order for that invoice"
+            assert order_state(oid) == "on-hold", order_state(oid)
+            code, _, inv = jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)
+            assert code == 200 and inv["order_id"] == f"wc-{oid}", inv
+            fake(action="pay_ark", address=inv["ark_address"], sats=inv["amount_sats"])
+            wait_for(lambda: order_state(oid) in paid_states, "classic order to be marked paid", timeout=90)
+        finally:
+            wpcli("option", "update", "woocommerce_checkout_page_id", old_page)
+
+    @step("an unpaid order is cancelled when its payment window ends, and stays cancelled after the hourly check")
+    def _():
+        oid, inv_id = place_order("Expiry")
+        assert order_state(oid) == "on-hold"
+        let_window_end(inv_id)
+        wait_for(lambda: order_state(oid) == "cancelled", "order to be cancelled by the expired notice", timeout=90)
+        assert "payment window ended" in order_notes(oid), order_notes(oid)[:400]
+        wpcli("--user=admin", "eval", "EBP_Watch::run();")
+        assert order_state(oid) == "cancelled", order_state(oid)
+
+    @step("a full payment shortly after the window completes the cancelled order, with a note to check stock")
+    def _():
+        oid, inv_id = place_order("Late")
+        let_window_end(inv_id)
+        wait_for(lambda: order_state(oid) == "cancelled", "order to be cancelled", timeout=90)
+        inv = jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)[2]
+        fake(action="pay_ark", address=inv["ark_address"], sats=inv["amount_sats"])
+        wait_for(lambda: order_state(oid) in paid_states, "cancelled order to be completed by the late payment", timeout=90)
+        notes = order_notes(oid)
+        assert "arrived after this order was cancelled" in notes, notes[:500]
+        assert "Bitcoin payment received" in notes, notes[:500]
+
+    @step("a part payment after the window changes nothing: the order stays cancelled and the money is recorded")
+    def _():
+        oid, inv_id = place_order("Partial")
+        let_window_end(inv_id)
+        wait_for(lambda: order_state(oid) == "cancelled", "order to be cancelled", timeout=90)
+        inv = jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)[2]
+        half = inv["amount_sats"] // 2
+        fake(action="pay_ark", address=inv["ark_address"], sats=half)
+        wait_for(lambda: db_run("SELECT COALESCE(SUM(amount_sats),0) FROM unmatched_payments WHERE address = ?", inv["ark_address"])[0][0] == half,
+                 "the server to record the late part payment", timeout=60)
+        wpcli("--user=admin", "eval", "EBP_Watch::run();")
+        assert order_state(oid) == "cancelled", order_state(oid)
+        assert jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)[2]["status"] == "expired"
+
+    @step("a lost 'paid' notice is sent again by the server and completes the order without the hourly check")
+    def _():
+        oid, inv_id = place_order("Resend")
+        set_secret = lambda v: wpcli("eval", "$s=get_option('woocommerce_ebp_bitcoin_settings'); "
+                                     f"$s['webhook_secret']='{v}'; update_option('woocommerce_ebp_bitcoin_settings',$s);")
+        set_secret("wrong-secret-for-this-test")
+        try:
+            inv = jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)[2]
+            fake(action="pay_ark", address=inv["ark_address"], sats=inv["amount_sats"])
+            wait_for(lambda: jhttp("GET", f"{base}/api/v1/invoices/{inv_id}", headers=inv_auth)[2].get("status") == "paid",
+                     "server to see the payment", timeout=90)
+            time.sleep(10)
+            assert order_state(oid) == "on-hold", "the refused notice must not have marked the order paid"
+        finally:
+            set_secret(secret)
+        # No hourly check here: the server's own retry (30 seconds after the refusal) must do it.
+        wait_for(lambda: order_state(oid) in paid_states, "the server's second try to complete the order", timeout=120)
 
     @step("deleting the plugin removes the API key and signing secret from the database")
     def _():

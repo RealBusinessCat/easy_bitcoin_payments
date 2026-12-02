@@ -1,0 +1,35 @@
+# The WooCommerce plugin on the OLDEST WordPress and WooCommerce it says it supports.
+#
+# Every pull request already tests the plugin on the newest versions (see ci.yml). This runs the
+# same checks, weekly and when started by hand (Actions -> woo-oldest -> Run workflow), on
+# WordPress 6.2 with PHP 7.4 and WooCommerce 8.0.0: the "Requires at least" in the plugin's
+# readme. It is not part of pull request checks because it needs old docker images and a full
+# build, and a shop on an old version is no reason to hold a pull request.
+name: woo-oldest
+
+on:
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  woo-oldest:
+    name: WooCommerce on the oldest supported versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build release binary
+        run: cargo build --release
+      - name: WooCommerce end-to-end test on WordPress 6.2 / PHP 7.4 / WooCommerce 8.0.0
+        env:
+          EBP_WOO_WP_IMAGE: wordpress:6.2-php7.4
+          EBP_WOO_WC_VERSION: 8.0.0
+        run: python3 tests/woo/run_woo.py target/release/ebp
