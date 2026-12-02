@@ -783,6 +783,7 @@ function loadHome() {
     var h = $("health"); clear(h);
     var mb = $("mode-banner");
     EBP_MODE = s.mode || "";
+    renderPrompt();
     if (s.mode === "live") { mb.textContent = "REAL MONEY. Experimental: keep amounts small."; mb.classList.remove("hidden"); }
     else if (s.mode === "test") { mb.textContent = "TEST MODE: play money (signet). Nothing here is real."; mb.classList.remove("hidden"); }
     loadVersion();
@@ -1537,20 +1538,35 @@ function field(id, label, type, ph) {
 function button(text, fn, cls) { var b = el("button", text); b.type = "button"; if (cls) b.className = cls; b.addEventListener("click", function () { fn(b); }); return b; }
 var LESS_SECURE = "Password only is less secure: anyone who learns your password can sign in and change where your money goes. You can turn on two-step sign-in any time in Settings.";
 
+// Opens the two-step sign-in form in Settings (used by every "Turn on" button below).
+function goTurnOnTwofa() { show("set"); openFold("twofa-card"); startTwofaForm(); $("twofa-card").scrollIntoView(); }
+
 function renderPrompt() {
   var box = $("twofa-prompt"); clear(box);
-  if (twofaOn || twofaDeclined || !csrf) { box.classList.add("hidden"); return; }
+  if (twofaOn || !csrf) { box.classList.add("hidden"); return; }
+  if (twofaDeclined) {
+    // They chose "password only" once. On a real-money server the reminder stays on Home, calm and
+    // without a Skip button: it only goes away when two-step sign-in is on. Test servers are left alone.
+    if (EBP_MODE !== "live") { box.classList.add("hidden"); return; }
+    box.classList.remove("hidden");
+    box.appendChild(el("strong", "Only your password protects this server"));
+    box.appendChild(el("p", "This server holds real money. Anyone who learns your password can sign in here (a changed payout address still waits 24 hours before it takes effect). Two-step sign-in adds a 6-digit code from an app on your phone. It takes about two minutes.", "muted"));
+    var rb = el("div", "", "btns");
+    rb.appendChild(button("Turn on two-step sign-in", goTurnOnTwofa, "primary"));
+    box.appendChild(rb);
+    return;
+  }
   box.classList.remove("hidden");
   box.appendChild(el("strong", "Add a second lock to your account"));
   box.appendChild(el("p", "Right now only your password protects this page. With two-step sign-in you also type a 6-digit code from an app on your phone, so someone who finds out your password still can't get in or change where your money goes. It takes about two minutes.", "muted"));
   var btns = el("div", "", "btns");
-  btns.appendChild(button("Turn on (recommended)", function () { show("set"); openFold("twofa-card"); startTwofaForm(); $("twofa-card").scrollIntoView(); }, "primary"));
+  btns.appendChild(button("Turn on (recommended)", goTurnOnTwofa, "primary"));
   btns.appendChild(button("Skip, use password only", function () {
     clear(box);
     box.appendChild(el("strong", "Use password only?"));
     var w = el("p", LESS_SECURE, "muted warnbox"); box.appendChild(w);
     var b2 = el("div", "", "btns");
-    b2.appendChild(button("Turn on instead (recommended)", function () { show("set"); openFold("twofa-card"); startTwofaForm(); $("twofa-card").scrollIntoView(); }, "primary"));
+    b2.appendChild(button("Turn on instead (recommended)", goTurnOnTwofa, "primary"));
     b2.appendChild(button("Skip anyway", function (b) {
       b.disabled = true;
       api("POST", "/admin/2fa/skip", {}).then(function () { applyTwofa(false, true); renderPrompt(); renderTwofaCard(); }).catch(function (e) { b.disabled = false; w.textContent = e.message; });

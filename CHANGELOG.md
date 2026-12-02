@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Real-money servers keep reminding you to turn on two-step sign-in, if you skipped it.** Home. Until now, pressing "Skip, use password only" removed the offer for good. On a real-money server (not a test server) Home now keeps a calm card: "Only your password protects this server", with one button, "Turn on two-step sign-in", that opens the form in Settings. It has no Skip button, and it goes away as soon as two-step sign-in is on. First-time visitors still see the original offer with its Skip button, and test servers are unchanged. **Not breaking, no database change, nothing to do:** it is only a line on the admin page (the page already knew the server's mode and your earlier choice), and no sign-in or payment rule changed.
+
 ## 0.3.4-rc4 — bookkeeping files with every payment, a button for a new phone-alert topic, and safer estimate math (1 December 2026)
 
 **No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.

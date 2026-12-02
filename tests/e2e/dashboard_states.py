@@ -454,6 +454,44 @@ def main():
 
         ok &= run_case(pw, "turning off two-step sign-in shows one Turn off button at a time", off_handler, c_one_off)
 
+        # Home reminder to turn on two-step sign-in: stays on a real-money server after "password only".
+        def nudge_handler(mode, twofa, declined):
+            def h(path, req, calls):
+                if path == "/admin/session":
+                    return 200, {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": twofa, "twofa_declined": declined, "paused": False}
+                if path == "/api/v1/admin/status":
+                    return 200, {"checks": [], "counters": {}, "wallet": {}, "mode": mode, "usd_per_btc": 67000}
+                if path == "/admin/2fa/status":
+                    return 200, {"recovery_left": 10}
+                return None
+            return h
+
+        def c_nudge_live(p, pr, calls):
+            if not p.is_visible("#twofa-prompt"): pr.append("the reminder should show on Home"); return
+            t = p.inner_text("#twofa-prompt")
+            want(pr, "title", t, "Only your password protects this server")
+            want(pr, "says real money", t, "real money")
+            want(pr, "mentions the 24-hour wait", t, "24 hours")
+            if "skip" in t.lower(): pr.append("the reminder has no Skip button: they already chose once")
+            names = [b.inner_text() for b in p.locator("#twofa-prompt button").all()]
+            if names != ["Turn on two-step sign-in"]: pr.append(f"expected one button, saw {names}")
+            p.get_by_role("button", name="Turn on two-step sign-in").click(); p.wait_for_timeout(300)
+            if not p.is_visible("#twofa-card"): pr.append("the button should open the two-step form in Settings")
+            if count(calls, "POST", "/admin/2fa/skip"): pr.append("nothing may be skipped or changed by this button")
+
+        def c_nudge_hidden(p, pr, calls):
+            if p.is_visible("#twofa-prompt"): pr.append("no reminder here: " + p.inner_text("#twofa-prompt")[:80])
+
+        def c_nudge_first(p, pr, calls):
+            if not p.is_visible("#twofa-prompt"): pr.append("the first-time offer should show"); return
+            want(pr, "first-time offer", p.inner_text("#twofa-prompt"), "Add a second lock")
+            if not p.get_by_role("button", name="Skip, use password only").count(): pr.append("the first-time offer keeps its Skip button")
+
+        ok &= run_case(pw, "Home: real-money server that skipped two-step sign-in keeps a calm reminder with one button", nudge_handler("live", False, True), c_nudge_live)
+        ok &= run_case(pw, "Home: a test server that skipped two-step sign-in is left alone", nudge_handler("test", False, True), c_nudge_hidden)
+        ok &= run_case(pw, "Home: two-step sign-in on, no reminder even on real money", nudge_handler("live", True, False), c_nudge_hidden)
+        ok &= run_case(pw, "Home: real-money first visit still shows the first-time offer with Skip", nudge_handler("live", False, False), c_nudge_first)
+
         ok &= run_case(pw, "destructive buttons ask in the page first, and nothing happens until confirmed", hooks_handler, c_confirms)
 
         # ---- passkeys (beta) in the two-step card
