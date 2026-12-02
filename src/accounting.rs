@@ -297,8 +297,14 @@ pub const MAX_GAP_SECS: i64 = 3 * 86_400;
 /// What the label for an estimate says in the files.
 pub const ESTIMATE_TAG: &str = "estimated value: please check";
 
-fn sats_at(sats: i64, rate_cents: i128) -> i128 {
-    (i128::from(sats) * rate_cents + 50_000_000) / 100_000_000
+/// What `sats` are worth at `rate_cents` per bitcoin, in cents. `None` if the sum is
+/// too big to hold, so an absurd stored price gives "no price" for that payment
+/// instead of a wrong number.
+fn sats_at(sats: i64, rate_cents: i128) -> Option<i128> {
+    i128::from(sats)
+        .checked_mul(rate_cents)?
+        .checked_add(50_000_000)
+        .map(|n| n / 100_000_000)
 }
 
 /// The value of one payment in `currency`: exact when it was priced in that
@@ -320,27 +326,34 @@ pub fn value_in<'a>(l: &'a Line, points: &[RatePoint], currency: &str) -> Option
     }
     if let Some((c, rate, _)) = &l.kept {
         if c.eq_ignore_ascii_case(currency) {
-            return Some(Valued {
-                line: l,
-                cents: sats_at(l.sats, *rate),
-                basis: Basis::Kept,
-                rate_cents: Some(*rate),
-            });
+            // A kept price too big to use is skipped (the nearest usable price
+            // on record is tried instead).
+            if let Some(cents) = sats_at(l.sats, *rate) {
+                return Some(Valued {
+                    line: l,
+                    cents,
+                    basis: Basis::Kept,
+                    rate_cents: Some(*rate),
+                });
+            }
         }
     }
     let mut best: Option<(i64, &RatePoint)> = None;
     for p in points
         .iter()
         .filter(|p| p.currency.eq_ignore_ascii_case(currency))
+        // A price too big to use for this payment is not a candidate.
+        .filter(|p| sats_at(l.sats, p.cents_per_btc).is_some())
     {
         let gap = (p.at - l.at).abs();
         if gap <= MAX_GAP_SECS && best.is_none_or(|(g, _)| gap < g) {
             best = Some((gap, p));
         }
     }
-    best.map(|(_, p)| Valued {
+    let (_, p) = best?;
+    Some(Valued {
         line: l,
-        cents: sats_at(l.sats, p.cents_per_btc),
+        cents: sats_at(l.sats, p.cents_per_btc)?,
         basis: Basis::Nearest { secs: p.at - l.at },
         rate_cents: Some(p.cents_per_btc),
     })
@@ -615,6 +628,35 @@ mod tests {
             metadata_json: "{}".into(),
             created_at: at - 60,
         }
+    }
+
+    #[test]
+    fn an_absurd_stored_price_gives_no_value_instead_of_a_wrong_one() {
+        // 22 whole digits is accepted as text, but times a big payment it does not
+        // fit in the sum. It must be "no price", not a wrapped-around number.
+        let huge = "1000000000000000000000.00";
+        let at = 1_795_300_000;
+        let big = inv("b1", 2_100_000_000_000_000, 2_100_000_000_000_000, None, at);
+        let l = lines(&[big], &HashMap::new());
+        let pts = merged_points(&l, &[RatePoint::from_text(at, "USD", huge).unwrap()]);
+        assert!(value_in(&l[0], &pts, "USD").is_none());
+        // The same price on a small payment still works (it fits).
+        let small = inv("s1", 1_000, 1_000, None, at);
+        let ls = lines(&[small], &HashMap::new());
+        assert!(value_in(&ls[0], &pts, "USD").is_some());
+        // A kept price that is too big is skipped; a normal nearby price is used.
+        let mut k = inv("k2", 2_100_000_000_000_000, 2_100_000_000_000_000, None, at);
+        k.metadata_json = format!(
+            r#"{{"est_price":{{"currency":"USD","rate":"{huge}","source":"x","at":{at}}}}}"#
+        );
+        let lk = lines(&[k], &HashMap::new());
+        let pts = merged_points(
+            &lk,
+            &[RatePoint::from_text(at + 5, "USD", "60000.00").unwrap()],
+        );
+        let v = value_in(&lk[0], &pts, "USD").unwrap();
+        assert_eq!(v.rate_cents, Some(6_000_000), "the usable nearby price");
+        assert_eq!(v.basis, Basis::Nearest { secs: 5 });
     }
 
     #[test]

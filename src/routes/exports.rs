@@ -76,7 +76,8 @@ async fn load(state: &AppState) -> Result<Loaded, AppError> {
             let mut points = Vec::new();
             let mut stmt = conn.prepare(
                 "SELECT COALESCE(rate_locked_at, created_at), fiat_currency, rate FROM invoices
-                 WHERE rate IS NOT NULL AND fiat_currency IS NOT NULL LIMIT ?1",
+                 WHERE rate IS NOT NULL AND fiat_currency IS NOT NULL
+                 ORDER BY COALESCE(rate_locked_at, created_at) ASC, id LIMIT ?1",
             )?;
             let rows = stmt
                 .query_map(params![crate::invoice::EXPORT_MAX_ROWS], |r| {
@@ -92,7 +93,8 @@ async fn load(state: &AppState) -> Result<Loaded, AppError> {
             }
             let mut stmt = conn.prepare(
                 "SELECT created_at, fiat_currency, rate FROM settlements
-                 WHERE rate IS NOT NULL AND fiat_currency IS NOT NULL LIMIT ?1",
+                 WHERE rate IS NOT NULL AND fiat_currency IS NOT NULL
+                 ORDER BY created_at ASC, id LIMIT ?1",
             )?;
             let rows = stmt
                 .query_map(params![crate::invoice::EXPORT_MAX_ROWS], |r| {
