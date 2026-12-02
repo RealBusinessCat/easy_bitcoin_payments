@@ -8,7 +8,7 @@ Paste the "Release notes" section into the GitHub release. The test sheet is for
 
 This is a release candidate. Try it with play money first, and with small amounts if you use real money. It contains everything in 0.3.3-rc6.
 
-**No breaking changes and no database change.** You can go back to 0.3.3-rc6 (if you moved to your own address, go back to the backup address in Settings first). **Update the WooCommerce plugin too:** the zip (`ebp-bitcoin-woocommerce.zip`) is attached to this release.
+**No breaking changes and no database change.** The Update button never goes back to an older version, on purpose. If you ever need to, restore the backup you took before updating (`docs/UPGRADING.md`, "The safety net"; if you moved to your own address, go back to the backup address in Settings first). **Update the WooCommerce plugin too:** the zip (`ebp-bitcoin-woocommerce.zip`) is attached to this release.
 
 ### For your customers
 

@@ -18,7 +18,7 @@
 
 ## 0.3.4-rc3 — the Update button works again, from every earlier version (29 November 2026)
 
-**No breaking changes and no database change.** It contains everything in 0.3.4-rc2, which could not be installed with the Update button from an older version (see below). You can go back to 0.3.4-rc1. Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
+**No breaking changes and no database change.** It contains everything in 0.3.4-rc2, which could not be installed with the Update button from an older version (see below). The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
 
 **One fix for users: the Update button could not install 0.3.4-rc2. Everything else is tests and checks.**
 
@@ -26,7 +26,7 @@
 
 ## 0.3.4-rc2 — Lightning labelled right, instant Invoices tab, a shorter Home, a 24-hour payout safety wait on real money, and a plugin warning that works on more hosts (29 November 2026)
 
-**No breaking changes and no database change.** You can go back to 0.3.4-rc1. Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
+**No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
 
 **Seven small changes for users (a safety wait on real-money servers, update details in the activity log, the old-plugin warning on more hosts, a plain "safe to share" line on the doctor report, a faster Invoices tab, Lightning payments labelled Lightning, and a shorter Home page); the rest is tests and checks.**
 
@@ -52,7 +52,7 @@
 
 ## 0.3.4-rc1 — faster checkout, use your own address (in testing), bookkeeping files, doctor report (29 November 2026)
 
-**No breaking changes and no database change.** You can go back to 0.3.3-rc6 (if you moved to your own address, go back to the backup address in Settings first). Update the WooCommerce plugin too: the zip is attached to the release.
+**No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"; if you moved to your own address, go back to the backup address in Settings first). Update the WooCommerce plugin too: the zip is attached to the release.
 
 - **Files for your bookkeeping** (Payments tab, "Files for your bookkeeping"): a QuickBooks file, a Xero file and a monthly statement, with each payment's value in your currency, a date style, and optional first and last days. Each value is the price the payment was made at (an invoice priced in a currency keeps its price; part payments are valued at the price kept with them). Invoices made in sats have no price kept, so they are left out of the QuickBooks and Xero files (the page says how many, to add by hand) and listed in the monthly statement in sats. New files only: the existing payment and transfer downloads are unchanged, and nothing new is stored (no database change).
 - **Get help: a doctor report** (Settings, last section). One button makes a plain-text picture of your server (versions, checks, counts, amounts in sats, settings that are not secret, recent transfers) to paste into an AI assistant or send to someone helping you. It is built from a fixed list of facts and then cleaned: no passwords, keys, tokens or recovery words are ever read, and anything that looks like an address, a Lightning invoice, a long key or id, an IP or e-mail address, or your server's name is replaced. Nothing is sent anywhere: you copy or download it yourself.
