@@ -11,6 +11,13 @@ on:
   schedule:
     - cron: "41 5 * * 3"
   workflow_dispatch:
+    inputs:
+      wp_image:
+        description: "WordPress docker image (default: the oldest supported)"
+        default: "wordpress:6.2-php7.4"
+      wc_version:
+        description: "WooCommerce version, or latest (default: the oldest supported)"
+        default: "8.0.0"
 
 permissions:
   contents: read
@@ -30,6 +37,6 @@ jobs:
         run: cargo build --release
       - name: WooCommerce end-to-end test on WordPress 6.2 / PHP 7.4 / WooCommerce 8.0.0
         env:
-          EBP_WOO_WP_IMAGE: wordpress:6.2-php7.4
-          EBP_WOO_WC_VERSION: 8.0.0
+          EBP_WOO_WP_IMAGE: ${{ inputs.wp_image || 'wordpress:6.2-php7.4' }}
+          EBP_WOO_WC_VERSION: ${{ inputs.wc_version || '8.0.0' }}
         run: python3 tests/woo/run_woo.py target/release/ebp

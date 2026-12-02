@@ -36,6 +36,8 @@ TOKEN = "woo-token"
 NET = "woonet"
 WP_IMAGE = os.environ.get("EBP_WOO_WP_IMAGE") or "wordpress:latest"
 WC_VERSION = os.environ.get("EBP_WOO_WC_VERSION") or ""
+if WC_VERSION == "latest":
+    WC_VERSION = ""
 tmp = tempfile.mkdtemp(prefix="ebp-woo-")
 procs, results = [], []
 
@@ -93,6 +95,19 @@ def step(name):
         return fn
 
     return deco
+
+
+def diag(label, body):
+    """When a checkout page is not what we expect, say what it is (shown in the CI log)."""
+    html = body.decode(errors="replace") if isinstance(body, bytes) else body
+    title = re.search(r"<title>(.*?)</title>", html, re.S)
+    text = re.sub(r"\s+", " ", re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    print(f"      DIAG {label}: {len(html)} bytes; title={title.group(1).strip() if title else None!r}; "
+          f"payment_method={html.count('payment_method')}; ebp={html.count('ebp')}; "
+          f"wc-block-checkout={html.count('wc-block-checkout')}; woocommerce-checkout={html.count('woocommerce-checkout')}; "
+          f"text[:500]={text.strip()[:500]!r}", flush=True)
 
 
 def wpcli(*args):
@@ -173,14 +188,27 @@ def main():
     wpcli("core", "install", f"--url={wp}", "--title=Woo", "--admin_user=admin", "--admin_password=pw-admin-1",
           "--admin_email=a@example.com", "--skip-email")
     wpcli("plugin", "install", "woocommerce", "--activate", *([f"--version={WC_VERSION}"] if WC_VERSION else []))
-    print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("plugin", "get", "woocommerce", "--field=version")
+    print("      WordPress " + wpcli("core", "version") + ", WooCommerce " + wpcli("eval", "echo WC()->version;")
           + ", PHP " + wpcli("eval", "echo PHP_VERSION;"), flush=True)
-    wpcli("plugin", "activate", "ebp-bitcoin")
+    # Turn the plugin on and make sure it stays on. WooCommerce finishes its own set-up in the
+    # background right after it is installed, and a write from that can undo an activation
+    # made at the same moment, so check a few seconds later and activate again if needed.
+    for attempt in range(1, 7):
+        said = wpcli("plugin", "activate", "ebp-bitcoin")
+        time.sleep(4)
+        active = wpcli("plugin", "list", "--status=active", "--field=name").split()
+        print(f"      activate ebp-bitcoin (try {attempt}): {said.strip()!r}; active now: {active}", flush=True)
+        if "ebp-bitcoin" in active:
+            break
+    assert "ebp-bitcoin" in active, "the plugin would not stay active"
     wpcli("option", "update", "woocommerce_currency", "USD")
     wpcli("option", "update", "woocommerce_ebp_bitcoin_settings", json.dumps({
         "enabled": "yes", "title": "Bitcoin", "description": "Pay with Bitcoin",
         "server_url": f"http://host.docker.internal:{EBP_PORT}", "api_key": api_key, "webhook_secret": secret,
     }), "--format=json")
+    # A new WooCommerce store starts in "coming soon" mode, which shows every visitor a
+    # holding page instead of the cart and checkout. A shop that takes orders has launched.
+    wpcli("option", "update", "woocommerce_coming_soon", "no")
     pid = wpcli("post", "create", "--post_type=product", "--post_title=Test Mug", "--post_status=publish", "--porcelain")
     wpcli("post", "meta", "update", pid, "_regular_price", "10.00")
     wpcli("post", "meta", "update", pid, "_price", "10.00")
@@ -192,6 +220,9 @@ def main():
     @step("WooCommerce lists Bitcoin as an available payment method")
     def _():
         gws = wpcli("eval", "echo implode(',', array_keys(WC()->payment_gateways()->get_available_payment_gateways()));")
+        if "ebp_bitcoin" not in gws:
+            print("      DIAG gateways: " + wpcli("eval", "foreach (WC()->payment_gateways()->payment_gateways() as $id => $g) { echo $id.'='.$g->enabled.'/'.($g->is_available() ? 'available' : 'unavailable').' '; } echo ' | currency='.get_woocommerce_currency().' | settings='.json_encode(get_option('woocommerce_ebp_bitcoin_settings'));")
+                  + " | plugins: " + wpcli("plugin", "list", "--fields=name,status,version", "--format=csv").replace("\n", " | "), flush=True)
         assert "ebp_bitcoin" in gws, gws
 
     @step("block checkout script is registered for the Bitcoin method")
@@ -201,6 +232,8 @@ def main():
         page_id = wpcli("option", "get", "woocommerce_checkout_page_id")
         code, _, body = http("GET", f"{wp}/?page_id={page_id}")
         assert code == 200, code
+        if b"ebp-bitcoin-blocks" not in body:
+            diag("block checkout page", body)
         assert b"ebp-bitcoin-blocks" in body, "block script handle missing from the checkout page"
 
     @step("checkout via the Store API redirects to the EBP checkout page")
@@ -485,6 +518,8 @@ def main():
             assert code == 200, code
             code, html = fetch(f"{wp}/?page_id={page}")
             assert code == 200, code
+            if "payment_method_ebp_bitcoin" not in html:
+                diag("classic checkout page", html)
             assert "payment_method_ebp_bitcoin" in html, "the classic checkout does not list Bitcoin"
             nonce = re.search(r'woocommerce-process-checkout-nonce"[^>]*?value="([^"]+)"', html)
             assert nonce, "no checkout nonce on the classic checkout page"
