@@ -4,7 +4,7 @@
 
 ## 0.3.4-rc4 — bookkeeping files with every payment, a button for a new phone-alert topic, and safer estimate math (1 December 2026)
 
-**No breaking changes and no database change.** You can go back to 0.3.4-rc3. Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
+**No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.
 
 **Five changes for users, all additive: the bookkeeping files hold every payment, the transfers file and the doctor report say "Sent later", the alert topic can be changed, and bad stored prices can no longer give a wrong value.** Also: the MIT license names Adam Rey as the copyright holder (2026), and the base images the server is built on were updated (a Debian and a Rust image, and a CI tool).
 
