@@ -87,7 +87,7 @@ print the IP. If your company offers a proxy ("orange cloud" and similar), turn 
 ## 4. Get the code, at a release
 
 Pick a release from the [Releases page](https://github.com/reya01/easy_bitcoin_payments/releases)
-(these steps say `VERSION`; an example is `0.3.4-rc4`). Release candidates are
+(these steps say `VERSION`; an example is `0.3.4-rc5`). Release candidates are
 marked pre-release.
 
 ```

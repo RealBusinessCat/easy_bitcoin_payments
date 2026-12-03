@@ -1,6 +1,6 @@
 [package]
 name = "easy-bitcoin-payments"
-version = "0.3.4-rc4"
+version = "0.3.4-rc5"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
