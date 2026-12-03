@@ -166,6 +166,7 @@ function foldSettings() {
 }
 function show(name) {
   if (name !== "set") foldSettings();
+  if (name !== "alerts") phoneStepsWanted = false;
   views.forEach(function (v) { $("v-" + v).classList.toggle("hidden", v !== name); });
   var tabs = document.querySelectorAll("#tabs button");
   for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle("on", tabs[i].getAttribute("data-v") === name);
@@ -545,9 +546,24 @@ function phoneBtn(label, fn, plain) {
 function phoneAct(path, body, done) {
   api("POST", path, body || {}).then(function (r) { done(null, r); }).catch(function (e) { done(e); });
 }
+// A folded row like the ones in Settings: a title and one sentence, closed until it is pressed.
+function phoneFold(id, title, sentence) {
+  var d = document.createElement("details"); d.className = "fold"; d.id = id;
+  var sm = document.createElement("summary"), fx = el("span", "", "fx");
+  fx.appendChild(el("span", title, "ft")); fx.appendChild(el("span", sentence, "fs"));
+  sm.appendChild(fx); d.appendChild(sm);
+  return d;
+}
 var phoneTopicChanged = false;
+// True from the moment the owner asks for the phone steps (Set up, or a new topic) until they leave
+// the Alerts tab. Opening the tab draws the rows again, and without this the row they just asked
+// for would be drawn closed.
+var phoneStepsWanted = false;
 function renderPhone(box, a, onHome) {
   clear(box);
+  // The Alerts tab shows the question and the "off" note in a card; once alerts are on it shows
+  // three folded rows instead, and the rows are the cards.
+  if (!onHome) box.classList.add("card");
   if (a.state === "undecided") {
     box.appendChild(el("strong", "Get alerts on your phone?"));
     box.appendChild(el("p", "If something needs you (the payment wallet is unreachable, a payment can't be matched to an order, a withdrawal fails) we can send a short message to your phone. Messages never contain amounts or addresses. It's free and takes about a minute.", "muted"));
@@ -585,23 +601,49 @@ function renderPhone(box, a, onHome) {
     box.appendChild(b2);
     return;
   }
+  box.classList.remove("card");
   var host = a.server.replace(/^https?:\/\//, "");
-  box.appendChild(el("p", "1. On your phone, install the free \"ntfy\" app (App Store or Google Play).", "muted"));
-  box.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly" + (a.server !== a.default_server ? " (and use the server " + host + ")" : "") + ":", "muted"));
-  var t = el("div", a.topic, "secret"); t.id = "phone-topic"; box.appendChild(t);
-  var c = el("button", "Copy"); c.type = "button"; c.setAttribute("data-copy", "phone-topic"); box.appendChild(c);
-  box.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts.", "muted"));
+  // Three rows, all closed until the owner opens one (like Settings): the phone steps, an own ntfy
+  // server, a new topic name. Each row holds its own boxes and messages, so nothing it needs sits
+  // inside another row that may be closed.
+  var main = phoneFold("phone-main", "Connect your phone and test it", "Install the ntfy app, add your topic name, send a test alert, and choose what you hear about.");
+  if (phoneStepsWanted && !onHome) main.open = true;
+  var m = el("div", "", "card"); main.appendChild(m);
+  box.appendChild(main);
+  m.appendChild(el("p", "1. On your phone, install the free \"ntfy\" app (App Store or Google Play).", "muted"));
+  m.appendChild(el("p", "2. Open it, tap +, and type this topic name exactly (press \"Show topic name\" to see it)" + (a.server !== a.default_server ? ", and use the server " + host : "") + ":", "muted"));
+  // The topic name is a secret: anyone who knows it can read the alerts. It stays hidden until the
+  // owner presses Show, and is hidden again every time this section is drawn (opening the tab,
+  // saving a server, a new topic), so a screenshot or a shared screen does not give it away. While
+  // it is hidden the name is not on the page at all, only dots; Copy uses the name kept here.
+  var topicDots = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  var topicShown = false;
+  var t = el("div", topicDots, "secret"); t.id = "phone-topic"; m.appendChild(t);
+  var trow = el("div", "", "btns");
+  var showTopic = el("button", "Show topic name"); showTopic.type = "button"; showTopic.id = "phone-topic-show";
+  showTopic.addEventListener("click", function () {
+    topicShown = !topicShown;
+    t.textContent = topicShown ? a.topic : topicDots;
+    showTopic.textContent = topicShown ? "Hide topic name" : "Show topic name";
+  });
+  var c = el("button", "Copy"); c.type = "button"; c.id = "phone-topic-copy";
+  c.addEventListener("click", function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(a.topic).then(function () { c.textContent = "Copied"; });
+  });
+  trow.appendChild(showTopic); trow.appendChild(c); m.appendChild(trow);
+  m.appendChild(el("p", "Keep this topic private: anyone who knows it could read your alerts. It stays hidden here until you press Show, so a screenshot or a shared screen does not give it away.", "muted"));
   // Kept through re-draws (opening the tab draws it again) until a test alert gets through or
   // alerts are turned off, so the "subscribe now" note cannot vanish before it is read.
   if (phoneTopicChanged) {
-    var moved = el("p", "This is your NEW topic name. Your phone is not getting alerts yet: subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
+    var moved = el("p", "This is your NEW topic name. Your phone is not getting alerts yet: open \"Connect your phone and test it\" below, press \"Show topic name\", subscribe to it in the ntfy app now, then press \"Send a test alert\". The old topic name was told that alerts moved and is silent from now on.", "msg bad");
     moved.id = "phone-moved";
-    box.appendChild(moved);
+    // Outside the rows, so it stays in view even while they are closed.
+    box.insertBefore(moved, main);
   }
   var link = "ntfy://" + host + "/" + a.topic;
   var q = el("p", "On the same phone as the ntfy app, you can instead tap: ", "muted");
   var ln = el("a", "open in ntfy"); ln.href = link; q.appendChild(ln);
-  box.appendChild(q);
+  m.appendChild(q);
   var msg = el("p", "", "msg hidden"); msg.id = "phone-msg";
   var row2 = el("div", "", "btns");
   row2.appendChild(phoneBtn("Send a test alert", function (b) {
@@ -612,20 +654,20 @@ function renderPhone(box, a, onHome) {
       if (!e) { phoneTopicChanged = false; var mv = $("phone-moved"); if (mv) mv.remove(); }
     });
   }));
-  // Turning working alerts off, or using an own server, asks for a code, but only
-  // while two-step sign-in is on (the box is hidden otherwise, like the others).
-  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off or to use your own server)", "tel", "6 digits");
+  // Turning working alerts off asks for a code, but only while two-step sign-in is on (the box is
+  // hidden otherwise, like the others). The own-server row has its own code box.
+  var cw = field("phone-code", "Code from your authenticator app (needed to turn alerts off)", "tel", "6 digits");
   cw.className = "needcode" + (twofaOn ? "" : " hidden");
   function phoneCode() { var i = $("phone-code"); return i ? i.value : ""; }
-  box.appendChild(cw);
+  m.appendChild(cw);
   row2.appendChild(phoneBtn("Turn phone alerts off", function (b) {
     phoneAct("/admin/alerts/disable", { code: phoneCode() }, function (e) {
       if (e) { b.disabled = false; msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else { phoneTopicChanged = false; loadPhone(); }
     });
   }, true));
-  box.appendChild(row2);
-  box.appendChild(msg);
-  var al = document.createElement("label"); al.textContent = "Tell me about payments"; al.setAttribute("for", "phone-activity"); box.appendChild(al);
+  m.appendChild(row2);
+  m.appendChild(msg);
+  var al = document.createElement("label"); al.textContent = "Tell me about payments"; al.setAttribute("for", "phone-activity"); m.appendChild(al);
   var sel = document.createElement("select"); sel.id = "phone-activity";
   [["daily", "Once a day (recommended)"], ["each", "Every payment"], ["off", "Not at all"]].forEach(function (o) {
     var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; if (a.activity === o[0]) op.selected = true; sel.appendChild(op);
@@ -636,25 +678,30 @@ function renderPhone(box, a, onHome) {
       msg.textContent = e ? e.message : "Saved. These messages only say how many payments arrived, never amounts.";
     });
   });
-  box.appendChild(sel);
-  box.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
-  var d = document.createElement("details");
-  d.appendChild(el("summary", "Use my own ntfy server (advanced)"));
-  var inp = document.createElement("input"); inp.type = "text"; inp.id = "phone-server"; inp.placeholder = "https://ntfy.example.com";
-  d.appendChild(inp);
-  var sv = phoneBtn("Save server", function (b) {
-    phoneAct("/admin/alerts/enable", { server: inp.value, code: phoneCode() }, function (e) {
+  m.appendChild(sel);
+  m.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
+  var own = phoneFold("phone-ownserver", "Use my own ntfy server (advanced)", "Only if you run your own ntfy server instead of the free one.");
+  var ob = el("div", "", "card"); own.appendChild(ob);
+  ob.appendChild(field("phone-server", "Your ntfy server address", "text", "https://ntfy.example.com"));
+  var ocw = field("phone-server-code", "Code from your authenticator app", "tel", "6 digits");
+  ocw.className = "needcode" + (twofaOn ? "" : " hidden");
+  ob.appendChild(ocw);
+  var omsg = el("p", "", "msg hidden"); omsg.id = "phone-server-msg";
+  var obtn = el("div", "", "btns");
+  obtn.appendChild(phoneBtn("Save server", function (b) {
+    omsg.className = "msg hidden";
+    phoneAct("/admin/alerts/enable", { server: $("phone-server").value, code: $("phone-server-code").value }, function (e) {
       b.disabled = false;
-      if (e) { msg.classList.remove("hidden"); msg.className = "msg bad"; msg.textContent = e.message; } else loadPhone();
+      if (e) { omsg.className = "msg bad"; omsg.textContent = e.message; } else loadPhone();
     });
-  }, true);
-  d.appendChild(sv);
-  box.appendChild(d);
+  }, true));
+  ob.appendChild(obtn); ob.appendChild(omsg);
+  box.appendChild(own);
   // A new topic name, for when the old one got out (a screenshot, a shared screen) or a lost phone
   // is still subscribed. It stops alerts reaching the phone until it subscribes again, so the
   // warning comes first and nothing happens until the owner presses the second, red button.
-  var nt = document.createElement("details"); nt.id = "phone-newtopic";
-  nt.appendChild(el("summary", "Make a new topic name (if the old one got out, or a phone was lost)"));
+  var ntf = phoneFold("phone-newtopic", "Make a new topic name", "If the old name got out, or a phone was lost.");
+  var nt = el("div", "", "card"); ntf.appendChild(nt);
   nt.appendChild(el("p", "Warning: your phone will stop getting alerts until you subscribe it to the new name. Do it on your phone right after you press the button, and then press \"Send a test alert\". We send one last message to the old topic saying that alerts moved, and nothing more after that, so anyone who knew the old name hears nothing from now on.", "msg bad"));
   nt.appendChild(el("p", "If you do nothing after pressing it, you will not hear about problems with your payments on your phone. You will only see them here.", "muted"));
   var nrow = el("div", "", "btns");
@@ -691,7 +738,7 @@ function renderPhone(box, a, onHome) {
   nbtns.appendChild(go); nbtns.appendChild(cancel);
   sure.appendChild(nbtns); sure.appendChild(nmsg);
   nt.appendChild(sure);
-  box.appendChild(nt);
+  box.appendChild(ntf);
 }
 function loadPhone(openSteps) {
   api("POST", "/admin/alerts/status", {}).then(function (a) {
@@ -700,7 +747,10 @@ function loadPhone(openSteps) {
     h.classList.toggle("hidden", a.state !== "undecided");
     renderPhone(s, a, false);
     if (openSteps && a.state === "on") {
-      show("alerts"); openFold("phone-set");
+      // Pressing Set up (or making a new topic) is the owner asking for the steps, so that row opens;
+      // every other time the three rows start closed.
+      phoneStepsWanted = true;
+      show("alerts"); var pm = $("phone-main"); if (pm) pm.open = true;
       try { s.scrollIntoView({ block: "start" }); } catch (e) {}
     }
   }).catch(function () {

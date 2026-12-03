@@ -1233,8 +1233,8 @@ def main():
 
 
         # --- phone alerts: "Set up" must visibly lead somewhere
-        def phone_handler(fail):
-            state = {"s": "undecided"}
+        def phone_handler(fail, start="undecided"):
+            state = {"s": start}
             def h(path, req, calls):
                 if path == "/admin/alerts/status":
                     return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily"}
@@ -1257,7 +1257,28 @@ def main():
             if not p.is_visible("#v-alerts"): pr.append("Set up should take the owner to the Alerts tab, where the steps are")
             if p.locator("#v-set #phone-set").count(): pr.append("phone alerts must not also sit in Settings")
             if not p.is_visible("#phone-set"): pr.append("the phone alerts section should be opened for the owner")
-            if not p.is_visible("#phone-topic"): pr.append("the topic name should be visible after Set up")
+            # Pressing Set up asked for the steps, so that row is open; the other two stay closed.
+            if not p.evaluate("document.getElementById('phone-main').open"): pr.append("Set up should open the phone steps row")
+            if p.evaluate("document.getElementById('phone-ownserver').open") or p.evaluate("document.getElementById('phone-newtopic').open"): pr.append("Set up must not open the own-server or new-topic rows")
+            if not p.is_visible("#phone-topic"): pr.append("the topic box should be on the page after Set up")
+            # The topic name is a secret: dots until the owner presses Show, and the name is not on
+            # the page at all while hidden (a screenshot or a shared screen must not give it away).
+            def topic_text(): return p.eval_on_selector("#phone-topic", "e => e.textContent")
+            if "faketopic" in topic_text() or "faketopic" in p.inner_text("#phone-set"): pr.append("the topic name must be hidden until Show is pressed")
+            want(pr, "the Show button is offered", p.inner_text("#phone-topic-show"), "Show topic name")
+            want(pr, "the steps say how to see the name", p.inner_text("#phone-set"), "press \"Show topic name\"")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            want(pr, "Show reveals the topic name", p.inner_text("#phone-topic"), "ebp-faketopic123")
+            want(pr, "the button now offers to hide it", p.inner_text("#phone-topic-show"), "Hide topic name")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            if "faketopic" in topic_text(): pr.append("Hide must take the topic name off the page again")
+            want(pr, "the button offers Show again", p.inner_text("#phone-topic-show"), "Show topic name")
+            # Copy gives the real name even while it is hidden, and shows nothing on the screen.
+            p.evaluate("window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function (t) { window.__copied = t; return Promise.resolve(); } } })")
+            p.click("#phone-topic-copy"); p.wait_for_timeout(200)
+            if p.evaluate("window.__copied") != "ebp-faketopic123": pr.append(f"Copy must copy the real topic name, copied {p.evaluate('window.__copied')!r}")
+            want(pr, "Copy says it copied", p.inner_text("#phone-topic-copy"), "Copied")
+            if "faketopic" in topic_text(): pr.append("Copy must not reveal the topic name on the screen")
             want(pr, "steps are shown", p.inner_text("#phone-set"), "install the free")
             if p.locator("#phone-set img").count(): pr.append("no QR code in the phone-alert steps (a scanner cannot open ntfy:// links)")
             want(pr, "tap link kept", p.inner_text("#phone-set"), "open in ntfy")
@@ -1283,17 +1304,27 @@ def main():
             p.click("#phone-newtopic-go"); p.wait_for_timeout(500)
             want(pr, "a wrong or empty password is refused in place", p.inner_text("#phone-newtopic-msg"), "admin password isn't right")
             if p.is_disabled("#phone-newtopic-go"): pr.append("the button must work again after a refusal")
-            want(pr, "the old topic is still shown after a refusal", p.inner_text("#phone-topic"), "ebp-faketopic123")
+            if "faketopic" in topic_text(): pr.append("a refusal must not reveal the topic name")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            want(pr, "the old topic is still the current one after a refusal", p.inner_text("#phone-topic"), "ebp-faketopic123")
             p.fill("#nt-pw", "my password"); p.click("#phone-newtopic-go"); p.wait_for_timeout(700)
             if not any(c[1] == "/admin/alerts/new-topic" for c in calls): pr.append("confirming should ask the server for a new topic")
             if json.loads([c for c in calls if c[1] == "/admin/alerts/new-topic"][-1][2]).get("admin_password") != "my password": pr.append("the admin password must be sent")
-            want(pr, "new topic shown", p.inner_text("#phone-topic"), "ebp-brandnewtopic456")
+            # Drawing the section again hides the name again (it was shown a moment ago), the new
+            # one included.
+            if "faketopic" in topic_text() or "brandnewtopic" in topic_text(): pr.append("after a new topic the name must start hidden again")
+            p.click("#phone-topic-show"); p.wait_for_timeout(150)
+            want(pr, "new topic shown after Show", p.inner_text("#phone-topic"), "ebp-brandnewtopic456")
             if not p.is_visible("#phone-moved"): pr.append("after the change the owner must be told to subscribe to the new name")
             else: want(pr, "subscribe note", p.inner_text("#phone-moved"), "subscribe to it in the ntfy app now")
             # Opening the tab again draws the section again; the note must survive that.
             p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(300)
             p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(500)
-            if not p.is_visible("#phone-moved"): pr.append("the subscribe note must stay until a test alert is sent")
+            if not p.is_visible("#phone-moved"): pr.append("the subscribe note must stay in view until a test alert is sent, even with the rows closed")
+            if p.evaluate("document.getElementById('phone-main').open"): pr.append("opening the tab again must close the phone steps row again")
+            if p.is_visible("#phone-topic"): pr.append("nothing inside a closed row may show")
+            want(pr, "the note says how to see the new name", p.inner_text("#phone-moved"), "Show topic name")
+            if "brandnewtopic" in topic_text(): pr.append("opening the tab again must hide the topic name again")
 
         def c_phone_fail(p, pr, calls):
             p.wait_for_timeout(300)
@@ -1304,6 +1335,41 @@ def main():
 
         ok &= run_case(pw, "phone alerts: Set up leads to the steps on the Alerts tab", phone_handler(False), c_phone_ok)
         ok &= run_case(pw, "phone alerts: a failed Set up says so and can be retried", phone_handler(True), c_phone_fail)
+
+        # --- phone alerts, already on: three rows, all closed until opened
+        def c_phone_rows(p, pr, calls):
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(600)
+            rows = p.eval_on_selector_all("#phone-set > details.fold", "els => els.map(e => ({id: e.id, open: e.open, title: e.querySelector('summary .ft').textContent, sentence: e.querySelector('summary .fs').textContent}))")
+            if [r["id"] for r in rows] != ["phone-main", "phone-ownserver", "phone-newtopic"]: pr.append(f"the Alerts tab should show three rows, saw {[r['id'] for r in rows]}"); return
+            for r in rows:
+                if r["open"]: pr.append("every row must start closed: " + r["id"])
+                if not r["title"].strip(): pr.append("a row needs a title: " + r["id"])
+                if not r["sentence"].strip().endswith("."): pr.append("a row needs a one-sentence summary: " + r["id"])
+            if p.locator("#phone-set").evaluate("e => e.classList.contains('card')"): pr.append("the rows are the cards, the section itself must not be a card")
+            for sel in ("#phone-topic", "#phone-activity", "#phone-server", "#phone-newtopic-go", "#phone-topic-show"):
+                if p.is_visible(sel): pr.append("nothing inside a closed row may show: " + sel)
+            # Opening one row opens only that row.
+            p.click("#phone-main > summary"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-topic-show"): pr.append("opening the first row should show its buttons")
+            if p.is_visible("#phone-server") or p.is_visible("#phone-newtopic-go"): pr.append("opening one row must not open the others")
+            p.click("#phone-main > summary"); p.wait_for_timeout(200)
+            if p.is_visible("#phone-topic-show"): pr.append("pressing the row again should close it")
+            # The own-server row has its own box and its own message, so a refusal is never hidden
+            # inside another, closed row.
+            p.click("#phone-ownserver > summary"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-server"): pr.append("the own-server row should show its address box")
+            if p.is_visible("#phone-server-code"): pr.append("no code box while two-step sign-in is off")
+            if p.is_visible("#phone-main .card"): pr.append("the first row must stay closed")
+            p.fill("#phone-server", "https://ntfy.example.com")
+            p.click('#phone-ownserver button:text-is("Save server")'); p.wait_for_timeout(500)
+            sent = [c for c in calls if c[1] == "/admin/alerts/enable"]
+            b = json.loads(sent[-1][2] or "{}") if sent else {}
+            if b.get("server") != "https://ntfy.example.com": pr.append(f"the server address must be sent, sent {b}")
+            if not p.is_visible("#phone-server-msg"): pr.append("a refusal must show inside the own-server row")
+            else: want(pr, "refusal text", p.inner_text("#phone-server-msg"), "Could not reach the alerts server")
+            if p.is_disabled('#phone-ownserver button:text-is("Save server")'): pr.append("Save server must work again after a refusal")
+
+        ok &= run_case(pw, "phone alerts: three rows, all closed until opened, each with its own boxes", phone_handler(True, "on"), c_phone_rows)
 
         # --- Settings: every section is one folded row: a title and one sentence
         def c_settings_folded(p, pr, calls):
@@ -1329,10 +1395,9 @@ def main():
             p.click("#fold-pause > summary"); p.wait_for_timeout(200)
             if p.is_visible("#pause-card"): pr.append("clicking again should hide it")
             p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(400)
-            if not p.is_visible("#phone-set"): pr.append("the Alerts tab should show Phone alerts open, with no folding")
-            if p.locator("#phone-set").evaluate("e => !!e.closest('details')"): pr.append("Phone alerts on the Alerts tab must not be inside a fold")
+            if not p.is_visible("#phone-set"): pr.append("the Alerts tab should show the phone alerts section")
 
-        ok &= run_case(pw, "settings: compact folded rows with one sentence each, phone alerts open on the Alerts tab", signed_in, c_settings_folded)
+        ok &= run_case(pw, "settings: compact folded rows with one sentence each, phone alerts on the Alerts tab", signed_in, c_settings_folded)
 
         # Leaving Settings folds every section again.
         def c_settings_refold(p, pr, calls):
@@ -1432,6 +1497,11 @@ def main():
             return json.loads([c for c in calls if c[1] == path][-1][2] or "{}")
 
         def open_folds(p):
+            # The Alerts rows are drawn when the server's answer arrives. On a slow machine that is
+            # after the tab opens, and drawing them again would close anything opened too early.
+            if p.is_visible("#v-alerts") or p.locator("#phone-set").count():
+                try: p.wait_for_selector("#phone-main, #phone-set button", state="attached", timeout=10000)
+                except Exception: pass
             p.evaluate("document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})")
 
         def c_resume_off(p, pr, calls):
@@ -1498,7 +1568,6 @@ def main():
         def newtopic_check(twofa, passkeys):
             def c(p, pr, calls):
                 p.click('#tabs button[data-v="alerts"]'); open_folds(p); p.wait_for_timeout(500)
-                p.click("#phone-newtopic > summary"); p.wait_for_timeout(200)
                 p.click('#phone-newtopic button:text-is("Make a new topic name")'); p.wait_for_timeout(300)
                 # Order on screen, top to bottom: password, code box, passkey button, buttons.
                 ys = {}
