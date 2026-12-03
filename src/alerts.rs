@@ -20,7 +20,7 @@
 //!   per-payment / daily message left off.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -60,8 +60,23 @@ pub fn coin_expiry_warn_secs(renewal_trigger_secs: Option<i64>) -> i64 {
 /// check (comma-separated names, see [`notice_text`]).
 const NOTICES_KEY: &str = "alert_notices";
 
-/// Queue a one-off phone notice (sent within a minute if alerts are on).
+/// Wakes the alert loop the moment a notice is queued, so "An invoice was paid" reaches the phone in
+/// seconds instead of waiting for the next once-a-minute check. The minute timer stays as the safety
+/// net: a wake that is missed, or a send that fails, is picked up by the next check.
+static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+/// A moment for the work that queued the notice to finish before it is sent.
+const NOTICE_WAKE_DELAY_SECS: u64 = 1;
+
+/// Queue a one-off phone notice (sent within seconds if alerts are on).
 pub fn queue_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
+    store_notice(conn, name)?;
+    WAKE.notify_one();
+    Ok(())
+}
+
+/// Write a notice into the queue without waking the sender. Used to put back a notice whose send
+/// failed: waking for that would retry every second while ntfy is down, and the next check retries.
+fn store_notice(conn: &Connection, name: &str) -> Result<(), AppError> {
     let mut list: Vec<String> = settings::get(conn, NOTICES_KEY)?
         .unwrap_or_default()
         .split(',')
@@ -154,6 +169,14 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
         _ => None,
     }
 }
+
+/// A notice that only brings good news. It goes out like "All good again": a green check mark at
+/// normal priority, never the warning sign and loud buzz kept for things that need a look. Every
+/// other notice (and any new one, until it is listed here) stays a warning.
+pub fn notice_is_good_news(name: &str) -> bool {
+    matches!(name, "invoice_paid")
+}
+
 /// A still-active problem is repeated at most this often.
 pub const REPEAT_SECS: i64 = 24 * 3600;
 const CHECK_INTERVAL_SECS: u64 = 60;
@@ -496,6 +519,17 @@ fn load_announced(conn: &Connection) -> Result<HashMap<String, i64>, AppError> {
 
 // ------------------------------------------------------------------ sending
 
+/// How a message looks on the phone: the ntfy priority and the tag that becomes its small icon.
+/// A problem (urgent) is a high-priority warning sign; everything else is a normal-priority green
+/// check mark.
+fn ntfy_style(urgent: bool) -> (&'static str, &'static str) {
+    if urgent {
+        ("high", "warning")
+    } else {
+        ("default", "white_check_mark")
+    }
+}
+
 /// Post one message to ntfy. Errors are returned, never panicked on.
 pub async fn send(
     server: &str,
@@ -517,18 +551,12 @@ pub async fn send(
             .dns_resolver(std::sync::Arc::new(crate::webhook::PublicOnlyResolver));
     }
     let client = builder.build().map_err(|e| e.to_string())?;
+    let (priority, tag) = ntfy_style(urgent);
     let resp = client
         .post(format!("{}/{}", server.trim_end_matches('/'), topic))
         .header("Title", title)
-        .header("Priority", if urgent { "high" } else { "default" })
-        .header(
-            "Tags",
-            if urgent {
-                "warning"
-            } else {
-                "white_check_mark"
-            },
-        )
+        .header("Priority", priority)
+        .header("Tags", tag)
         .body(body.to_string())
         .send()
         .await
@@ -611,15 +639,57 @@ fn observe_db(conn: &Connection, now: i64) -> Result<(bool, i64), AppError> {
     Ok((failed, unresolved))
 }
 
-/// Background loop; does nothing unless the merchant turned alerts on.
+/// Background loop; does nothing unless the merchant turned alerts on. The full check runs once a
+/// minute; a queued notice (a paid invoice, a payout address change) wakes it sooner and is sent
+/// within a second or two.
 pub async fn run(db: Db, wallet: Arc<dyn WalletAdapter>) {
     let mut down_since: Option<i64> = None;
+    let every = Duration::from_secs(CHECK_INTERVAL_SECS);
+    // A fixed schedule, so a run of notices cannot push the full check back for ever.
+    let mut next_check = tokio::time::Instant::now() + every;
     loop {
-        tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL_SECS)).await;
-        if let Err(e) = tick(&db, &wallet, &mut down_since).await {
-            tracing::warn!(error = %e, "phone alerts check failed");
+        tokio::select! {
+            _ = tokio::time::sleep_until(next_check) => {
+                if let Err(e) = tick(&db, &wallet, &mut down_since).await {
+                    tracing::warn!(error = %e, "phone alerts check failed");
+                }
+                next_check = tokio::time::Instant::now() + every;
+            }
+            _ = WAKE.notified() => {
+                tokio::time::sleep(Duration::from_secs(NOTICE_WAKE_DELAY_SECS)).await;
+                if let Err(e) = send_notices_now(&db).await {
+                    tracing::warn!(error = %e, "could not send a phone notice");
+                }
+            }
         }
     }
+}
+
+/// Send the queued one-off notices now: only that part of the check, with no wallet questions in
+/// the way. Does nothing unless alerts are on (the full check drops notices while they are off).
+async fn send_notices_now(db: &Db) -> Result<(), AppError> {
+    if db.call(|c| state(c)).await? != State::On {
+        return Ok(());
+    }
+    let (server, topic) = db
+        .call(|c| Ok((validate_server(&server(c)?)?, topic(c)?)))
+        .await?;
+    let Some(topic) = topic else { return Ok(()) };
+    flush_notices(db, &server, &topic).await
+}
+
+/// Take every queued notice and send it. A failed send is queued again for the next full check.
+async fn flush_notices(db: &Db, server: &str, topic: &str) -> Result<(), AppError> {
+    for name in db.call(|c| take_notices(c)).await? {
+        let Some((title, body)) = notice_text(&name) else {
+            continue;
+        };
+        if let Err(e) = send(server, topic, title, body, !notice_is_good_news(&name)).await {
+            tracing::warn!(error = %e, "could not send a phone notice");
+            db.call(move |c| store_notice(c, &name)).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn tick(
@@ -687,15 +757,7 @@ async fn tick(
 
     // One-off notices (a payout address change). A failed send is queued
     // again for the next check.
-    for name in db.call(|c| take_notices(c)).await? {
-        let Some((title, body)) = notice_text(&name) else {
-            continue;
-        };
-        if let Err(e) = send(&server, &topic, title, body, true).await {
-            tracing::warn!(error = %e, "could not send a phone notice");
-            db.call(move |c| queue_notice(c, &name)).await?;
-        }
-    }
+    flush_notices(db, &server, &topic).await?;
 
     for d in decisions {
         match send(&server, &topic, &d.title, &d.body, d.urgent).await {
@@ -883,6 +945,58 @@ mod tests {
         assert_eq!(coin_expiry_warn_secs(Some(600)), COIN_EXPIRY_FLOOR_SECS);
         assert_eq!(coin_expiry_warn_secs(None), 2 * 3600);
         assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
+    }
+
+    #[test]
+    fn a_paid_invoice_is_a_green_check_and_every_other_notice_stays_a_warning() {
+        // Good news is a green check at normal priority, the same look as "All good again".
+        assert!(notice_is_good_news("invoice_paid"));
+        assert_eq!(ntfy_style(false), ("default", "white_check_mark"));
+        // Anything that needs a look keeps the warning sign and the high priority.
+        assert_eq!(ntfy_style(true), ("high", "warning"));
+        // Every other notice that exists is still a warning, and an unknown or new name is too.
+        for name in [
+            "payout_requested",
+            "payout_dropped",
+            "payout_changed",
+            "wallet_update_needed",
+            "transfer_unknown",
+            "payment_not_saved",
+            "own_address_problem",
+            "own_address_backup_soon",
+            "own_address_backup_retired",
+            "invoice_paid_late",
+            "exit_started",
+            "exit_claimed",
+            "exit_claimed_new_address",
+            "exit_leftover_sent",
+            "a_notice_added_later",
+        ] {
+            assert!(!notice_is_good_news(name), "{name} must stay a warning");
+        }
+        // The good-news notice really exists, and says nothing that sounds like a problem.
+        let (title, body) = notice_text("invoice_paid").unwrap();
+        let t = format!("{title} {body}").to_lowercase();
+        for scary in ["warning", "problem", "failed", "attention", "wrong"] {
+            assert!(!t.contains(scary), "{scary} in a good-news notice: {t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_notice_wakes_the_alert_loop_at_once() {
+        let db = Db::open(":memory:").unwrap();
+        db.call(|c| queue_notice(c, "invoice_paid")).await.unwrap();
+        // The wake is stored, so this returns at once. (Other tests queue notices too and only ever
+        // add to it, so it cannot be missed.)
+        tokio::time::timeout(Duration::from_secs(5), WAKE.notified())
+            .await
+            .expect("a queued notice must wake the sender, not wait for the minute timer");
+        // Putting a notice back after a failed send must keep it, in the same order.
+        db.call(|c| store_notice(c, "payout_changed"))
+            .await
+            .unwrap();
+        let queued = db.call(|c| take_notices(c)).await.unwrap();
+        assert_eq!(queued, vec!["invoice_paid", "payout_changed"]);
     }
 
     #[tokio::test]
