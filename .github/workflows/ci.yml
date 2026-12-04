@@ -440,6 +440,10 @@ jobs:
             EBP_INSTALL_DIR="$d" bash scripts/install.sh "$v"
             "$d/ebp" --help | grep -qi usage
           done
+      - name: install.sh's first way to find the newest release (the releases feed) names one
+        run: |
+          curl -fsSL --retry 3 "https://github.com/${GITHUB_REPOSITORY}/releases.atom" \
+            | grep -o "/${GITHUB_REPOSITORY}/releases/tag/v[^\"<]*" | head -n 1 | grep -q "/tag/v[0-9]"
       - name: Render blueprints keep a paid plan, a disk and manual deploys
         run: |
           python3 -m pip install --user pyyaml
