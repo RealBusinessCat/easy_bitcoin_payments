@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The WooCommerce plugin now states the versions it is tested on: WordPress 6.8, PHP 8.1 and WooCommerce 10.6 or newer** (it said WordPress 6.2, PHP 7.4 and WooCommerce 8.0, which no test covered). A weekly test now runs the whole checkout on those oldest versions. On an older shop, WordPress will not install the new plugin and says which version it needs; the plugin already installed keeps working. Update WordPress and WooCommerce first, then the plugin.
 - Tests and docs only: the invoice drill now has a coverage map (`docs/dev/INVOICE_DRILL_COVERAGE.md`) saying which rows the automatic checks already prove, and new tests for the rows that had none (an invoice paid twice on time, money after cancelling, a payment after the Invoices tab is turned off, no new invoice while payments are paused, when a fresh Lightning invoice is offered, and the "Paid after cancelling" and "Paid again" labels). The roadmap's "Where we are" table names 0.3.4-rc5 and v0.4.
 
 - The "open in ntfy" link on the Alerts tab no longer holds your phone-alert topic name in its address, so it cannot show in a computer browser's status bar when you point at it. The address is made only when you press the link. While the name is hidden, it is now nowhere in the page.

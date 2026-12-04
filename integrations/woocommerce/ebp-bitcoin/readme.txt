@@ -1,7 +1,7 @@
 === Easy Bitcoin Payments for WooCommerce ===
 Tags: bitcoin, payments, woocommerce, ark, lightning
-Requires at least: 6.2
-Requires PHP: 7.4
+Requires at least: 6.8
+Requires PHP: 8.1
 Stable tag: 0.3.4-rc5
 License: MIT
 License URI: https://opensource.org/license/mit
@@ -71,7 +71,7 @@ Most messages shown to customers and in the settings page are. The text of the t
 
 = Which WordPress and WooCommerce versions are tested? =
 
-An automated test installs the latest WordPress and WooCommerce and runs the checkout and payment flows on every change to the project. No older versions are tested. The plugin declares WooCommerce 8.0 and WordPress 6.2 as minimums, which are not individually tested.
+An automated test installs the latest WordPress and WooCommerce and runs the checkout and payment flows on every change to the project. A weekly test runs the same flows on the oldest versions the plugin supports: WordPress 6.8, PHP 8.1 and WooCommerce 10.6.
 
 == Changelog ==
 

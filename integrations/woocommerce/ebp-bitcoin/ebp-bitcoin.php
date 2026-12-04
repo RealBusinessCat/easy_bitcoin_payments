@@ -3,12 +3,12 @@
  * Plugin Name:       Easy Bitcoin Payments for WooCommerce
  * Description:       Accept Bitcoin in WooCommerce through your own Easy Bitcoin Payments server.
  * Version:           0.3.4-rc5
- * Requires at least: 6.2
- * Requires PHP:      7.4
+ * Requires at least: 6.8
+ * Requires PHP:      8.1
  * License:           MIT
  * Text Domain:       ebp-bitcoin
  * Domain Path:       /languages
- * WC requires at least: 8.0
+ * WC requires at least: 10.6
  *
  * @package EBP_Bitcoin
  */

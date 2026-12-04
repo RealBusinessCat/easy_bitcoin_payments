@@ -33,7 +33,7 @@ Rules that shape every stage:
    - Every invoice path tried on real money in small amounts: Lightning, Ark, paid late, part paid, cancelled then paid, expired then fresh. The step-by-step sheet is [docs/dev/INVOICE_DRILL.md](dev/INVOICE_DRILL.md) (the fresh Lightning invoice can only appear on a server whose Lightning window is shorter than 24 hours, so that one step is done on play money).
    - Invoices come out of "in testing". They stay off until the owner turns them on.
 2. **WooCommerce at a high level of stability.**
-   - The plugin tested on current WordPress and WooCommerce, in both the block checkout and the classic checkout, with a real WordPress in the automatic checks (both checkouts are in CI since 0.3.4-rc4). Still open: the oldest versions the plugin says it supports (WooCommerce 8.0) are not tested yet.
+   - The plugin tested on current WordPress and WooCommerce, in both the block checkout and the classic checkout, with a real WordPress in the automatic checks (both checkouts are in CI since 0.3.4-rc4). The oldest versions the plugin supports (WordPress 6.8, PHP 8.1, WooCommerce 10.6) are tested weekly.
    - Orders always end up right: paid, expired, cancelled, paid late, notice lost and resent. A load test with hundreds of simulated payments (300 at once, in CI since 0.3.4-rc4).
 
 *Gate:* 30 days of real use on the owner's own shop with no money-affecting bug, and every invoice and order path above tried.

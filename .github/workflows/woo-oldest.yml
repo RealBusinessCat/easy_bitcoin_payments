@@ -2,8 +2,11 @@
 #
 # Every pull request already tests the plugin on the newest versions (see ci.yml). This runs the
 # same checks, weekly and when started by hand (Actions -> woo-oldest -> Run workflow), on
-# WordPress 6.2 with PHP 7.4 and WooCommerce 8.0.0: the "Requires at least" in the plugin's
-# readme. It is not part of pull request checks because it needs old docker images and a full
+# WordPress 6.8, PHP 8.1 and WooCommerce 10.6: the minimums in the plugin's header and readme.
+# Found on 4 December 2026: with WooCommerce 10.5 and older, the shop's cart forgets the product
+# between two Store API requests, so no order can be placed in this test (it fails the same way on
+# the newest WordPress); 10.6 works, and 10.6 does not install on WordPress 6.7. We stay on current
+# versions on purpose. It is not part of pull request checks because it needs old docker images and a full
 # build, and a shop on an old version is no reason to hold a pull request.
 name: woo-oldest
 
@@ -14,10 +17,10 @@ on:
     inputs:
       wp_image:
         description: "WordPress docker image (default: the oldest supported)"
-        default: "wordpress:6.2-php7.4"
+        default: "wordpress:6.8-php8.1-apache"
       wc_version:
         description: "WooCommerce version, or latest (default: the oldest supported)"
-        default: "8.0.0"
+        default: "10.6.0"
 
 permissions:
   contents: read
@@ -35,8 +38,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary
         run: cargo build --release
-      - name: WooCommerce end-to-end test on WordPress 6.2 / PHP 7.4 / WooCommerce 8.0.0
+      - name: WooCommerce end-to-end test on WordPress 6.8 / PHP 8.1 / WooCommerce 10.6.0
         env:
-          EBP_WOO_WP_IMAGE: ${{ inputs.wp_image || 'wordpress:6.2-php7.4' }}
-          EBP_WOO_WC_VERSION: ${{ inputs.wc_version || '8.0.0' }}
+          EBP_WOO_WP_IMAGE: ${{ inputs.wp_image || 'wordpress:6.8-php8.1-apache' }}
+          EBP_WOO_WC_VERSION: ${{ inputs.wc_version || '10.6.0' }}
         run: python3 tests/woo/run_woo.py target/release/ebp
