@@ -1267,6 +1267,9 @@ def main():
             if "faketopic" in topic_text() or "faketopic" in p.inner_text("#phone-set"): pr.append("the topic name must be hidden until Show is pressed")
             want(pr, "the Show button is offered", p.inner_text("#phone-topic-show"), "Show topic name")
             want(pr, "the steps say how to see the name", p.inner_text("#phone-set"), "press \"Show topic name\"")
+            if "ebp-faketopic123" in p.content(): pr.append("while hidden, the topic name is nowhere in the page, not even in a link's address")
+            if p.get_attribute("#phone-open-ntfy", "href") is not None: pr.append("the open in ntfy link has no address until it is pressed")
+            if p.get_attribute("#phone-open-ntfy", "tabindex") != "0": pr.append("the open in ntfy link can still be reached with the keyboard")
             p.click("#phone-topic-show"); p.wait_for_timeout(150)
             want(pr, "Show reveals the topic name", p.inner_text("#phone-topic"), "ebp-faketopic123")
             want(pr, "the button now offers to hide it", p.inner_text("#phone-topic-show"), "Hide topic name")
@@ -1502,7 +1505,17 @@ def main():
             if p.is_visible("#v-alerts") or p.locator("#phone-set").count():
                 try: p.wait_for_selector("#phone-main, #phone-set button", state="attached", timeout=10000)
                 except Exception: pass
-            p.evaluate("document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})")
+            try: p.wait_for_load_state("networkidle", timeout=5000)
+            except Exception: pass
+            # A late answer can draw the rows again, closed. Open them, then check a few times that
+            # they stayed open before the case clicks inside them.
+            js = "document.querySelectorAll('#v-set details.fold, #v-alerts details.fold, #keylock-box').forEach(function(d){d.open=true})"
+            closed = "[...document.querySelectorAll('#v-set details.fold, #v-alerts details.fold')].some(function(d){return d.offsetParent !== null && !d.open})"
+            p.evaluate(js)
+            for _ in range(6):
+                p.wait_for_timeout(300)
+                if not p.evaluate(closed): break
+                p.evaluate(js)
 
         def c_resume_off(p, pr, calls):
             p.wait_for_timeout(500)

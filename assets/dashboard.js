@@ -642,7 +642,16 @@ function renderPhone(box, a, onHome) {
   }
   var link = "ntfy://" + host + "/" + a.topic;
   var q = el("p", "On the same phone as the ntfy app, you can instead tap: ", "muted");
-  var ln = el("a", "open in ntfy"); ln.href = link; q.appendChild(ln);
+  // No href: an address holding the topic would show in a computer browser's status bar on hover.
+  // The address is only made when the link is pressed.
+  var ln = el("a", "open in ntfy"); ln.id = "phone-open-ntfy";
+  ln.setAttribute("role", "link"); ln.tabIndex = 0; ln.style.cursor = "pointer";
+  function openNtfy(ev) {
+    if (ev.type === "keydown" && ev.key !== "Enter") return;
+    ev.preventDefault(); window.location.href = link;
+  }
+  ln.addEventListener("click", openNtfy); ln.addEventListener("keydown", openNtfy);
+  q.appendChild(ln);
   m.appendChild(q);
   var msg = el("p", "", "msg hidden"); msg.id = "phone-msg";
   var row2 = el("div", "", "btns");
