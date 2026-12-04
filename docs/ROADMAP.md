@@ -21,7 +21,7 @@ Rules that shape every stage:
 | **Live: WooCommerce** | Lightning and Ark checkout, automatic payout to your own wallet, backups, one-tap updates, emergency withdrawal, releases you can rebuild and check. Still experimental: start small. |
 | **In testing: invoices** | Get paid without a web shop: make an invoice, send it as text or a picture, paid by Lightning or Ark within 24 hours. Off until you turn it on in Settings. Plan: [docs/dev/INVOICES.md](dev/INVOICES.md). |
 | **In testing: 0.3.4** | Release candidates (latest 0.3.4-rc5, 3 December 2026): use your own address (for example `pay.myshop.com`) behind a Settings switch, a payout-address wait of at least 24 hours on real-money servers, bookkeeping files with every payment, phone alerts that arrive in seconds with the topic name hidden, and a reminder to turn on two-step sign-in. |
-| **Next: v0.4** | Steady shops and invoices (below): 30 days of real use on the owner's shop, and the short real-money invoice list in [INVOICE_DRILL_COVERAGE.md](dev/INVOICE_DRILL_COVERAGE.md). |
+| **Next: v0.4** | Steady shops and invoices (below): 30 days of real use on the owner's shop with no lost funds, 1,000,000 sats received in total across payments and invoices, and the short real-money invoice list in [INVOICE_DRILL_COVERAGE.md](dev/INVOICE_DRILL_COVERAGE.md). |
 
 ## The way to 1.0
 
@@ -36,7 +36,7 @@ Rules that shape every stage:
    - The plugin tested on current WordPress and WooCommerce, in both the block checkout and the classic checkout, with a real WordPress in the automatic checks (both checkouts are in CI since 0.3.4-rc4). The oldest versions the plugin supports (WordPress 6.8, PHP 8.1, WooCommerce 10.6) are tested weekly.
    - Orders always end up right: paid, expired, cancelled, paid late, notice lost and resent. A load test with hundreds of simulated payments (300 at once, in CI since 0.3.4-rc4).
 
-*Gate:* 30 days of real use on the owner's own shop with no money-affecting bug, and every invoice and order path above tried.
+*Gate:* 30 days of real use on the owner's own shop with **no lost funds** (time already run counts; a display or report glitch is fixed but does not restart the count), **1,000,000 sats received in total across shop payments and invoices** on that real-money server, and every invoice and order path above tried.
 
 ### v0.5: Checkable by others
 
