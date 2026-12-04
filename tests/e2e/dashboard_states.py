@@ -395,6 +395,27 @@ def main():
             bal = p.inner_text("#balance")
             want(pr, "balance note", bal, "being renewed by the Ark server. It is yours")
         ok &= run_case(pw, "transfers: a round the wallet started itself is shown too", wallet_round_handler, c_wallet_round)
+        def received_handler_for(counters):
+            def h(path, req, calls):
+                if path == "/api/v1/admin/status":
+                    w = {"offchain_sats": 39831, "in_transit_sats": 0}
+                    return 200, {"checks": [], "counters": counters, "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True}
+                if path == "/api/v1/admin/settlements":
+                    return 200, []
+                return signed_in(path, req, calls)
+            return h
+        def c_received(p, pr, calls):
+            p.wait_for_timeout(400)
+            if not p.is_visible("#bal-received"): pr.append("the total received shows under the balance"); return
+            t = p.inner_text("#bal-received")
+            want(pr, "the server's total, with dollars", t, "Received so far: 1,234,567 sats ($")
+            want(pr, "how many payments", t, "in 64 payments, orders and invoices together")
+        def c_no_received(p, pr, calls):
+            p.wait_for_timeout(400)
+            if p.locator("#bal-received").count(): pr.append("no total line before the first payment, or from an older server")
+        ok &= run_case(pw, "Home: the balance card says how much the server has received", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64}), c_received)
+        ok &= run_case(pw, "Home: no received line before the first payment", received_handler_for({"renewals_waiting": 0, "received_sats_total": 0, "payments_counted": 0}), c_no_received)
+        ok &= run_case(pw, "Home: no received line from an older server that does not send it", received_handler_for({"renewals_waiting": 0}), c_no_received)
         ok &= run_case(pw, "transfers: no waiting line without a renewal", wait_handler_for(True, 0, None), c_nowait)
         ok &= run_case(pw, "transfers: no waiting line without a payout address", wait_handler_for(False, 1, None), c_nowait)
 

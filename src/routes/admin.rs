@@ -278,6 +278,10 @@ pub async fn status(
                 // Renewals still waiting for an Ark round: Home then says when it starts.
                 "renewals_waiting":
                     count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,
+                // Everything counted to an order or invoice since this server started (money that
+                // could not be counted is in unmatched_payments and not here). Home shows it.
+                "received_sats_total": count("SELECT COALESCE(SUM(amount_sats), 0) FROM payments")?,
+                "payments_counted": count("SELECT COUNT(*) FROM payments")?,
             });
             // `sent_later`: the same rule as the transfers list (see `settlements`).
             let mut stmt = conn.prepare(

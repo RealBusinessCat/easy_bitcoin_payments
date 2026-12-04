@@ -6256,3 +6256,74 @@ async fn the_invoices_tab_makes_no_invoice_while_payments_are_paused() {
         .unwrap();
     assert_eq!(again.status(), 201, "works again after resuming");
 }
+
+/// Home shows how much this server has received: every payment counted to an order or
+/// invoice, added up by the server. Money that could not be counted is not in it.
+#[tokio::test]
+async fn home_gets_the_total_received_from_counted_payments_only() {
+    let client = reqwest::Client::new();
+    let (base, state, store_id, _key) = serve_with(Config {
+        admin_token: Some("adm1n".to_string()),
+        ..Config::default()
+    })
+    .await;
+    let status = || async {
+        client
+            .get(format!("{base}/api/v1/admin/status"))
+            .header("host", "localhost")
+            .bearer_auth("adm1n")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let st = status().await;
+    assert_eq!(st["counters"]["received_sats_total"], 0);
+    assert_eq!(st["counters"]["payments_counted"], 0);
+
+    state
+        .db
+        .call(move |conn| {
+            invoice::insert(
+                conn,
+                &invoice::NewInvoice {
+                    id: "inv_total".to_string(),
+                    store_id,
+                    order_id: Some("wc-total".to_string()),
+                    amount_sats: 30_000,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: "ark1qtotal".to_string(),
+                    expires_at: now_unix() + 600,
+                    confs_required: 1,
+                    metadata_json: "{}".to_string(),
+                },
+            )?;
+            for (id, sats) in [("p1", 10_000_i64), ("p2", 20_000)] {
+                conn.execute(
+                    "INSERT INTO payments (id, invoice_id, rail, amount_sats, vtxo_id, detected_at)
+                     VALUES (?1, 'inv_total', 'ark', ?2, ?1, 1)",
+                    rusqlite::params![id, sats],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO unmatched_payments (id, address, rail, amount_sats, reason, detected_at, created_at)
+                 VALUES ('u1', 'ark1qnowhere', 'ark', 5000, 'unknown_address', 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let st = status().await;
+    assert_eq!(
+        st["counters"]["received_sats_total"], 30_000,
+        "the uncounted 5,000 is not in it"
+    );
+    assert_eq!(st["counters"]["payments_counted"], 2);
+}

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Home says how much your server has received.** Under the balance: "Received so far: 1,234,567 sats ($…) in 64 payments, orders and invoices together." The server adds up every payment counted to an order or invoice (money that could not be counted is listed under Alerts, not here). The same two numbers are in the Get help report. Nothing shows before the first payment.
 - Docs only: the roadmap's v0.4 gate is now 30 days with no lost funds (time already run counts), 1,000,000 sats received in total across shop payments and invoices, and every invoice and order path tried.
 - **The WooCommerce plugin now states the versions it is tested on: WordPress 6.8, PHP 8.1 and WooCommerce 10.6 or newer** (it said WordPress 6.2, PHP 7.4 and WooCommerce 8.0, which no test covered). A weekly test now runs the whole checkout on those oldest versions. On an older shop, WordPress will not install the new plugin and says which version it needs; the plugin already installed keeps working. Update WordPress and WooCommerce first, then the plugin.
 - Tests and docs only: the invoice drill now has a coverage map (`docs/dev/INVOICE_DRILL_COVERAGE.md`) saying which rows the automatic checks already prove, and new tests for the rows that had none (an invoice paid twice on time, money after cancelling, a payment after the Invoices tab is turned off, no new invoice while payments are paused, when a fresh Lightning invoice is offered, and the "Paid after cancelling" and "Paid again" labels). The roadmap's "Where we are" table names 0.3.4-rc5 and v0.4.

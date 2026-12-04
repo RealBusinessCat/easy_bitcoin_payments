@@ -911,6 +911,12 @@ function loadHome() {
       if (transit > 0) bal.appendChild(el("div", fmtSats(transit) + " of this is still arriving or being renewed. It is yours; it just cannot be moved for a few minutes.", "muted"));
       if (IN_ROUND.sats > transit) bal.appendChild(el("div", fmtSats(IN_ROUND.sats) + " of this is being renewed by the Ark server. It is yours; it cannot be moved until the renewal is done.", "muted"));
       bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
+      // The server's own total of counted payments (orders and invoices); shown, never worked out here.
+      var rc = s.counters || {}, rn = Number(rc.payments_counted || 0);
+      if (rc.received_sats_total !== undefined && rn > 0) {
+        var rl = el("div", "Received so far: " + fmtSats(Number(rc.received_sats_total)) + " in " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments") + ", orders and invoices together.", "muted");
+        rl.id = "bal-received"; bal.appendChild(rl);
+      }
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
     var c = s.counters || {}, a = $("attention"); clear(a);
