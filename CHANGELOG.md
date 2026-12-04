@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tests and docs only: the invoice drill now has a coverage map (`docs/dev/INVOICE_DRILL_COVERAGE.md`) saying which rows the automatic checks already prove, and new tests for the rows that had none (an invoice paid twice on time, money after cancelling, a payment after the Invoices tab is turned off, no new invoice while payments are paused, when a fresh Lightning invoice is offered, and the "Paid after cancelling" and "Paid again" labels). The roadmap's "Where we are" table names 0.3.4-rc5 and v0.4.
+
 ## 0.3.4-rc5 — a green check for paid invoices, phone alerts in seconds, a hidden topic name, and a two-step reminder (3 December 2026)
 
 **No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too (it carries the new version number; nothing else in it changed): the zip is attached to the release.

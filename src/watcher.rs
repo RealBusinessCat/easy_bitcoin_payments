@@ -2141,6 +2141,108 @@ mod tests {
         );
     }
 
+    async fn make_manual(db: &Db) {
+        db.call(|c| {
+            c.execute(
+                "UPDATE invoices SET source = 'manual' WHERE id = 'inv_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn written_down(db: &Db) -> Vec<(Option<String>, i64)> {
+        db.call(|c| {
+            let mut st =
+                c.prepare("SELECT invoice_id, amount_sats FROM unmatched_payments ORDER BY id")?;
+            let rows: Vec<(Option<String>, i64)> = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Invoice drill 5.1: an invoice from the Invoices tab paid twice before its
+    /// deadline. The first payment pays it; the second is written down against the
+    /// same invoice (shown there as "Paid again" and under Alerts), never added to it.
+    #[tokio::test]
+    async fn an_invoice_paid_twice_on_time_counts_the_first_and_writes_down_the_second() {
+        let (db, store_id) = setup(vec![]).await;
+        make_manual(&db).await;
+        let watcher = late_watcher(
+            &db,
+            vec![ark_payment("v_first", 1000), ark_payment("v_second", 1000)],
+        );
+        assert_eq!(watcher.tick().await.unwrap(), 1, "only the first counts");
+        for _ in 0..2 {
+            assert_eq!(watcher.tick().await.unwrap(), 0, "and never later");
+        }
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Paid);
+        assert_eq!(inv.paid_sats, 1000, "never credited twice");
+        assert_eq!(
+            written_down(&db).await,
+            vec![(Some("inv_1".to_string()), 1000)],
+            "the second payment is written down once, against this invoice"
+        );
+    }
+
+    /// Invoice drill 4.2: money sent to a cancelled invoice from the Invoices tab.
+    /// It stays cancelled and unpaid, and the payment is written down against that
+    /// invoice, so it shows there ("Paid after cancelling") and under Alerts.
+    #[tokio::test]
+    async fn a_payment_to_a_cancelled_invoice_is_written_down_against_it_and_not_counted() {
+        let (db, store_id) = setup(vec![]).await;
+        make_manual(&db).await;
+        let sid = store_id.clone();
+        db.call(move |c| invoice::cancel(c, &sid, "inv_1"))
+            .await
+            .unwrap();
+        let watcher = late_watcher(&db, vec![ark_payment("v_after_cancel", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 0, "nothing counted");
+        watcher.tick().await.unwrap();
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Cancelled);
+        assert_eq!(inv.paid_sats, 0);
+        assert_eq!(
+            written_down(&db).await,
+            vec![(Some("inv_1".to_string()), 1000)]
+        );
+    }
+
+    /// Invoice drill 7.4: turning the Invoices tab off hides it, but an invoice that
+    /// is already out still takes its payment.
+    #[tokio::test]
+    async fn an_invoice_still_counts_its_payment_after_the_invoices_tab_is_turned_off() {
+        let (db, store_id) = setup(vec![]).await;
+        make_manual(&db).await;
+        db.call(|c| crate::manual_invoice::set_enabled(c, false))
+            .await
+            .unwrap();
+        let watcher = late_watcher(&db, vec![ark_payment("v_tab_off", 1000)]);
+        assert_eq!(watcher.tick().await.unwrap(), 1, "counted");
+        let inv = db
+            .call(move |c| invoice::get(c, &store_id, "inv_1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.status, InvoiceStatus::Paid);
+        assert_eq!(inv.paid_sats, 1000);
+        assert!(written_down(&db).await.is_empty());
+    }
+
     #[tokio::test]
     async fn full_payment_after_expiry_completes_the_order() {
         let (db, store_id) = setup(vec![]).await;

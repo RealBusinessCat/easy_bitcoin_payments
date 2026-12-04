@@ -6194,3 +6194,65 @@ async fn use_your_own_address_is_off_until_turned_on_and_checks_before_changing_
         .unwrap();
     assert_eq!(a["shop_host"], "pay.myshop.com");
 }
+
+/// Invoice drill 7.3: while new payments are paused, the Invoices tab makes no invoice
+/// and says why; an invoice made before still loads; after resuming it works again.
+#[tokio::test]
+async fn the_invoices_tab_makes_no_invoice_while_payments_are_paused() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let on = post(
+        "/api/v1/admin/invoices/enabled",
+        serde_json::json!({"enabled": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(on.status(), 200);
+    let made = post("/api/v1/admin/invoices", serde_json::json!({"sats": 3_000}))
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let made: serde_json::Value = made.json().await.unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+
+    let paused = post("/admin/pause", serde_json::json!({"paused": true}))
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), 200);
+    let refused = post("/api/v1/admin/invoices", serde_json::json!({"sats": 3_000}))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    let body: serde_json::Value = refused.json().await.unwrap();
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("New payments are paused"));
+    let still = client
+        .get(format!("{base}/api/v1/admin/invoices/{id}"))
+        .header("host", "localhost")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still.status(), 200, "an invoice made before still loads");
+
+    let resumed = post("/admin/pause", serde_json::json!({"paused": false}))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), 200);
+    let again = post("/api/v1/admin/invoices", serde_json::json!({"sats": 3_000}))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 201, "works again after resuming");
+}

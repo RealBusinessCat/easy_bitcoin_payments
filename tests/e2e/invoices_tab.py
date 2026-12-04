@@ -276,6 +276,41 @@ def main():
                 p.locator("#inv-out").screenshot(path=os.path.join(SHOTS, "invoice-late-story.png"))
         ok &= run(pw, "money after the invoice closed shows on it: Expired and Paid late, and its story", s_late)
 
+        def s_cancelled_and_twice(p, pr, st, posts):
+            # Invoice drill 4.2 and 5.1: money after cancelling, and a second payment, are shown
+            # on the invoice with their own words and are never counted.
+            st["enabled"] = True
+            gone = inv(9, status="cancelled")
+            gone["payments"] = [{"rail": "ark", "amount_sats": 25000, "detected_at": iso(-60), "counted": False,
+                                 "reason": "invoice_closed", "handled": False}]
+            gone["late_sats"], gone["late_at"] = 25000, iso(-60)
+            twice = inv(10, status="paid")
+            twice["payments"] = [
+                {"rail": "ark", "amount_sats": 25000, "detected_at": iso(-120), "counted": True, "reason": None, "handled": False},
+                {"rail": "ark", "amount_sats": 25000, "detected_at": iso(-60), "counted": False, "reason": "invoice_closed", "handled": False},
+            ]
+            twice["late_sats"], twice["late_at"] = 25000, iso(-60)
+            st["list"] = [gone, twice]
+            p.reload(); p.wait_for_timeout(600)
+            open_tab(p)
+            rows = p.locator("#inv-list .inv-row")
+            first, second = rows.nth(0).inner_text(), rows.nth(1).inner_text()
+            if "Cancelled" not in first or "Paid after cancelling" not in first:
+                pr.append(f"a cancelled invoice that was paid shows Cancelled and Paid after cancelling: {first!r}")
+            if "25,000 sats arrived by Ark after it was cancelled" not in first:
+                pr.append(f"the row says what arrived after cancelling: {first!r}")
+            if "Paid again" not in second:
+                pr.append(f"a second payment shows Paid again: {second!r}")
+            if "after it was already paid" not in second:
+                pr.append(f"the row says the money came after it was already paid: {second!r}")
+            if "Paid late" in first + second:
+                pr.append("neither is called Paid late")
+            rows.nth(0).click(); p.wait_for_timeout(300)
+            if not p.is_visible("#inv-late") or "listed under Alerts" not in p.inner_text("#inv-late"):
+                pr.append("the opened cancelled invoice explains the money and points to Alerts")
+            if p.is_visible("#inv-text"): pr.append("a cancelled invoice offers nothing to send")
+        ok &= run(pw, "money after cancelling and a second payment show on the invoice with their own words", s_cancelled_and_twice)
+
         def s_live(p, pr, st, posts):
             st["enabled"] = True
             st["list"] = [inv(9)]

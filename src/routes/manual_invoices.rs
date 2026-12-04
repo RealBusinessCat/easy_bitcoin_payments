@@ -711,3 +711,86 @@ pub async fn export_csv(
     )
         .into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Invoice drill step 11: "Make a fresh Lightning invoice" is offered only while
+    /// the invoice is open and Lightning is on, once its Lightning invoice ran out at
+    /// least ten minutes ago (or it never got one).
+    #[tokio::test]
+    async fn a_fresh_lightning_invoice_is_offered_only_ten_minutes_after_the_old_one_ran_out() {
+        // Made up, valid checksum, zero signature: created 1,764,000,000 with no
+        // expiry field, so it runs out after BOLT11's default hour.
+        const BOLT11: &str = "lntbs1p5jfqgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqcdayrt";
+        const T: i64 = 1_764_000_000;
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let inv = db
+            .call(|c| {
+                let (s, _, _) = crate::store::create(c, "Shop", None)?;
+                invoice::insert(
+                    c,
+                    &NewInvoice {
+                        id: "m1".to_string(),
+                        store_id: s.id.clone(),
+                        order_id: None,
+                        amount_sats: 2000,
+                        fiat_currency: None,
+                        fiat_amount: None,
+                        rate: None,
+                        rate_source: None,
+                        rate_locked_at: None,
+                        ark_address: "ark1qm1".to_string(),
+                        expires_at: T + 86_400,
+                        confs_required: 1,
+                        metadata_json: "{}".to_string(),
+                    },
+                )?;
+                Ok(invoice::get(c, &s.id, "m1")?.unwrap())
+            })
+            .await
+            .unwrap();
+        let m = |bolt11: Option<&str>| ManualInvoice {
+            invoice: inv.clone(),
+            note: None,
+            invoice_number: None,
+            customer_name: None,
+            bolt11: bolt11.map(str::to_string),
+            payments: vec![],
+        };
+        let ran_out = T + 3_600;
+        let grace = manual_invoice::FRESH_LIGHTNING_GRACE_SECS;
+        assert_eq!(lightning_expiry(&m(Some(BOLT11))), Some(ran_out));
+        assert!(
+            !can_refresh(&m(Some(BOLT11)), ran_out - 1, true),
+            "not while it works"
+        );
+        assert!(
+            !can_refresh(&m(Some(BOLT11)), ran_out + grace - 1, true),
+            "not inside the ten minutes"
+        );
+        assert!(
+            can_refresh(&m(Some(BOLT11)), ran_out + grace, true),
+            "offered after ten minutes"
+        );
+        assert!(
+            !can_refresh(&m(Some(BOLT11)), ran_out + grace, false),
+            "never with Lightning turned off"
+        );
+        assert!(
+            !can_refresh(&m(Some(BOLT11)), T + 86_400, true),
+            "never once the invoice's 24 hours are over"
+        );
+        assert!(
+            can_refresh(&m(None), T + 60, true),
+            "no Lightning invoice yet: offer one"
+        );
+        let mut paid = m(Some(BOLT11));
+        paid.invoice.status = InvoiceStatus::Paid;
+        assert!(
+            !can_refresh(&paid, ran_out + grace, true),
+            "never on a paid invoice"
+        );
+    }
+}

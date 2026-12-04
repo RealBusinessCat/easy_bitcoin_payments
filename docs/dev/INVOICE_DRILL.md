@@ -5,6 +5,9 @@ November 2026). The 0.4 gate in the [roadmap](../ROADMAP.md) needs the rest: eve
 can end, each seen on real money, and the numbers matching your own wallet. This sheet is that
 list, in order. The design is in [INVOICES.md](INVOICES.md).
 
+**Most rows are already proved by the automatic checks on every change.** [INVOICE_DRILL_COVERAGE.md](INVOICE_DRILL_COVERAGE.md)
+says which, and ends with the short list that still needs real money and a phone.
+
 **Where:** the real-money server (`EBP_MODE=live`) for everything except step 11 (play money
 only). **How long:** about 75 minutes on day 1, then about 15 minutes on day 2 (plus a wait of a
 few hours for step 10b). **Cost:** about 25,000 sats at most (plus fees). You are paying yourself: it all ends
