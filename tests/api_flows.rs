@@ -6506,3 +6506,83 @@ async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictur
         .unwrap();
     assert!(v["accent"].is_null());
 }
+
+/// Home shows money next to sats in the owner's own currency: dollars until anything is
+/// known, then the shop's usual currency, then whatever the owner chooses (only currencies
+/// the server prices). Display only: nothing about orders changes.
+#[tokio::test]
+async fn home_shows_money_in_the_owners_own_currency() {
+    let (base, state, _store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let post = |body: serde_json::Value| {
+        client
+            .post(format!("{base}/admin/display-currency"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let status = || async {
+        client
+            .get(format!("{base}/api/v1/admin/status"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    let st = status().await;
+    assert_eq!(st["display_currency"]["code"], "USD");
+    assert_eq!(st["display_currency"]["source"], "default");
+    assert_eq!(
+        st["display_currency"]["choices"].as_array().unwrap().len(),
+        7
+    );
+    assert!(
+        st.get("usd_per_btc").is_some(),
+        "the dollar price stays in the answer"
+    );
+
+    // Not signed in: refused.
+    let anon = client
+        .post(format!("{base}/admin/display-currency"))
+        .header("host", "localhost")
+        .json(&serde_json::json!({"currency": "EUR"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
+    // Only a currency the server prices.
+    assert_eq!(
+        post(serde_json::json!({"currency": "BTC"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    let ok = post(serde_json::json!({"currency": "eur"})).await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let v: serde_json::Value = ok.json().await.unwrap();
+    assert_eq!(v["code"], "EUR");
+    assert_eq!(v["source"], "chosen");
+    let st = status().await;
+    assert_eq!(st["display_currency"]["code"], "EUR");
+
+    let back: serde_json::Value = post(serde_json::json!({"currency": null}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(back["code"], "USD", "back to the automatic choice");
+    assert_eq!(back["source"], "default");
+}

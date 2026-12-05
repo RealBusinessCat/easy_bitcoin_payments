@@ -454,6 +454,73 @@ def main():
             p.click("#brand-logo-remove"); p.wait_for_timeout(400)
             if p.locator("#brand-logo-preview").count(): pr.append("Remove takes the logo away")
         ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, and refuses other files", bh, c_brand_settings)
+        # Home in the owner's own currency (display only), chosen in Settings.
+        CHOICES = ["USD", "EUR", "GBP", "CHF", "CAD", "AUD", "JPY"]
+        PRICES = {"USD": 67000, "EUR": 61000, "GBP": 52000, "JPY": 10000000}
+        def currency_handler(start_source="shop", start_code="EUR"):
+            st = {"code": start_code, "source": start_source, "sent": []}
+            def view():
+                return {"code": st["code"], "source": st["source"], "per_btc": PRICES.get(st["code"]), "choices": CHOICES}
+            def h(path, req, calls):
+                if path == "/api/v1/admin/status":
+                    w = {"offchain_sats": 100000, "in_transit_sats": 0}
+                    return 200, {"checks": [], "counters": {"renewals_waiting": 0, "received_sats_total": 250000, "payments_counted": 3},
+                                 "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True, "display_currency": view()}
+                if path == "/api/v1/admin/settlements":
+                    return 200, []
+                if path == "/admin/display-currency":
+                    c = json.loads(req.post_data or "{}").get("currency"); st["sent"].append(c)
+                    if c: st["code"], st["source"] = c.upper(), "chosen"
+                    else: st["code"], st["source"] = start_code, start_source
+                    return 200, view()
+                return signed_in(path, req, calls)
+            h.st = st
+            return h
+        ch = currency_handler()
+        def c_currency(p, pr, calls):
+            p.wait_for_timeout(500)
+            bal = p.inner_text("#balance") if p.locator("#balance").count() else p.inner_text("body")
+            want(pr, "the balance in the shop's currency", bal, "\u20ac61.00")
+            if "$67.00" in bal: pr.append("no dollars once the shop's currency is known")
+            want(pr, "received so far in euros", p.inner_text("#bal-received"), "250,000 sats (\u20ac152.50)")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
+            want(pr, "the Settings row says what is shown", p.inner_text("#fold-currency summary"), "Showing Euro (EUR) next to sats")
+            p.evaluate("document.getElementById('fold-currency').open = true"); p.wait_for_timeout(200)
+            if not p.is_visible("#cur-select"): pr.append("a menu to choose the currency"); return
+            opts = p.eval_on_selector_all("#cur-select option", "os => os.map(o => o.value)")
+            if opts != [""] + CHOICES: pr.append(f"automatic plus the seven currencies: {opts}")
+            want(pr, "automatic says why", p.inner_text("#cur-select option[value='']"), "the currency your shop's orders are priced in")
+            want(pr, "honest that it is display only", p.inner_text("#cur-card"), "what customers pay, how your orders are priced and your bookkeeping files stay the same")
+            p.select_option("#cur-select", "JPY"); p.wait_for_timeout(600)
+            if ch.st["sent"][-1:] != ["JPY"]: pr.append(f"the choice is sent: {ch.st['sent']}")
+            want(pr, "it says it saved", p.inner_text("#cur-card"), "Saved. Amounts now show in Japanese yen (JPY).")
+            p.click('#tabs button[data-v="home"]'); p.wait_for_timeout(500)
+            want(pr, "yen without decimals", p.inner_text("#bal-received"), "250,000 sats (\u00a525,000)")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(300)
+            p.evaluate("document.getElementById('fold-currency').open = true")
+            p.select_option("#cur-select", ""); p.wait_for_timeout(600)
+            if ch.st["sent"][-1:] != [None]: pr.append(f"automatic is sent as null: {ch.st['sent']}")
+        ok &= run_case(pw, "Home in your own currency: the shop's currency by default, changed in Settings", ch, c_currency)
+        def c_no_price(p, pr, calls):
+            p.wait_for_timeout(500)
+            t = p.inner_text("#bal-received")
+            want(pr, "sats", t, "250,000 sats")
+            if "$" in t or "CHF" in t: pr.append("no price for that currency: sats only, never dollars instead")
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(400)
+            p.evaluate("document.getElementById('fold-currency').open = true"); p.wait_for_timeout(200)
+            want(pr, "says why", p.inner_text("#cur-card"), "no recent bitcoin price for CHF")
+        ok &= run_case(pw, "Home in your own currency: no price for it means sats only, and Settings says why", currency_handler("chosen", "CHF"), c_no_price)
+        def old_server(path, req, calls):
+            if path == "/api/v1/admin/status":
+                w = {"offchain_sats": 100000, "in_transit_sats": 0}
+                return 200, {"checks": [], "counters": {"renewals_waiting": 0, "received_sats_total": 250000, "payments_counted": 3}, "wallet": w, "mode": "live", "usd_per_btc": 67000, "payout_set": True}
+            if path == "/api/v1/admin/settlements":
+                return 200, []
+            return signed_in(path, req, calls)
+        def c_old_server(p, pr, calls):
+            p.wait_for_timeout(500)
+            want(pr, "dollars, as before", p.inner_text("#bal-received"), "250,000 sats ($167.50)")
+        ok &= run_case(pw, "Home in your own currency: an older server's answer still shows dollars", old_server, c_old_server)
         def c_milestone(p, pr, calls):
             p.wait_for_timeout(500)
             if p.is_visible("#milestone"): pr.append("the first look celebrates nothing from the past")
@@ -1487,7 +1554,7 @@ def main():
         def c_settings_folded(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
             folds = p.query_selector_all("#v-set details.fold:not(#ex-box details.fold)")
-            if len(folds) != 13: pr.append(f"expected 13 folded sections, saw {len(folds)}")
+            if len(folds) != 14: pr.append(f"expected 14 folded sections, saw {len(folds)}")
             for d in folds:
                 name = d.get_attribute("id") or "?"
                 if d.evaluate("e => e.open"): pr.append("every section must start folded: " + name)

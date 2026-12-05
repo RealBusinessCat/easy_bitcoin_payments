@@ -396,8 +396,19 @@ pub async fn status(
 
     // Plain-language checklist for the Home tab (pure rules in health_checks).
     let usd_per_btc = state.usd_per_btc();
+    // The money Home shows next to sats (display only; see display_currency).
+    let rates = state.rates.clone();
+    let display = state
+        .db
+        .call(move |c| crate::display_currency::view(c, &rates))
+        .await
+        .unwrap_or_else(|_| json!({"code": "USD", "source": "default", "per_btc": usd_per_btc, "choices": crate::rates::CURRENCIES}));
+    let display_fiat = display["code"]
+        .as_str()
+        .and_then(|c| crate::rates::CURRENCIES.iter().copied().find(|x| *x == c))
+        .zip(display["per_btc"].as_f64());
     let mut facts = crate::health_checks::Facts {
-        usd_per_btc,
+        fiat: display_fiat,
         price_age_secs: state.rates.newest_age_secs(),
         https: state.config.public_base_url.starts_with("https://"),
         local_only: {
@@ -568,6 +579,9 @@ pub async fn status(
         "wallet": wallet,
         // Dollars per bitcoin, for showing "(about $0.40)" next to sats; null when no price is known.
         "usd_per_btc": usd_per_btc,
+        // The money Home shows next to sats: {code, source ("chosen", "shop" or "default"),
+        // per_btc (null when no recent price: then only sats), choices}. Display only.
+        "display_currency": display,
         // Whether an automatic transfer has somewhere to go (Home explains a wait only then).
         "payout_set": payout_set,
         // Seconds since the price was last refreshed; null = never yet.

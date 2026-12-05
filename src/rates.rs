@@ -572,6 +572,46 @@ pub fn fiat_to_sats(fiat_amount: f64, fiat_per_btc: f64) -> Result<i64, AppError
     Ok(sats.round() as i64)
 }
 
+/// "1,000 sats (€0.38)" in the given currency when its price is known, else
+/// "1,000 sats". Same rounding as the dollar version; yen has no decimals.
+pub fn sats_with_fiat(sats: i64, fiat: Option<(&str, f64)>) -> String {
+    let Some((code, rate)) = fiat.filter(|(_, r)| r.is_finite() && *r > 0.0) else {
+        return sats_with_usd(sats, None);
+    };
+    if code == "USD" {
+        return sats_with_usd(sats, Some(rate));
+    }
+    let plain = sats_with_usd(sats, None);
+    let (symbol, decimals) = match code {
+        "EUR" => ("\u{20ac}", 2),
+        "GBP" => ("\u{a3}", 2),
+        "JPY" => ("\u{a5}", 0),
+        "CAD" => ("CA$", 2),
+        "AUD" => ("A$", 2),
+        "CHF" => ("CHF\u{a0}", 2),
+        _ => return plain,
+    };
+    let value = sats.abs() as f64 / 1e8 * rate;
+    let unit = 10f64.powi(decimals);
+    let amount = if value > 0.0 && value < 1.0 / unit {
+        format!("<{symbol}{}", if decimals == 0 { "1" } else { "0.01" })
+    } else {
+        let minor = (value * unit).round() as i64;
+        let mut whole = (minor / unit as i64).to_string();
+        let mut j = whole.len();
+        while j > 3 {
+            j -= 3;
+            whole.insert(j, ',');
+        }
+        if decimals == 0 {
+            format!("{symbol}{whole}")
+        } else {
+            format!("{symbol}{whole}.{:02}", minor % unit as i64)
+        }
+    };
+    format!("{plain} ({amount})")
+}
+
 /// "1,000 sats ($0.40)" when a dollar price is known, else "1,000 sats".
 pub fn sats_with_usd(sats: i64, usd_per_btc: Option<f64>) -> String {
     let mut digits = sats.abs().to_string();
@@ -788,6 +828,8 @@ mod tests {
             "250,000,000 sats ($220,000.00)"
         );
         assert_eq!(sats_with_usd(1_000, Some(f64::NAN)), "1,000 sats");
+        assert_eq!(sats_with_fiat(1_000, Some(("EUR", f64::NAN))), "1,000 sats");
+        assert_eq!(sats_with_fiat(1_000, None), "1,000 sats");
     }
 
     #[test]
@@ -990,6 +1032,36 @@ mod tests {
     fn zero_sats_show_zero_dollars() {
         assert_eq!(sats_with_usd(0, Some(60_000.0)), "0 sats ($0.00)");
         assert_eq!(sats_with_usd(1, Some(60_000.0)), "1 sats (<$0.01)");
+        // Home in the owner's own currency: the same wording, their symbol, yen without decimals.
+        assert_eq!(
+            sats_with_fiat(100_000, Some(("USD", 60_000.0))),
+            "100,000 sats ($60.00)"
+        );
+        assert_eq!(
+            sats_with_fiat(100_000, Some(("EUR", 55_000.0))),
+            "100,000 sats (\u{20ac}55.00)"
+        );
+        assert_eq!(
+            sats_with_fiat(250_000_000, Some(("GBP", 50_000.0))),
+            "250,000,000 sats (\u{a3}125,000.00)"
+        );
+        assert_eq!(
+            sats_with_fiat(100_000, Some(("JPY", 9_000_000.0))),
+            "100,000 sats (\u{a5}9,000)"
+        );
+        assert_eq!(
+            sats_with_fiat(1, Some(("JPY", 9_000_000.0))),
+            "1 sats (<\u{a5}1)"
+        );
+        assert_eq!(
+            sats_with_fiat(1, Some(("CHF", 60_000.0))),
+            "1 sats (<CHF\u{a0}0.01)"
+        );
+        assert_eq!(
+            sats_with_fiat(-100_000, Some(("CAD", 80_000.0))),
+            "-100,000 sats (CA$80.00)"
+        );
+        assert_eq!(sats_with_fiat(100_000, Some(("XYZ", 1.0))), "100,000 sats");
     }
 
     #[test]

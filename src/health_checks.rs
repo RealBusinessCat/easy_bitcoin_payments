@@ -44,8 +44,9 @@ pub struct Check {
 /// Facts the checklist is built from. `None` means "could not find out".
 #[derive(Debug, Default, Clone)]
 pub struct Facts {
-    /// Dollars per bitcoin, to write "($0.40)" next to sats; unknown or off = None.
-    pub usd_per_btc: Option<f64>,
+    /// The owner's display currency and its price per bitcoin, to write
+    /// "(€0.38)" next to sats; unknown or off = None.
+    pub fiat: Option<(&'static str, f64)>,
     /// Seconds since the Bitcoin price was last refreshed; `None` = never yet.
     pub price_age_secs: Option<i64>,
     /// The public address starts with https://.
@@ -381,7 +382,7 @@ pub fn build(f: &Facts) -> Vec<Check> {
             "Some coins are due for renewal",
             &format!(
                 "{} are close to expiring. The server renews them automatically; if this stays here for more than an hour, check that the wallet is connected.",
-                crate::rates::sats_with_usd(n, f.usd_per_btc)
+                crate::rates::sats_with_fiat(n, f.fiat)
             ),
         ),
         Some(_) => push(
@@ -924,9 +925,15 @@ mod tests {
             !find(&c, "expiry").detail.contains('$'),
             "no price known, no dollars"
         );
-        f.usd_per_btc = Some(40_000.0);
+        f.fiat = Some(("USD", 40_000.0));
         let c = build(&f);
         assert!(find(&c, "expiry").detail.contains("777 sats ($0.31)"));
+        f.fiat = Some(("EUR", 40_000.0));
+        assert!(find(&build(&f), "expiry")
+            .detail
+            .contains("777 sats (\u{20ac}0.31)"));
+        f.fiat = Some(("USD", 40_000.0));
+        let c = build(&f);
         assert!(find(&c, "late").title.starts_with('2'));
         assert!(["expiry", "late"]
             .iter()

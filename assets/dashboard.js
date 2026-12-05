@@ -617,16 +617,65 @@ function pollApply() {
 }
 
 // ---- Weekly check against your own wallet ----
-// Dollars per bitcoin, from the server (null = unknown or turned off: then only sats are shown).
+// Dollars per bitcoin, from the server (null = unknown or turned off). Used where an amount is
+// judged in dollars (the "is this a large invoice?" question), not for showing money.
 var USD = null;
+// The owner's own currency for showing money next to sats: {code, rate} from the server, or null
+// when its price is unknown (then only sats are shown). Display only; chosen in Settings.
+var FIAT = null;
+// The server's whole answer about it ({code, source, per_btc, choices}), for Settings.
+var DISPLAY = null;
+var CUR_NAMES = { USD: "US dollar", EUR: "Euro", GBP: "British pound", CHF: "Swiss franc", CAD: "Canadian dollar", AUD: "Australian dollar", JPY: "Japanese yen" };
+// Settings, "Your currency": which money Home shows next to sats. Display only: what customers
+// pay, how orders are priced and the bookkeeping files do not change.
+var CUR_SAVED = null;
+function renderCurrency(msg) {
+  var box = $("cur-card"); if (!box) return;
+  // Home redraws this after a save: keep the "Saved" line for a few seconds.
+  if (msg) CUR_SAVED = { text: msg, until: Date.now() + 8000 };
+  else if (CUR_SAVED && Date.now() < CUR_SAVED.until) msg = CUR_SAVED.text;
+  clear(box);
+  var d = DISPLAY;
+  if (!d || !d.choices) { box.appendChild(el("p", "This server is too old to choose a currency. Update it from Home first.", "muted")); return; }
+  var name = function (c) { return (CUR_NAMES[c] || c) + " (" + c + ")"; };
+  if ($("cur-sub")) $("cur-sub").textContent = "Showing " + name(d.code) + " next to sats.";
+  var auto = d.source === "shop" ? "Automatic: " + name(d.code) + ", the currency your shop's orders are priced in"
+    : d.source === "default" ? "Automatic: US dollar until your shop has orders in a currency" : "Automatic (your shop's currency)";
+  box.appendChild(el("p", "Pick the money shown next to sats on Home, in invoices and in messages here. It only changes what you see: what customers pay, how your orders are priced and your bookkeeping files stay the same."));
+  var lab = el("label", "Show amounts in"); lab.htmlFor = "cur-select";
+  var sel = document.createElement("select"); sel.id = "cur-select";
+  var o = document.createElement("option"); o.value = ""; o.textContent = auto; sel.appendChild(o);
+  d.choices.forEach(function (c) { var x = document.createElement("option"); x.value = c; x.textContent = name(c); sel.appendChild(x); });
+  sel.value = d.source === "chosen" ? d.code : "";
+  box.appendChild(lab); box.appendChild(sel);
+  var note = el("p", "", "msg" + (msg ? " ok" : " hidden")); note.id = "cur-msg"; if (msg) note.textContent = msg;
+  if (!(d.per_btc > 0)) { note.className = "msg warn"; note.textContent = "There is no recent bitcoin price for " + d.code + " right now, so only sats are shown until there is."; }
+  box.appendChild(note);
+  sel.addEventListener("change", function () {
+    sel.disabled = true;
+    api("POST", "/admin/display-currency", { currency: sel.value || null }).then(function (j) {
+      DISPLAY = j; FIAT = j && j.per_btc > 0 ? { code: j.code, rate: Number(j.per_btc) } : null;
+      renderCurrency("Saved. Amounts now show in " + name(j.code) + ".");
+      loadHome();
+    }).catch(function (e) { sel.disabled = false; var m = $("cur-msg"); if (m) { m.textContent = e.message; m.className = "msg bad"; } });
+  });
+}
+// "€0.38" for an amount in sats, in the owner's currency at the given (or Home's) price; "" when
+// no price is known. Below the smallest coin it says "<€0.01" ("<¥1" for yen).
+function fiatOf(n, code, rate) {
+  code = code || (FIAT && FIAT.code); rate = rate || (FIAT && FIAT.rate);
+  n = Math.abs(Number(n));
+  if (!code || !(rate > 0) || !isFinite(n)) return "";
+  var f;
+  try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: code }); } catch (e) { return ""; }
+  var dp = f.resolvedOptions().maximumFractionDigits, v = n / 1e8 * rate, least = Math.pow(10, -dp);
+  return v > 0 && v < least ? "<" + f.format(least) : f.format(v);
+}
 // "1,000 sats ($0.40)". Same wording rules as the checkout page and the server's messages.
 function fmtSats(n) {
   n = Number(n);
-  var out = n.toLocaleString("en-US") + " sats";
-  if (!(USD > 0) || !isFinite(n)) return out;
-  var usd = Math.abs(n) / 1e8 * USD;
-  var txt = usd > 0 && usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return out + " (" + (n < 0 ? "-" : "") + txt + ")";
+  var out = n.toLocaleString("en-US") + " sats", txt = fiatOf(n);
+  return txt ? out + " (" + txt + ")" : out;
 }
 function loadRecon() {
   api("POST", "/admin/reconcile/status", {}).then(function (r) {
@@ -1099,6 +1148,12 @@ function loadHome() {
     else if (s.mode === "test") { mb.textContent = "TEST MODE: play money (signet). Nothing here is real."; mb.classList.remove("hidden"); }
     loadVersion();
     USD = s.usd_per_btc > 0 ? Number(s.usd_per_btc) : null;
+    var dc = s.display_currency || null;
+    // Older servers send only the dollar price.
+    FIAT = dc ? (dc.per_btc > 0 ? { code: dc.code, rate: Number(dc.per_btc) } : null) : (USD ? { code: "USD", rate: USD } : null);
+    DISPLAY = dc;
+    // Home refreshes every few seconds: leave the menu alone while someone is using it.
+    if (document.activeElement !== $("cur-select")) renderCurrency();
     tpPreview();
     loadTestPrompt();
     var w = s.wallet || {};
@@ -1164,7 +1219,7 @@ function loadHome() {
       var transit = Number(w.in_transit_sats || 0), total = Number(w.offchain_sats) + transit;
       bal.appendChild(el("div", "Held on your server", "bal-label"));
       bal.appendChild(el("div", total.toLocaleString("en-US") + " sats", "bal-sats"));
-      if (USD > 0) bal.appendChild(el("div", fmtSats(total).replace(/^.*\(|\)$/g, ""), "bal-fiat"));
+      if (FIAT) bal.appendChild(el("div", fmtSats(total).replace(/^.*\(|\)$/g, ""), "bal-fiat"));
       if (transit > 0) bal.appendChild(el("div", fmtSats(transit) + " of this is still arriving or being renewed. It is yours; it just cannot be moved for a few minutes.", "muted"));
       if (IN_ROUND.sats > transit) bal.appendChild(el("div", fmtSats(IN_ROUND.sats) + " of this is being renewed by the Ark server. It is yours; it cannot be moved until the renewal is done.", "muted"));
       bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
@@ -1212,7 +1267,7 @@ var SETTLE_ST = {
 };
 var settleLine = function (x) {
   // A held-back transfer whose money went out with a later one: sent, not waiting forever.
-  var d = x.sent_later ? ["\u2713", "Sent later", "st-ok"] : SETTLE_ST[x.status], money = USD > 0 ? fmtSats(x.amount_sats).replace(/^.*\(|\)$/g, "") + " \u00b7 " : "";
+  var d = x.sent_later ? ["\u2713", "Sent later", "st-ok"] : SETTLE_ST[x.status], money = FIAT ? fmtSats(x.amount_sats).replace(/^.*\(|\)$/g, "") + " \u00b7 " : "";
   var r = el("div", "", "prow"), l = el("span", "", "pl");
   // An emergency-withdrawal line with no amount: the wallet did not say (claiming, or sending
   // everything); what arrived is in the payout wallet.
@@ -1303,7 +1358,7 @@ $("tp-go").addEventListener("click", function () {
 // Under the test-payment amount: what it is worth in dollars (only when a price is known).
 function tpPreview() {
   var n = parseInt($("tp-sats").value, 10);
-  $("tp-usd").textContent = n > 0 && USD > 0 ? "That is " + fmtSats(n) + "." : "";
+  $("tp-usd").textContent = n > 0 && FIAT ? "That is " + fmtSats(n) + "." : "";
 }
 $("tp-sats").addEventListener("input", tpPreview);
 
@@ -1335,7 +1390,7 @@ function loadOrders() {
     if (pageGone("orders", list.length, loadOrders)) return;
     var o = $("orders"); clear(o);
     list.slice(0, PAGE_SIZE.orders).forEach(function (i) {
-      var money = i.fiat_amount ? i.fiat_currency + " " + i.fiat_amount : (USD > 0 ? fmtSats(i.amount_sats).replace(/^.*\(|\)$/g, "") : "");
+      var money = i.fiat_amount ? i.fiat_currency + " " + i.fiat_amount : (FIAT ? fmtSats(i.amount_sats).replace(/^.*\(|\)$/g, "") : "");
       o.appendChild(prow(Number(i.amount_sats).toLocaleString("en-US") + " sats", (money ? money + " \u00b7 " : "") + when(i.created_at), i.status));
     });
     if (!list.length) o.appendChild(el("span", "No payments yet. Try one above to see your checkout.", "muted"));
@@ -2699,14 +2754,14 @@ function invAmountLabel(r) {
 }
 // The money a customer reads: the sats first, then the currency, the way the rest of EBP shows
 // an amount. An invoice made in a currency says exactly that amount ("EUR 1.00"). One made in
-// sats says roughly what it is in dollars ("about $0.66") at today's price: the invoice itself
-// stays fixed in sats. Empty when no price is known.
+// sats says roughly what it is in the owner's currency ("about $0.66", "about €0.61") at today's
+// price: the invoice itself stays fixed in sats. Empty when no price is known.
 function invFiat(r) {
   if (r.fiat_amount) return r.fiat_currency + " " + r.fiat_amount;
-  var n = Number(r.amount_sats), usdPer = (INV.s && INV.s.usd_per_btc > 0) ? Number(INV.s.usd_per_btc) : (USD > 0 ? USD : null);
-  if (!(usdPer > 0) || !isFinite(n) || n <= 0) return "";
-  var usd = n / 1e8 * usdPer;
-  return "about " + (usd < 0.01 ? "<$0.01" : "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  var n = Number(r.amount_sats), code = FIAT ? FIAT.code : "USD", prices = (INV.s && INV.s.prices) || {};
+  var rate = Number(prices[code]) > 0 ? Number(prices[code]) : (FIAT ? FIAT.rate : ((INV.s && INV.s.usd_per_btc > 0) ? Number(INV.s.usd_per_btc) : USD));
+  if (!(rate > 0) || !isFinite(n) || n <= 0) return "";
+  return "about " + fiatOf(n, code, rate);
 }
 function invCustomerAmount(r) {
   var f = invFiat(r), sats = Number(r.amount_sats).toLocaleString("en-US") + " sats";
@@ -3037,7 +3092,7 @@ function loadInvList() {
 
 function invHint() {
   var v = $("inv-amt").value.trim(), h = $("inv-amt-hint");
-  if ($("inv-unit").value === "sats" && /^\d+$/.test(v) && USD > 0) h.textContent = "About " + fmtSats(Number(v)).replace(/^.*\(|\)$/g, "") + ".";
+  if ($("inv-unit").value === "sats" && /^\d+$/.test(v) && FIAT) h.textContent = "About " + fmtSats(Number(v)).replace(/^.*\(|\)$/g, "") + ".";
   else if ($("inv-unit").value !== "sats") h.textContent = "Turned into sats at today's price when you make the invoice. The sats amount then stays fixed.";
   else h.textContent = "";
 }

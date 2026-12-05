@@ -7,6 +7,7 @@ pub mod checkout;
 pub mod checkout_rails;
 pub mod dashboard;
 pub mod deliveries;
+pub mod display_currency;
 pub mod doctor;
 pub mod exit;
 pub mod exports;
@@ -279,6 +280,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/weekly", post(alerts::weekly))
         .route("/admin/brand/status", post(brand::get))
         .route("/admin/brand/accent", post(brand::set_accent))
+        .route("/admin/display-currency", post(display_currency::set))
         .route("/admin/brand/logo/remove", post(brand::remove_logo))
         // The logo picture: a larger upload than the 64 KB default, read only once signed in.
         .route(

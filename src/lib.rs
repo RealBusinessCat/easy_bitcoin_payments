@@ -18,6 +18,7 @@ pub mod brand;
 pub mod config;
 pub mod credit_rule;
 pub mod db;
+pub mod display_currency;
 pub mod doctor;
 pub mod emergency_exit;
 pub mod error;
