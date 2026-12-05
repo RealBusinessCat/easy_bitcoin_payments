@@ -689,6 +689,17 @@ function renderPhone(box, a, onHome) {
   });
   m.appendChild(sel);
   m.appendChild(el("p", "Once a day means one short message, and only on days with payments. It reminds you to compare with your own wallet. Messages never contain amounts or addresses.", "muted"));
+  var wk = document.createElement("label"); wk.style.display = "block"; wk.style.margin = "12px 0";
+  var wb = document.createElement("input"); wb.type = "checkbox"; wb.id = "phone-weekly"; wb.checked = a.weekly !== "off";
+  wk.appendChild(wb); wk.appendChild(document.createTextNode(" A short summary every Monday: how many payments and transfers, and whether anything needs you"));
+  wb.addEventListener("change", function () {
+    phoneAct("/admin/alerts/weekly", { on: wb.checked }, function (e) {
+      msg.classList.remove("hidden"); msg.className = "msg " + (e ? "bad" : "ok");
+      msg.textContent = e ? e.message : (wb.checked ? "Saved. The summary comes on Monday afternoon (UTC), counts only." : "Saved. No Monday summary.");
+      if (e) wb.checked = !wb.checked;
+    });
+  });
+  m.appendChild(wk);
   var own = phoneFold("phone-ownserver", "Use my own ntfy server (advanced)", "Only if you run your own ntfy server instead of the free one.");
   var ob = el("div", "", "card"); own.appendChild(ob);
   ob.appendChild(field("phone-server", "Your ntfy server address", "text", "https://ntfy.example.com"));

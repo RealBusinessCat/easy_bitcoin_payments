@@ -7,6 +7,7 @@
 //! * `POST /admin/alerts/disable`  — opt out (a code is needed only to turn off
 //!   alerts that are working, and only when two-step sign-in is on)
 //! * `POST /admin/alerts/activity` — how to hear about payments: daily (default), each or off
+//! * `POST /admin/alerts/weekly` — the Monday summary on (default) or off
 //! * `POST /admin/alerts/new-topic` — replace the topic name (needs the admin password, and a code
 //!   or passkey when two-step sign-in is on; the old topic is told that alerts moved; the phone
 //!   must subscribe again)
@@ -37,6 +38,7 @@ async fn view(state: &AppState) -> Result<Json<Value>, AppError> {
                 "server": server,
                 "default_server": al::DEFAULT_SERVER,
                 "activity": al::activity(c)?.as_str(),
+                "weekly": if al::weekly_on(c)? { "on" } else { "off" },
             }))
         })
         .await?;
@@ -96,6 +98,22 @@ pub async fn activity(
         .db
         .call(move |c| al::set_activity(c, &req.mode))
         .await?;
+    view(&state).await
+}
+
+#[derive(Deserialize)]
+pub struct WeeklyRequest {
+    pub on: bool,
+}
+
+/// `POST /admin/alerts/weekly` — `{"on": true}` or `{"on": false}`: the Monday summary.
+pub async fn weekly(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WeeklyRequest>,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    state.db.call(move |c| al::set_weekly(c, req.on)).await?;
     view(&state).await
 }
 

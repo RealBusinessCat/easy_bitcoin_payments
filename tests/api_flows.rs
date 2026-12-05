@@ -3452,6 +3452,23 @@ async fn payment_summary_setting_defaults_to_daily_and_can_be_changed() {
     .await
     .unwrap();
     assert_eq!(bad.status().as_u16(), 400);
+
+    // The Monday summary: on by default, can be turned off and on again.
+    assert_eq!(v["weekly"], "on");
+    let v: serde_json::Value = post("/admin/alerts/weekly", serde_json::json!({"on": false}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["weekly"], "off");
+    let v: serde_json::Value = post("/admin/alerts/weekly", serde_json::json!({"on": true}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["weekly"], "on");
 }
 
 #[tokio::test]

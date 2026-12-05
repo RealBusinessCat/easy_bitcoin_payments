@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A weekly summary on your phone.** With phone alerts on, every Monday afternoon (UTC) a short message says how many payments came in, how many transfers went to your wallet, and whether anything needs you: for example "Your week: 12 payments. 3 transfers went to your wallet. Nothing needs you." Counts only, never amounts. A green check, unless something needs a look. On by default; turn it off on the Alerts tab.
 - **Home says how much your server has received.** Under the balance: "Received so far: 1,234,567 sats ($…) in 64 payments, orders and invoices together." The server adds up every payment counted to an order or invoice (money that could not be counted is listed under Alerts, not here). The same two numbers are in the Get help report. Nothing shows before the first payment.
 - Docs only: every 0.1 step after v0.4 needs another 1,000,000 sats received on the owner's real-money server (2,000,000 in total for v0.5, up to 7,000,000 for 1.0), written into each roadmap gate. A first draft of the 0.4.0 release notes is in `docs/dev/RELEASE_NOTES_0.4.0-DRAFT.md`.
 - Docs only: the roadmap's v0.4 gate is now 30 days with no lost funds (time already run counts), 1,000,000 sats received in total across shop payments and invoices, and every invoice and order path tried.

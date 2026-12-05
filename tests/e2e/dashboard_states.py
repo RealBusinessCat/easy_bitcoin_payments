@@ -1258,7 +1258,10 @@ def main():
             state = {"s": start}
             def h(path, req, calls):
                 if path == "/admin/alerts/status":
-                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily"}
+                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily", "weekly": state.get("weekly", "on")}
+                if path == "/admin/alerts/weekly":
+                    state["weekly"] = "on" if json.loads(req.post_data or "{}").get("on") else "off"
+                    return 200, {"state": state["s"], "server": "https://ntfy.sh", "default_server": "https://ntfy.sh", "topic": state.get("topic", "ebp-faketopic123"), "activity": "daily", "weekly": state["weekly"]}
                 if path == "/admin/alerts/enable":
                     if fail: return 500, {"error": {"message": "Could not reach the alerts server."}}
                     state["s"] = "on"; return 200, {"ok": True}
@@ -1393,6 +1396,18 @@ def main():
             else: want(pr, "refusal text", p.inner_text("#phone-server-msg"), "Could not reach the alerts server")
             if p.is_disabled('#phone-ownserver button:text-is("Save server")'): pr.append("Save server must work again after a refusal")
 
+        def c_weekly(p, pr, calls):
+            p.click('#tabs button[data-v="alerts"]'); p.wait_for_timeout(600)
+            try: p.wait_for_load_state("networkidle", timeout=5000)
+            except Exception: pass
+            p.evaluate("document.querySelectorAll('#v-alerts details.fold').forEach(function(d){d.open=true})"); p.wait_for_timeout(200)
+            if not p.is_visible("#phone-weekly"): pr.append("the Monday summary switch is in the first row"); return
+            if not p.is_checked("#phone-weekly"): pr.append("the Monday summary is on by default")
+            p.click("#phone-weekly"); p.wait_for_timeout(400)
+            sent = [json.loads(d or "{}") for m, path, d in calls if path == "/admin/alerts/weekly"]
+            if sent != [{"on": False}]: pr.append(f"turning it off tells the server once: {sent}")
+            if "No Monday summary" not in p.inner_text("#phone-set"): pr.append("it says the choice was saved")
+        ok &= run_case(pw, "phone alerts: a Monday summary, on by default, can be turned off", phone_handler(False, start="on"), c_weekly)
         ok &= run_case(pw, "phone alerts: three rows, all closed until opened, each with its own boxes", phone_handler(True, "on"), c_phone_rows)
 
         # --- Settings: every section is one folded row: a title and one sentence
