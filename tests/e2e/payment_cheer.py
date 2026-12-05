@@ -30,7 +30,7 @@ def run(pw, name, steps, picture=True):
     b = pw.chromium.launch()
     p = b.new_context(viewport={"width": 390, "height": 1200}).new_page()
     errs = []
-    state = {"list": [inv(1, ago=5)], "fail": False}
+    state = {"list": [inv(1, ago=5)], "fail": False, "status_calls": 0}
     p.on("pageerror", lambda e: errs.append(str(e)))
     watch_csp(p, errs)
     p.clock.install()
@@ -50,8 +50,9 @@ def run(pw, name, steps, picture=True):
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(
                 {"authenticated": True, "csrf": "tok", "password_set": True, "twofa": False}))
         if path == "/api/v1/admin/status":
+            state["status_calls"] += 1
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(
-                {"checks": [], "counters": {}, "wallet": {}, "mode": "live", "usd_per_btc": 67000}))
+                {"checks": [], "counters": {}, "wallet": {"offchain_sats": 1000, "in_transit_sats": 0}, "mode": "live", "usd_per_btc": 67000}))
         if path == "/api/v1/invoices":
             if state["fail"]:
                 return route.fulfill(status=500, content_type="application/json", body='{"error":"boom"}')
@@ -64,7 +65,7 @@ def run(pw, name, steps, picture=True):
     problems = []
 
     def check():
-        p.clock.run_for(30000)  # the page checks every 30 seconds
+        p.clock.run_for(15000)  # the page checks every 15 seconds
         p.wait_for_timeout(400)
 
     def shown():
@@ -103,7 +104,8 @@ def main():
             check()
             if shown(): pr.append("a second payment inside a minute must not cheer again")
             st["list"] = [inv(4, ago=1), inv(3, ago=2), inv(2, ago=3), inv(1, ago=4000)]
-            check()
+            for _ in range(3):  # checks every 15 seconds: a minute after the first cheer
+                check()
             if not shown(): pr.append("a minute after the first, the next payment cheers again")
         ok &= run(pw, "cheers for a new payment, quiet on first look, once a minute at most", s_main)
 
@@ -145,6 +147,43 @@ def main():
             if p.evaluate("!document.getElementById('v-home').classList.contains('hidden')"): pr.append("test setup: should be off Home")
             if shown(): pr.append("no cheer while another tab is open")
         ok &= run(pw, "no cheer on other tabs", s_away)
+
+        # A stand-in for the browser's sound engine that counts each sound played.
+        FAKE_AUDIO = """window.__plays = 0; window.AudioContext = function () { window.__plays++;
+          var node = function () { return {type: '', connect: function (x) { return x; }, start: function () {}, stop: function () {},
+            frequency: {setValueAtTime: function () {}}, gain: {setValueAtTime: function () {}, exponentialRampToValueAtTime: function () {}}}; };
+          return {currentTime: 0, destination: {}, createOscillator: node, createGain: node, resume: function () {}, close: function () {}}; };
+          void 0;"""
+
+        def s_live(p, pr, st, check, shown):
+            p.evaluate(FAKE_AUDIO)
+            check()
+            before = st["status_calls"]
+            st["list"] = [inv(2, ago=3), inv(1, ago=4000)]
+            check()
+            if not shown(): pr.append("a new payment shows the cheer"); return
+            if st["status_calls"] <= before: pr.append("Home fetches fresh numbers when a payment arrives, without a reload")
+            if p.locator("#cheer .coins i").count() < 5: pr.append("coins float up from the card")
+            if p.evaluate("window.__plays") != 0: pr.append("no sound unless the owner turned it on")
+        ok &= run(pw, "a new payment refreshes Home's numbers, with coins and no sound by default", s_live)
+
+        def s_sound(p, pr, st, check, shown):
+            p.evaluate(FAKE_AUDIO)
+            check()
+            if not p.is_visible("#sound-toggle"): pr.append("the sound switch is under the balance"); return
+            want_text = p.inner_text("#sound-toggle")
+            if "Off" not in want_text: pr.append(f"sound starts off: {want_text!r}")
+            p.click("#sound-toggle"); p.wait_for_timeout(100)
+            if "On" not in p.inner_text("#sound-toggle"): pr.append("the switch says On after a tap")
+            if p.evaluate("window.__plays") != 1: pr.append("turning it on plays the sound once as a preview")
+            if p.evaluate("localStorage.getItem('ebp-cheer-sound')") != "1": pr.append("the choice is kept in this browser")
+            st["list"] = [inv(3, ago=2), inv(1, ago=4000)]
+            check()
+            if not shown(): pr.append("the new payment cheers")
+            if p.evaluate("window.__plays") < 2: pr.append("with sound on, a new payment plays the ka-ching")
+            p.click("#sound-toggle"); p.wait_for_timeout(100)
+            if "Off" not in p.inner_text("#sound-toggle"): pr.append("a second tap turns it off")
+        ok &= run(pw, "the ka-ching is off until turned on, then plays for each new payment", s_sound)
     sys.exit(0 if ok else 1)
 
 

@@ -894,9 +894,11 @@ function cheerCheck() {
           ids[i.id] = true;
           if (CHEER.seen && !CHEER.seen[i.id] && i.paid_at && now - Date.parse(i.paid_at) < 180000) fresh.push(i);
         });
-        var first = !CHEER.seen;
+        var first = !CHEER.seen, wait = !first && fresh.length && now - CHEER.last < 60000;
+        // A payment held back by the once-a-minute limit stays new, so it cheers at the next chance.
+        if (wait) fresh.forEach(function (i) { delete ids[i.id]; });
         CHEER.seen = Object.assign(CHEER.seen || {}, ids);
-        if (first || !fresh.length || now - CHEER.last < 60000) return;
+        if (first || !fresh.length || wait) return;
         CHEER.last = now;
         cheer(fresh);
       } catch (e) { /* the cheer is optional */ }
@@ -916,11 +918,62 @@ function cheer(fresh) {
   text.appendChild(el("div", lines[Math.floor(Math.random() * lines.length)], ""));
   if (sats > 0) text.appendChild(el("div", "+" + fmtSats(sats), "muted"));
   clear(box); box.appendChild(img); box.appendChild(text);
+  // A few coins float up out of the card (no animation for people who ask for reduced motion).
+  var coins = el("div", "", "coins");
+  for (var ci = 0; ci < 8; ci++) {
+    var coin = document.createElement("i");
+    coin.style.left = (10 + Math.random() * 80) + "%";
+    coin.style.animationDelay = (Math.random() * 0.5) + "s";
+    coins.appendChild(coin);
+  }
+  box.appendChild(coins);
   box.classList.remove("hidden");
+  if (cheerSoundOn()) kaChing();
+  // Fresh numbers on Home (balance, Received so far, milestones) without a reload.
+  try { loadHome(); } catch (e) { /* optional */ }
   clearTimeout(CHEER.hide);
   CHEER.hide = setTimeout(function () { box.classList.add("hidden"); }, 9000);
 }
-setInterval(cheerCheck, 30000);
+setInterval(cheerCheck, 15000);
+
+// The optional "ka-ching" for a new payment: off until the owner turns it on in this browser
+// (Home, under the balance). Made on the spot with the browser's own sound engine, so there is no
+// sound file to load. Any failure (no sound engine, the browser not yet allowing sound) is silent.
+var CHEER_SOUND_KEY = "ebp-cheer-sound";
+function cheerSoundOn() {
+  try { return localStorage.getItem(CHEER_SOUND_KEY) === "1"; } catch (e) { return false; }
+}
+function kaChing() {
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    var ctx = new AC(), t = ctx.currentTime;
+    [[1318.5, 0], [1760, 0.09], [2637, 0.16]].forEach(function (n) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "triangle";
+      o.frequency.setValueAtTime(n[0], t + n[1]);
+      g.gain.setValueAtTime(0.0001, t + n[1]);
+      g.gain.exponentialRampToValueAtTime(0.25, t + n[1] + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + n[1] + 0.45);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t + n[1]); o.stop(t + n[1] + 0.5);
+    });
+    if (ctx.resume) ctx.resume();
+    setTimeout(function () { try { ctx.close(); } catch (e) {} }, 1200);
+  } catch (e) { /* optional */ }
+}
+function soundToggle() {
+  var b = el("button", "", "linkish"); b.type = "button"; b.id = "sound-toggle";
+  function label() { b.textContent = "Sound for new payments: " + (cheerSoundOn() ? "On" : "Off"); }
+  label();
+  b.addEventListener("click", function () {
+    var on = !cheerSoundOn();
+    try { localStorage.setItem(CHEER_SOUND_KEY, on ? "1" : "0"); } catch (e) {}
+    label();
+    if (on) kaChing();  // a preview, and the tap lets the browser play sound later
+  });
+  return b;
+}
 
 function loadHome() {
   api("GET", "/api/v1/admin/status").then(function (s) {
@@ -1002,6 +1055,7 @@ function loadHome() {
         var rl = el("div", "Received so far: " + fmtSats(Number(rc.received_sats_total)) + " in " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments") + ", orders and invoices together.", "muted");
         rl.id = "bal-received"; bal.appendChild(rl);
       }
+      bal.appendChild(soundToggle());
       bal.classList.remove("hidden");
     } else { bal.classList.add("hidden"); }
     var c = s.counters || {}, a = $("attention"); clear(a);
