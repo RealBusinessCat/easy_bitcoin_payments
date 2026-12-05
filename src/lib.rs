@@ -14,6 +14,7 @@ pub mod alerts;
 pub mod audit;
 pub mod auth;
 pub mod backup;
+pub mod brand;
 pub mod config;
 pub mod credit_rule;
 pub mod db;

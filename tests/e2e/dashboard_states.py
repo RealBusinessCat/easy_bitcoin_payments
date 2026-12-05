@@ -48,7 +48,9 @@ def run_case(pw, name, handler_for, checks):
             return
         if path == "/assets/qr.js":
             return route.fulfill(status=200, content_type="application/javascript", body=QR)
-        calls.append((req.method, path, req.post_data))
+        try: body = req.post_data
+        except Exception: body = None  # a picture is not text
+        calls.append((req.method, path, body))
         out = handler_for(path, req, calls)
         if out is None:
             return route.fulfill(status=200, content_type="application/json", body="{}")
@@ -414,6 +416,44 @@ def main():
             p.wait_for_timeout(400)
             if p.locator("#bal-received").count(): pr.append("no total line before the first payment, or from an older server")
         ok &= run_case(pw, "Home: the balance card says how much the server has received", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64}), c_received)
+        PNG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "mascot", "lifter.png")
+        def brand_handler():
+            st = {"accent": None, "logo": None, "bodies": []}
+            def view(): return {"accent": st["accent"], "logo": st["logo"]}
+            def h(path, req, calls):
+                if path == "/admin/brand/status": return 200, view()
+                if path == "/admin/brand/logo":
+                    body = req.post_data_buffer or b""
+                    st["bodies"].append((req.headers.get("content-type"), body[:8]))
+                    if not body.startswith(b"\x89PNG"): return 400, {"error": {"message": "Use a PNG, JPEG or WebP picture."}}
+                    st["logo"] = "/brand/logo?v=1a2b3c"; return 200, view()
+                if path == "/admin/brand/logo/remove": st["logo"] = None; return 200, view()
+                if path == "/admin/brand/accent":
+                    st["accent"] = json.loads(req.post_data or "{}").get("accent"); return 200, view()
+                return signed_in(path, req, calls)
+            h.st = st
+            return h
+        bh = brand_handler()
+        def c_brand_settings(p, pr, calls):
+            p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(600)
+            p.evaluate("document.getElementById('fold-brand').open = true"); p.wait_for_timeout(200)
+            if not p.is_visible("#brand-logo-file"): pr.append("Settings has a row for the checkout's look"); return
+            bad = os.path.join(os.path.dirname(PNG_PATH), "..", "..", "README.md")
+            p.set_input_files("#brand-logo-file", os.path.abspath(bad)); p.click("#brand-logo-save"); p.wait_for_timeout(400)
+            if "PNG, JPEG or WebP" not in p.inner_text("#brand-card"): pr.append("a file that is not a picture is refused, in plain words")
+            p.set_input_files("#brand-logo-file", PNG_PATH); p.click("#brand-logo-save"); p.wait_for_timeout(500)
+            sent = bh.st["bodies"]
+            if not sent or sent[-1][0] != "application/octet-stream" or not sent[-1][1].startswith(b"\x89PNG"):
+                pr.append(f"the picture itself is sent, as plain bytes: {sent}")
+            if not p.is_visible("#brand-logo-preview"): pr.append("the saved logo is shown as a preview")
+            if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"): pr.append("it says the logo was saved")
+            p.evaluate("var c=document.getElementById('brand-accent'); c.value='#1a3f8f'; c.dispatchEvent(new Event('input'))")
+            p.click("#brand-accent-save"); p.wait_for_timeout(400)
+            if bh.st["accent"] != "#1a3f8f": pr.append(f"the colour is saved: {bh.st['accent']!r}")
+            if not p.is_visible("#brand-accent-reset"): pr.append("a saved colour can go back to the standard orange")
+            p.click("#brand-logo-remove"); p.wait_for_timeout(400)
+            if p.locator("#brand-logo-preview").count(): pr.append("Remove takes the logo away")
+        ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, and refuses other files", bh, c_brand_settings)
         ok &= run_case(pw, "Home: no received line before the first payment", received_handler_for({"renewals_waiting": 0, "received_sats_total": 0, "payments_counted": 0}), c_no_received)
         ok &= run_case(pw, "Home: no received line from an older server that does not send it", received_handler_for({"renewals_waiting": 0}), c_no_received)
         ok &= run_case(pw, "transfers: no waiting line without a renewal", wait_handler_for(True, 0, None), c_nowait)
@@ -1414,7 +1454,7 @@ def main():
         def c_settings_folded(p, pr, calls):
             p.click('#tabs button[data-v="set"]'); p.wait_for_timeout(500)
             folds = p.query_selector_all("#v-set details.fold:not(#ex-box details.fold)")
-            if len(folds) != 12: pr.append(f"expected 12 folded sections, saw {len(folds)}")
+            if len(folds) != 13: pr.append(f"expected 13 folded sections, saw {len(folds)}")
             for d in folds:
                 name = d.get_attribute("id") or "?"
                 if d.evaluate("e => e.open"): pr.append("every section must start folded: " + name)

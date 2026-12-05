@@ -155,6 +155,80 @@ function apiCall(method, path, body) {
     });
 }
 
+// Your checkout's look: a logo (PNG, JPEG or WebP, under 200 KB; the server checks the file itself)
+// and an accent colour, both shown on the page where customers pay. Design only.
+function loadBrand() {
+  var box = $("brand-card"); if (!box) return;
+  api("POST", "/admin/brand/status", {}).then(function (b) { renderBrand(b || {}); }).catch(function (e) {
+    clear(box); box.appendChild(el("p", e.message, "bad"));
+  });
+}
+function renderBrand(b) {
+  var box = $("brand-card"); clear(box);
+  var msg = el("p", "", "msg hidden"); msg.id = "brand-msg";
+  function say(t, bad) { msg.textContent = t; msg.className = "msg " + (bad ? "bad" : "ok"); }
+  box.appendChild(el("p", "Customers see this at the top of the payment page, next to your shop's name. Leave it empty for the standard look.", "muted"));
+  // Logo
+  box.appendChild(el("h3", "Logo", ""));
+  if (b.logo) {
+    var pv = document.createElement("img"); pv.src = b.logo; pv.alt = "Your logo"; pv.id = "brand-logo-preview";
+    pv.style.height = "48px"; pv.style.maxWidth = "200px"; pv.style.objectFit = "contain"; pv.style.display = "block"; pv.style.margin = "6px 0";
+    box.appendChild(pv);
+  }
+  var file = document.createElement("input"); file.type = "file"; file.id = "brand-logo-file"; file.accept = "image/png,image/jpeg,image/webp";
+  box.appendChild(file);
+  box.appendChild(el("p", "A PNG, JPEG or WebP picture under 200 KB. A wide logo on a clear background looks best.", "muted"));
+  var row = el("div", "", "btns");
+  var up = el("button", b.logo ? "Use this picture instead" : "Use this picture", "primary"); up.type = "button"; up.id = "brand-logo-save";
+  up.addEventListener("click", function () {
+    var f = file.files && file.files[0];
+    if (!f) { say("Choose a picture first.", true); return; }
+    if (f.size > 200 * 1024) { say("That picture is too big. Use one under 200 KB.", true); return; }
+    up.disabled = true;
+    fetch("/admin/brand/logo", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/octet-stream", "x-ebp-csrf": csrf }, body: f })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          var j = null; try { j = JSON.parse(t); } catch (e) {}
+          if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
+          if (r.status === 413) throw new Error("That picture is too big. Use one under 200 KB.");
+          if (!r.ok) throw new Error((j && j.error && j.error.message) || "The picture was not saved. Try again.");
+          return j;
+        });
+      })
+      .then(function (j) { renderBrand(j || {}); say2("Saved. Your logo is on the payment page now."); })
+      .catch(function (e) { up.disabled = false; say(e.message, true); });
+  });
+  row.appendChild(up);
+  if (b.logo) {
+    var rm = el("button", "Remove the logo", ""); rm.type = "button"; rm.id = "brand-logo-remove";
+    rm.addEventListener("click", function () {
+      api("POST", "/admin/brand/logo/remove", {}).then(function (j) { renderBrand(j || {}); say2("Removed. The payment page shows the standard look."); }).catch(function (e) { say(e.message, true); });
+    });
+    row.appendChild(rm);
+  }
+  box.appendChild(row);
+  // Colour
+  box.appendChild(el("h3", "Colour", ""));
+  var col = document.createElement("input"); col.type = "color"; col.id = "brand-accent"; col.value = b.accent || "#ff8a00";
+  box.appendChild(col);
+  var row2 = el("div", "", "btns");
+  var sv = el("button", "Save this colour", "primary"); sv.type = "button"; sv.id = "brand-accent-save";
+  sv.addEventListener("click", function () {
+    api("POST", "/admin/brand/accent", { accent: col.value }).then(function (j) { renderBrand(j || {}); say2("Saved. Buttons on the payment page use your colour now."); }).catch(function (e) { say(e.message, true); });
+  });
+  row2.appendChild(sv);
+  if (b.accent) {
+    var rs = el("button", "Back to the standard orange", ""); rs.type = "button"; rs.id = "brand-accent-reset";
+    rs.addEventListener("click", function () {
+      api("POST", "/admin/brand/accent", { accent: null }).then(function (j) { renderBrand(j || {}); say2("Back to the standard orange."); }).catch(function (e) { say(e.message, true); });
+    });
+    row2.appendChild(rs);
+  }
+  box.appendChild(row2);
+  box.appendChild(msg);
+  function say2(t) { var m = $("brand-msg"); if (m) { m.textContent = t; m.className = "msg ok"; } }
+}
+
 // Settings sections start folded; open the one a link or button is sending the owner to.
 function openFold(id) {
   try { var e = $(id); var d = e && e.closest("details.fold"); if (d) d.open = true; } catch (x) {}
@@ -176,7 +250,7 @@ function show(name) {
   if (name === "alerts") loadAlerts();
   if (name === "hooks") { PAGE.deliveries = 0; loadDeliveries(); loadKeylock(); }
   // The emergency answer is fetched ahead, so the section is usually ready when it is opened.
-  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadAddress(); } else odStopPoll();
+  if (name === "set") { PAGE.audit = 0; loadAudit(); loadPayout(); loadExit(); loadInvSettings(); loadAddress(); loadBrand(); } else odStopPoll();
   if (name === "home" || name === "set" || name === "alerts") loadPhone();
   if (name === "home" || name === "set") loadTwofa();
   if (name === "home") loadRecon();

@@ -48,6 +48,10 @@ def run_case(pw, name, json_resp, statuses, checks, width=360, json_delay_ms=0, 
             if os.path.isfile(fn):
                 return route.fulfill(status=200, content_type="image/png", body=open(fn, "rb").read())
             return route.fulfill(status=404, body="")
+        if path == "/brand/logo":
+            if "v=missing" in route.request.url:
+                return route.fulfill(status=404, body="")
+            return route.fulfill(status=200, content_type="image/png", body=open(os.path.join(ROOT, "assets", "mascot", "lifter.png"), "rb").read())
         if path.endswith("/json"):
             if json_resp == "abort":
                 return route.abort()
@@ -406,6 +410,35 @@ def main():
         def c_nomascot_exp(a, pr):
             if a["page"].is_visible("#mascot"): pr.append("the mascot must not show on an expired payment")
         ok &= run_case(pw, "expired: no mascot", invoice(status="expired"), [{"status": "expired"}], c_nomascot_exp)
+
+        # The shop's own look: logo and accent colour, set in Settings on the payment server.
+        def c_brand(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if not pg.is_visible("#store-logo"): pr.append("the shop's logo shows next to its name")
+            elif not pg.evaluate("(function(){var i=document.getElementById('store-logo');return i.complete&&i.naturalWidth>0&&new URL(i.src).pathname==='/brand/logo'})()"):
+                pr.append("the logo loads from this server")
+            if pg.is_visible("header .dot"): pr.append("the logo takes the place of the orange dot")
+            acc = pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
+            if acc != "#1a3f8f": pr.append(f"the shop's colour is used: {acc!r}")
+            on = pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--on-accent').trim()")
+            if on != "#ffffff": pr.append(f"text on a dark colour turns white so it stays readable: {on!r}")
+        ok &= run_case(pw, "brand: the shop's logo and colour are shown, text stays readable",
+                       invoice(brand={"accent": "#1a3f8f", "logo": "/brand/logo?v=abc123"}), [{"status": "pending"}], c_brand)
+        def c_brand_bad(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(400)
+            if pg.locator("#store-logo").count(): pr.append("a logo that does not load is removed")
+            if not pg.is_visible("header .dot"): pr.append("the dot comes back when the logo is missing")
+            acc = pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
+            if acc != "#ff8a00": pr.append(f"an odd colour is ignored: {acc!r}")
+            if pg.evaluate("document.querySelectorAll('img[src*=\"evil\"]').length"): pr.append("only a logo from this server is used")
+        ok &= run_case(pw, "brand: a missing logo or an odd colour leaves the standard look",
+                       invoice(brand={"accent": "red;background:url(x)", "logo": "/brand/logo?v=missing"}), [{"status": "pending"}], c_brand_bad)
+        ok &= run_case(pw, "brand: a logo from another site is never loaded",
+                       invoice(brand={"accent": None, "logo": "https://evil.example/brand/logo"}), [{"status": "pending"}], c_brand_bad)
+        def c_nobrand(a, pr):
+            pg = a["page"]; pg.wait_for_timeout(300)
+            if pg.locator("#store-logo").count() or not pg.is_visible("header .dot"): pr.append("no brand set: the standard look")
+        ok &= run_case(pw, "brand: none set (or an older server) keeps the standard look", invoice(), [{"status": "pending"}], c_nobrand)
     sys.exit(0 if ok else 1)
 
 

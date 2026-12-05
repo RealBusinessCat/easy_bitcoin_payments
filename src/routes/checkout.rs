@@ -85,6 +85,7 @@ pub async fn invoice_json(
         })
         .filter(|u| crate::routes::invoices::valid_return_url(u));
     let usd_per_btc = app.usd_per_btc();
+    let brand = app.db.call(|c| crate::brand::view(c)).await?;
     Ok(Json(serde_json::json!({
         "return_url": return_url,
         "store_name": store_name, "status": inv.status.as_str(), "amount_sats": inv.amount_sats,
@@ -94,6 +95,8 @@ pub async fn invoice_json(
         "test_mode": app.config.mode == "test",
         // For showing "(about $0.40)" next to sats; null when no price is known.
         "usd_per_btc": usd_per_btc,
+        // The shop's own logo and accent colour, if the owner set them.
+        "brand": brand,
     })))
 }
 

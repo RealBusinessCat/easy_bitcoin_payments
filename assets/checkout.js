@@ -142,6 +142,29 @@ function setTotals() {
     els.sats.textContent = (d.fiat_amount ? "about " : "") + fmtSats(d.amount_sats);
   }
 }
+// The shop's own look, if the owner set one: an accent colour (checked by the server to be a plain
+// colour code) and a logo served by this server. Text on the colour turns light or dark so it stays
+// readable. Design only; anything odd leaves the standard look.
+function applyBrand(b) {
+  try {
+    if (!b) return;
+    var a = typeof b.accent === "string" && /^#[0-9a-f]{6}$/i.test(b.accent) ? b.accent : null;
+    if (a) {
+      var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
+      var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
+      document.documentElement.style.setProperty("--accent", a);
+      document.documentElement.style.setProperty("--on-accent", lum < 0.55 ? "#ffffff" : "#1d1530");
+    }
+    if (typeof b.logo === "string" && b.logo.indexOf("/brand/logo") === 0) {
+      var img = document.createElement("img");
+      img.className = "logo"; img.alt = ""; img.id = "store-logo";
+      img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); var d0 = document.querySelector("header .dot"); if (d0) d0.classList.remove("hidden"); };
+      img.src = b.logo;
+      var dot = document.querySelector("header .dot");
+      if (dot) { dot.classList.add("hidden"); dot.parentNode.insertBefore(img, dot); }
+    }
+  } catch (e) { /* the standard look stays */ }
+}
 fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "application/json" } })
   .then(function (r) { return r.ok ? r.json() : null; })
   .then(function (d) {
@@ -158,6 +181,7 @@ fetch("/i/" + encodeURIComponent(id) + "/json", { headers: { "accept": "applicat
       els.banner.classList.remove("hidden");
     }
     els.store.textContent = d.store_name || "This store";
+    applyBrand(d.brand);
     // Only plain http(s) links are ever followed (the server checks too).
     if (d.return_url && /^https?:\/\//i.test(d.return_url)) {
       s.back = d.return_url;

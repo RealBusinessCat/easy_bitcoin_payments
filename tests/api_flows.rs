@@ -6344,3 +6344,157 @@ async fn home_gets_the_total_received_from_counted_payments_only() {
     );
     assert_eq!(st["counters"]["payments_counted"], 2);
 }
+
+/// The shop's own look on the checkout page: a logo picture (checked by its first bytes, at most
+/// 200 KB, served from this server) and an accent colour, both in the checkout data.
+#[tokio::test]
+async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictures() {
+    use easy_bitcoin_payments::brand::MAX_LOGO_BYTES;
+    let (base, state, store_id, _key) = serve().await;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = owner_session(&base, &state).await;
+    let upload = |bytes: Vec<u8>| {
+        client
+            .post(format!("{base}/admin/brand/logo"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .header("content-type", "application/octet-stream")
+            .body(bytes)
+            .send()
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("x-ebp-csrf", &csrf)
+            .json(&body)
+            .send()
+    };
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13].to_vec();
+
+    // Nothing set: no logo to serve.
+    let none = client
+        .get(format!("{base}/brand/logo"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(none.status(), 404);
+
+    // Not signed in: refused.
+    let anon = client
+        .post(format!("{base}/admin/brand/logo"))
+        .header("host", "localhost")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
+    // Only real pictures, and not too big.
+    let svg =
+        upload(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec())
+            .await
+            .unwrap();
+    assert_eq!(svg.status(), 400);
+    let mut big = png.clone();
+    big.resize(MAX_LOGO_BYTES + 1, 0);
+    assert_eq!(upload(big).await.unwrap().status(), 400, "just over 200 KB");
+    let mut huge = png.clone();
+    huge.resize(MAX_LOGO_BYTES + 50_000, 0);
+    assert_eq!(
+        upload(huge).await.unwrap().status(),
+        413,
+        "refused before it is read"
+    );
+
+    let ok = upload(png.clone()).await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let v: serde_json::Value = ok.json().await.unwrap();
+    let logo = v["logo"].as_str().unwrap().to_string();
+    assert!(logo.starts_with("/brand/logo?v="));
+    let served = client
+        .get(format!("{base}{logo}"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.headers()["content-type"], "image/png");
+    assert_eq!(served.bytes().await.unwrap().to_vec(), png);
+
+    // A colour code only.
+    assert_eq!(
+        post("/admin/brand/accent", serde_json::json!({"accent": "blue"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let v: serde_json::Value = post(
+        "/admin/brand/accent",
+        serde_json::json!({"accent": "#1A3F8F"}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(v["accent"], "#1a3f8f");
+
+    // The checkout page is told both.
+    state
+        .db
+        .call(move |conn| {
+            invoice::insert(
+                conn,
+                &invoice::NewInvoice {
+                    id: "inv_brand".to_string(),
+                    store_id,
+                    order_id: Some("wc-brand".to_string()),
+                    amount_sats: 1500,
+                    fiat_currency: None,
+                    fiat_amount: None,
+                    rate: None,
+                    rate_source: None,
+                    rate_locked_at: None,
+                    ark_address: "ark1qbrand".to_string(),
+                    expires_at: now_unix() + 600,
+                    confs_required: 1,
+                    metadata_json: "{}".to_string(),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let d: serde_json::Value = client
+        .get(format!("{base}/i/inv_brand/json"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["brand"]["accent"], "#1a3f8f");
+    assert_eq!(d["brand"]["logo"], logo);
+
+    // Removing goes back to the standard look.
+    let v: serde_json::Value = post("/admin/brand/logo/remove", serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["logo"].is_null());
+    let v: serde_json::Value = post("/admin/brand/accent", serde_json::json!({"accent": null}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["accent"].is_null());
+}

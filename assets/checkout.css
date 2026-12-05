@@ -21,7 +21,7 @@ main{max-width:480px;margin:0 auto;padding:20px 18px 40px}header{display:flex;al
 .ln-fee,footer{font-size:13px;color:var(--muted)}footer{margin-top:26px}
 .status{margin-top:22px;padding:14px 16px;border-radius:var(--radius);border:2px solid var(--line);background:var(--card);box-shadow:0 4px 0 var(--shadow);font-size:15px}
 .status::before{content:"";display:inline-block;width:10px;height:10px;margin-right:10px;border-radius:50%;background:var(--accent);border:2px solid var(--line)}
-.back{margin:18px 0 0;text-align:center}.back a{display:inline-block;padding:13px 20px;border-radius:var(--radius);border:2px solid var(--line);background:var(--card);box-shadow:0 4px 0 var(--shadow);color:inherit;font-weight:600;text-decoration:none}.back a.done{background:var(--accent);color:#1d1530;font-weight:700}
+.back{margin:18px 0 0;text-align:center}.back a{display:inline-block;padding:13px 20px;border-radius:var(--radius);border:2px solid var(--line);background:var(--card);box-shadow:0 4px 0 var(--shadow);color:inherit;font-weight:600;text-decoration:none}.back a.done{background:var(--accent);color:var(--on-accent,#1d1530);font-weight:700}
 .status.ok{color:var(--ok);font-size:17px;font-weight:600}.status.ok::before{background:var(--ok)}.status.warn{background:var(--warn-bg);color:var(--warn)}.status.warn::before{background:var(--warn)}.status.err{background:var(--err-bg);color:var(--err)}.status.err::before{background:var(--err)}
 body:has(.status.ok) main::before{content:"";display:block;height:44px;margin-bottom:6px;background:radial-gradient(circle,#ff8a00 0 6px,transparent 7px) 6% 30%/16px 16px no-repeat,radial-gradient(circle,#ff7a8c 0 5px,transparent 6px) 24% 70%/14px 14px no-repeat,radial-gradient(circle,#ffd23f 0 6px,transparent 7px) 46% 20%/16px 16px no-repeat,radial-gradient(circle,#5b3df5 0 5px,transparent 6px) 68% 75%/14px 14px no-repeat,radial-gradient(circle,#ff8a00 0 5px,transparent 6px) 90% 25%/14px 14px no-repeat,linear-gradient(#5b3df5,#5b3df5) 14% 10%/14px 6px no-repeat,linear-gradient(#ff7a8c,#ff7a8c) 36% 55%/16px 6px no-repeat,linear-gradient(#ffd23f,#ffd23f) 58% 50%/14px 6px no-repeat,linear-gradient(#ff8a00,#ff8a00) 80% 60%/16px 6px no-repeat,linear-gradient(#5b3df5,#5b3df5) 98% 70%/14px 6px no-repeat}
 .tip{border-bottom:1px dotted var(--muted);cursor:help}
@@ -31,7 +31,7 @@ body:has(.status.ok) main::before{content:"";display:block;height:44px;margin-bo
 .btn{display:block;width:100%;min-height:48px;padding:14px 16px;border-radius:var(--radius);border:2px solid var(--line);background:var(--card);color:var(--fg);font:inherit;font-size:16px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer;margin-top:10px;transition:transform .06s,box-shadow .06s}
 .btn.small{min-height:40px;padding:8px 12px;font-size:14px;color:var(--muted);margin-top:6px}
 .status strong{display:block;margin-bottom:2px}.status em{display:block;margin-top:8px;font-size:14px;color:var(--muted);font-style:normal}
-.btn.primary{background:var(--accent);border-color:var(--line);color:#1d1530;font-weight:700;box-shadow:0 4px 0 var(--shadow)}
+.btn.primary{background:var(--accent);border-color:var(--line);color:var(--on-accent,#1d1530);font-weight:700;box-shadow:0 4px 0 var(--shadow)}
 .btn.primary:active,.back a:active{transform:translateY(3px);box-shadow:0 1px 0 var(--shadow)}
 @keyframes mc-surf{0%,100%{transform:translateX(-3%) rotate(-3deg) scale(1.07)}50%{transform:translateX(3%) rotate(3deg) translateY(-2%) scale(1.07)}}
 @keyframes mc-lift{0%,22%{transform:translateY(0) scale(1,1)}32%{transform:translateY(1.5%) scale(1.03,.96)}50%,62%{transform:translateY(-5%) scale(.99,1.03)}80%,100%{transform:translateY(0) scale(1,1)}}
@@ -94,3 +94,4 @@ details{margin-top:16px}summary{cursor:pointer;color:var(--muted);font-size:14px
 .countdown{background:transparent;border-width:1.5px;color:var(--muted);font-weight:600}
 /* Paid: a big check mark in the message */
 .status.ok::before{content:"\2713";width:auto;height:auto;border:0;background:none;color:var(--ok);font-size:22px;font-weight:800;line-height:1;vertical-align:-2px;margin-right:8px}
+.logo{height:40px;max-width:160px;width:auto;object-fit:contain;border-radius:8px}header .dot.hidden{display:none}

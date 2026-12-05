@@ -2,6 +2,7 @@ pub mod admin;
 pub mod admin_session;
 pub mod alerts;
 pub mod backup;
+pub mod brand;
 pub mod checkout;
 pub mod checkout_rails;
 pub mod dashboard;
@@ -167,6 +168,8 @@ pub fn router(state: AppState) -> Router {
         .route("/i/{id}/json", get(checkout::invoice_json))
         .route("/i/{id}/status", get(checkout::status))
         .route("/i/{id}/rails", get(checkout_rails::rails))
+        // The shop's logo on the checkout page, served from here (no outside site).
+        .route("/brand/logo", get(brand::logo))
         .layer(middleware::from_fn_with_state(
             limiter,
             crate::ratelimit::limit,
@@ -274,6 +277,19 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/alerts/test", post(alerts::test))
         .route("/admin/alerts/activity", post(alerts::activity))
         .route("/admin/alerts/weekly", post(alerts::weekly))
+        .route("/admin/brand/status", post(brand::get))
+        .route("/admin/brand/accent", post(brand::set_accent))
+        .route("/admin/brand/logo/remove", post(brand::remove_logo))
+        // The logo picture: a larger upload than the 64 KB default, read only once signed in.
+        .route(
+            "/admin/brand/logo",
+            post(brand::set_logo)
+                .layer(DefaultBodyLimit::max(crate::brand::MAX_LOGO_BYTES + 1024))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    signed_in_only,
+                )),
+        )
         .route("/admin/reconcile/status", post(reconcile::status))
         .route("/admin/reconcile/done", post(reconcile::done))
         .route("/admin/2fa/status", post(twofa::status))
