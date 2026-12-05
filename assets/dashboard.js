@@ -975,6 +975,59 @@ function soundToggle() {
   return b;
 }
 
+// Milestones of money received (first payment, 100,000 sats, 500,000, then every million). The
+// server says which one was reached; the page celebrates each one once in this browser. The first
+// look only remembers where things stand, so nothing from the past is celebrated. Pure fun: any
+// failure (storage blocked, odd answer) is swallowed and simply means no celebration.
+var MS_KEY = "ebp-milestone-seen";
+function milestoneLabel(m) {
+  return m === 1 ? "Your first payment!" : Number(m).toLocaleString("en-US") + " sats received!";
+}
+function confetti() {
+  try {
+    var box = el("div", "", "confetti"), colors = ["#f7931a", "#2ecc71", "#3498db", "#f1c40f", "#e74c3c", "#9b59b6"];
+    for (var i = 0; i < 60; i++) {
+      var c = document.createElement("i");
+      c.style.left = (Math.random() * 100) + "%";
+      c.style.background = colors[i % colors.length];
+      c.style.animationDuration = (2.2 + Math.random() * 1.8) + "s";
+      c.style.animationDelay = (Math.random() * 0.6) + "s";
+      box.appendChild(c);
+    }
+    document.body.appendChild(box);
+    setTimeout(function () { if (box.parentNode) box.parentNode.removeChild(box); }, 5000);
+  } catch (e) { /* optional */ }
+}
+function showMilestone(m) {
+  var box = $("milestone"); if (!box) return;
+  clear(box);
+  var img = document.createElement("img");
+  img.alt = ""; img.className = "cheer-pic";
+  img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); };
+  img.src = "/assets/mascot/lifter.png";
+  var text = el("div", "", "cheer-text");
+  text.appendChild(el("div", "Milestone", "muted"));
+  text.appendChild(el("div", milestoneLabel(m), "ms-h"));
+  text.appendChild(el("div", m === 1 ? "Your shop just took its first Bitcoin payment. Welcome to Bitcoin business." : "A milestone for your shop, orders and invoices together. Keep going.", ""));
+  var x = el("button", "Nice!", "ms-close"); x.type = "button"; x.id = "milestone-close";
+  x.addEventListener("click", function () { box.classList.add("hidden"); });
+  x.style.marginTop = "10px"; text.appendChild(x);
+  box.appendChild(img); box.appendChild(text);
+  box.classList.remove("hidden");
+  confetti();
+}
+function milestoneCheck(m) {
+  try {
+    m = Number(m || 0);
+    if (!(m > 0)) return;
+    var seen = null;
+    try { seen = localStorage.getItem(MS_KEY); } catch (e) { return; }
+    try { localStorage.setItem(MS_KEY, String(m)); } catch (e) { return; }
+    if (seen === null || !(m > Number(seen))) return;
+    showMilestone(m);
+  } catch (e) { /* optional */ }
+}
+
 function loadHome() {
   api("GET", "/api/v1/admin/status").then(function (s) {
     var h = $("health"); clear(h);
@@ -1051,6 +1104,7 @@ function loadHome() {
       bal.appendChild(el("div", s.payout_set ? "Sent on to your own wallet automatically." : "Set where your money goes in Settings.", "bal-note"));
       // The server's own total of counted payments (orders and invoices); shown, never worked out here.
       var rc = s.counters || {}, rn = Number(rc.payments_counted || 0);
+      milestoneCheck(rc.milestone_sats);
       if (rc.received_sats_total !== undefined && rn > 0) {
         var rl = el("div", "Received so far: " + fmtSats(Number(rc.received_sats_total)) + " in " + rn.toLocaleString("en-US") + (rn === 1 ? " payment" : " payments") + ", orders and invoices together.", "muted");
         rl.id = "bal-received"; bal.appendChild(rl);

@@ -454,6 +454,21 @@ def main():
             p.click("#brand-logo-remove"); p.wait_for_timeout(400)
             if p.locator("#brand-logo-preview").count(): pr.append("Remove takes the logo away")
         ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, and refuses other files", bh, c_brand_settings)
+        def c_milestone(p, pr, calls):
+            p.wait_for_timeout(500)
+            if p.is_visible("#milestone"): pr.append("the first look celebrates nothing from the past")
+            if p.evaluate("localStorage.getItem('ebp-milestone-seen')") != "1000000": pr.append("the first look remembers the milestone reached")
+            # As if this browser last saw the first-payment milestone, before the shop crossed a million.
+            p.evaluate("localStorage.setItem('ebp-milestone-seen', '1')")
+            p.reload(); p.wait_for_timeout(700)
+            if not p.is_visible("#milestone"): pr.append("a new milestone is celebrated on Home"); return
+            want(pr, "the milestone, in words", p.inner_text("#milestone"), "1,000,000 sats received!")
+            if p.locator(".confetti i").count() < 20: pr.append("confetti falls")
+            p.click("#milestone-close"); p.wait_for_timeout(200)
+            if p.is_visible("#milestone"): pr.append("Nice! puts it away")
+            p.reload(); p.wait_for_timeout(700)
+            if p.is_visible("#milestone"): pr.append("each milestone is celebrated once")
+        ok &= run_case(pw, "Home: a new milestone of money received is celebrated once, never the past", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64, "milestone_sats": 1000000}), c_milestone)
         ok &= run_case(pw, "Home: no received line before the first payment", received_handler_for({"renewals_waiting": 0, "received_sats_total": 0, "payments_counted": 0}), c_no_received)
         ok &= run_case(pw, "Home: no received line from an older server that does not send it", received_handler_for({"renewals_waiting": 0}), c_no_received)
         ok &= run_case(pw, "transfers: no waiting line without a renewal", wait_handler_for(True, 0, None), c_nowait)

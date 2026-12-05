@@ -6299,6 +6299,10 @@ async fn home_gets_the_total_received_from_counted_payments_only() {
     let st = status().await;
     assert_eq!(st["counters"]["received_sats_total"], 0);
     assert_eq!(st["counters"]["payments_counted"], 0);
+    assert_eq!(
+        st["counters"]["milestone_sats"], 0,
+        "no milestone before the first payment"
+    );
 
     state
         .db
@@ -6343,6 +6347,10 @@ async fn home_gets_the_total_received_from_counted_payments_only() {
         "the uncounted 5,000 is not in it"
     );
     assert_eq!(st["counters"]["payments_counted"], 2);
+    assert_eq!(
+        st["counters"]["milestone_sats"], 1,
+        "the first payment is the first milestone"
+    );
 }
 
 /// The shop's own look on the checkout page: a logo picture (checked by its first bytes, at most

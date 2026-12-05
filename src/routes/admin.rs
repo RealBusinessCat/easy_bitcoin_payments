@@ -282,6 +282,9 @@ pub async fn status(
                 // could not be counted is in unmatched_payments and not here). Home shows it.
                 "received_sats_total": count("SELECT COALESCE(SUM(amount_sats), 0) FROM payments")?,
                 "payments_counted": count("SELECT COUNT(*) FROM payments")?,
+                // The largest milestone reached (0, 1 for the first payment, 100,000, 500,000,
+                // then every million). Home celebrates each one once.
+                "milestone_sats": crate::milestones::reached(crate::milestones::received_total(conn)?),
             });
             // `sent_later`: the same rule as the transfers list (see `settlements`).
             let mut stmt = conn.prepare(

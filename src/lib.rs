@@ -28,6 +28,7 @@ pub mod invoice;
 pub mod invoice_ident;
 pub mod managed_barkd;
 pub mod manual_invoice;
+pub mod milestones;
 pub mod models;
 #[cfg(test)]
 mod money_properties;

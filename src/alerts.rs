@@ -149,6 +149,10 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
             "Your backup address was given up",
             "Your own address has worked for 30 days, so the free sslip.io backup address was given up. Your shop and admin page use your own address.",
         )),
+        "milestone" => Some((
+            "Your shop reached a new milestone",
+            "Open your dashboard, Home, to see it. (No amounts are sent in alerts.)",
+        )),
         "invoice_paid_late" => Some((
             "An invoice was paid late",
             "Money arrived for one of the invoices you made on the Invoices tab after it stopped taking payments. It is in your wallet. Open your dashboard, Invoices or Alerts, to see which one.",
@@ -177,7 +181,7 @@ pub fn notice_text(name: &str) -> Option<(&'static str, &'static str)> {
 /// normal priority, never the warning sign and loud buzz kept for things that need a look. Every
 /// other notice (and any new one, until it is listed here) stays a warning.
 pub fn notice_is_good_news(name: &str) -> bool {
-    matches!(name, "invoice_paid")
+    matches!(name, "invoice_paid" | "milestone")
 }
 
 /// A still-active problem is repeated at most this often.
@@ -831,6 +835,16 @@ async fn tick(
     let Some(topic) = topic else { return Ok(()) };
     let server = server?;
 
+    // A new milestone of money received (first payment, 100,000 sats, ...): queued as a notice,
+    // so it goes out with the others below. The first check only remembers where things stand.
+    db.call(|c| {
+        if crate::milestones::check_and_record(c)? {
+            store_notice(c, "milestone")?;
+        }
+        Ok(())
+    })
+    .await?;
+
     // One-off notices (a payout address change). A failed send is queued
     // again for the next check.
     flush_notices(db, &server, &topic).await?;
@@ -1089,6 +1103,19 @@ mod tests {
         assert_eq!(coin_expiry_warn_secs(Some(600)), COIN_EXPIRY_FLOOR_SECS);
         assert_eq!(coin_expiry_warn_secs(None), 2 * 3600);
         assert_eq!(coin_expiry_warn_secs(Some(0)), 2 * 3600);
+    }
+
+    #[test]
+    fn a_milestone_is_good_news_and_says_no_amount() {
+        assert!(notice_is_good_news("milestone"));
+        let (title, body) = notice_text("milestone").unwrap();
+        assert!(
+            !title
+                .chars()
+                .chain(body.chars())
+                .any(|c| c.is_ascii_digit()),
+            "alerts never carry amounts"
+        );
     }
 
     #[test]
