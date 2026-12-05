@@ -77,6 +77,10 @@ pub struct Facts {
     pub payout: Payout,
     /// This server is in live (real money) mode.
     pub live: bool,
+    /// The backup line is shown (the status endpoint looked up the last backup).
+    pub backup_checked: bool,
+    /// Seconds since a backup was last downloaded (Settings, Download a backup); `None` = never.
+    pub backup_age_secs: Option<i64>,
     /// Sats on the server too small to renew (under the wallet's minimum),
     /// and how long until they lapse; `None` = nothing too small.
     pub too_small_to_renew_sats: Option<i64>,
@@ -509,6 +513,7 @@ pub fn build(f: &Facts) -> Vec<Check> {
     }
 
     out.extend(plugin_check(f));
+    out.extend(backup_check(f));
 
     // Worst problems first; stable within a level.
     out.sort_by_key(|c| match c.level {
@@ -517,6 +522,62 @@ pub fn build(f: &Facts) -> Vec<Check> {
         Level::Ok => 2,
     });
     out
+}
+
+/// After this long without a fresh backup, Home asks for one.
+pub const BACKUP_STALE_DAYS: i64 = 14;
+
+/// How old the last backup is, on a real-money server. A backup lets the owner move to a new server
+/// if this one is lost (the copies the server keeps before updates sit on the same disk). Test servers
+/// get no line: there is no real money to lose.
+fn backup_check(f: &Facts) -> Option<Check> {
+    if !f.backup_checked || !f.live {
+        return None;
+    }
+    let steps = vec![
+        "Tap this line, or open Settings, Download a backup.".to_string(),
+        "Type your admin password and tap Download encrypted backup.".to_string(),
+        "Keep the file somewhere that is not this server: your phone's files, your computer or cloud storage."
+            .to_string(),
+    ];
+    let line = |level, title: String, detail: &str, steps: Vec<String>| Check {
+        id: "backup",
+        level,
+        title,
+        detail: detail.to_string(),
+        steps,
+    };
+    Some(match f.backup_age_secs {
+        None => line(
+            Level::Warn,
+            "You have not downloaded a backup yet".to_string(),
+            "A backup lets you carry on with a new server if this one is ever lost. It takes a minute.",
+            steps,
+        ),
+        Some(age) => {
+            let days = age.max(0) / 86_400;
+            let when = match days {
+                0 => "today".to_string(),
+                1 => "yesterday".to_string(),
+                d => format!("{d} days ago"),
+            };
+            if days > BACKUP_STALE_DAYS {
+                line(
+                    Level::Warn,
+                    format!("Your last backup is {days} days old"),
+                    "Payments, invoices and settings since then are not in it. Download a fresh one.",
+                    steps,
+                )
+            } else {
+                line(
+                    Level::Ok,
+                    format!("Backup downloaded {when}"),
+                    "Keep it somewhere that is not this server.",
+                    Vec::new(),
+                )
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -535,6 +596,44 @@ mod tests {
             price_age_secs: Some(60),
             ..Facts::default()
         }
+    }
+
+    #[test]
+    fn a_real_money_server_asks_for_a_backup_when_there_is_none_or_it_is_old() {
+        let mut f = healthy();
+        f.backup_checked = true;
+        assert!(
+            build(&f).iter().all(|c| c.id != "backup"),
+            "test servers: no line"
+        );
+        f.live = true;
+        let never = build(&f);
+        let line = find(&never, "backup");
+        assert_eq!(line.level, Level::Warn);
+        assert_eq!(line.title, "You have not downloaded a backup yet");
+        assert_eq!(line.steps.len(), 3);
+        f.backup_age_secs = Some(3_600);
+        let c = build(&f);
+        assert_eq!(find(&c, "backup").level, Level::Ok);
+        assert_eq!(find(&c, "backup").title, "Backup downloaded today");
+        f.backup_age_secs = Some(86_400 + 60);
+        assert_eq!(
+            find(&build(&f), "backup").title,
+            "Backup downloaded yesterday"
+        );
+        f.backup_age_secs = Some(BACKUP_STALE_DAYS * 86_400 + 3_600);
+        let c = build(&f);
+        assert_eq!(find(&c, "backup").level, Level::Ok, "14 days is still fine");
+        assert_eq!(find(&c, "backup").title, "Backup downloaded 14 days ago");
+        f.backup_age_secs = Some(23 * 86_400);
+        let c = build(&f);
+        assert_eq!(find(&c, "backup").level, Level::Warn);
+        assert_eq!(find(&c, "backup").title, "Your last backup is 23 days old");
+        f.backup_checked = false;
+        assert!(
+            build(&f).iter().all(|c| c.id != "backup"),
+            "not looked up: no line"
+        );
     }
 
     #[test]

@@ -1048,7 +1048,7 @@ function loadHome() {
     // renew coins by itself, and its balance figure does not always show it).
     IN_ROUND = { sats: Number(w.in_round_sats || 0), coins: Number(w.in_round_coins || 0) };
     SWEEP_WAITS = !!(s.payout_set && (Number((s.counters || {}).renewals_waiting || 0) > 0 || IN_ROUND.sats > 0) && Number(w.offchain_sats || 0) + Number(w.in_transit_sats || 0) > 0);
-    var go = { late: "alerts", webhooks: "hooks", reserve: "set" };
+    var go = { late: "alerts", webhooks: "hooks", reserve: "set", backup: "backup" };
     var sym = { ok: "\u2713 ", warn: "! ", bad: "\u2715 " };
     // One summary line first: all good, or how many things need a look. Problems come first.
     var checks = (s.checks || []).slice(), bad = checks.filter(function (k) { return k.level !== "ok"; }).length;
@@ -1072,7 +1072,12 @@ function loadHome() {
         });
         d.appendChild(ol);
       }
-      if (go[k.id] && k.level !== "ok") { d.style.cursor = "pointer"; d.addEventListener("click", function () { show(go[k.id]); }); }
+      if (go[k.id] && k.level !== "ok") {
+        d.style.cursor = "pointer";
+        d.addEventListener("click", function () {
+          if (go[k.id] === "backup") { show("set"); openFold("fold-backup"); } else show(go[k.id]);
+        });
+      }
       if (k.id === "transfer_unknown") {
         // The server could not tell whether a transfer went out. The owner checks their own
         // wallet and says which; nothing is sent until then, so nothing can be sent twice.

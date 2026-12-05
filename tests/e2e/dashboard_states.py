@@ -469,6 +469,24 @@ def main():
             p.reload(); p.wait_for_timeout(700)
             if p.is_visible("#milestone"): pr.append("each milestone is celebrated once")
         ok &= run_case(pw, "Home: a new milestone of money received is celebrated once, never the past", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64, "milestone_sats": 1000000}), c_milestone)
+        def backup_handler(path, req, calls):
+            if path == "/api/v1/admin/status":
+                line = {"id": "backup", "level": "warn", "title": "Your last backup is 23 days old",
+                        "detail": "Payments, invoices and settings since then are not in it. Download a fresh one.",
+                        "steps": ["Tap this line, or open Settings, Download a backup.", "Type your admin password and tap Download encrypted backup.", "Keep the file somewhere that is not this server: your phone's files, your computer or cloud storage."]}
+                return 200, {"checks": [line], "counters": {}, "wallet": {}, "mode": "live", "usd_per_btc": 67000}
+            return signed_in(path, req, calls)
+        def c_backup(p, pr, calls):
+            p.wait_for_timeout(500)
+            line = p.locator(".check", has_text="Your last backup is 23 days old")
+            if not line.count(): pr.append("Home shows how old the last backup is"); return
+            t = line.first.inner_text()
+            want(pr, "what to do, in steps", t, "Download encrypted backup")
+            want(pr, "the summary counts it", p.inner_text(".hsum"), "1 thing needs a look")
+            line.first.click(); p.wait_for_timeout(400)
+            if not p.is_visible("#v-set"): pr.append("tapping the line goes to Settings")
+            if not p.evaluate("document.getElementById('fold-backup').open"): pr.append("with Download a backup open")
+        ok &= run_case(pw, "Home: an old backup is a yellow line that opens Download a backup", backup_handler, c_backup)
         ok &= run_case(pw, "Home: no received line before the first payment", received_handler_for({"renewals_waiting": 0, "received_sats_total": 0, "payments_counted": 0}), c_no_received)
         ok &= run_case(pw, "Home: no received line from an older server that does not send it", received_handler_for({"renewals_waiting": 0}), c_no_received)
         ok &= run_case(pw, "transfers: no waiting line without a renewal", wait_handler_for(True, 0, None), c_nowait)

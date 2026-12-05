@@ -441,6 +441,19 @@ pub async fn status(
     )
     .is_none();
     facts.live = state.config.mode == "live";
+    // How old the last downloaded backup is (Settings, Download a backup writes it to the log).
+    facts.backup_checked = true;
+    facts.backup_age_secs = state
+        .db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT MAX(created_at) FROM audit_log WHERE action = 'admin.backup_downloaded'",
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            )?)
+        })
+        .await?
+        .map(|t| crate::util::now_unix() - t);
     facts.payout_delay_floored = state.config.payout_delay_is_floored();
     facts.transfer_unknown = state
         .db
