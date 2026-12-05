@@ -317,7 +317,8 @@ var UPD_REASONS = {
   no_running_version: "The helper could not read which version runs now, so it refused (it never skips the check against going backwards). Try again in a minute.",
   arch: "The signed image is only built for x86-64 servers. Update from the Console: run cd /opt/ebp, then ./scripts/update.sh --from-source.",
   checkout_failed: "The EBP folder could not switch to the release's files (it may have local changes). Update from the Console to see why.",
-  start_failed: "The new version did not start, so the old image setting was put back. In the Console run ./scripts/start.sh, then ask for help."
+  start_failed: "The new version did not start, so the old image setting was put back. In the Console run ./scripts/start.sh, then ask for help.",
+  unexpected: "The update helper stopped before it finished. Try again in a minute."
 };
 function updReason(code) { return UPD_REASONS[code] || ("The update helper stopped (" + (code || "unknown reason") + ")."); }
 function updLink(text, href) { var a = el("a", text); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; }
@@ -343,6 +344,66 @@ function renderVersionRow(v) {
   r.appendChild(right);
   var old = $("version-row"); if (old && old.parentNode) old.parentNode.removeChild(old);
   h.appendChild(r);
+  var oldv = $("verify-line"); if (oldv && oldv.parentNode) oldv.parentNode.removeChild(oldv);
+  var vl = verifyLine(v); if (vl) h.appendChild(vl);
+}
+
+// "Is this server running exactly its signed release?" The update helper (outside EBP) compares
+// the image that is running with the one this project's release workflow signed for this
+// version, and checks that signature. Only when the owner asks; it changes nothing.
+var VER = { timer: null, until: 0, id: "" };
+function verifyLine(v) {
+  if (!v.helper_can_verify) return null;
+  var st = v.verify_status && v.verify_status.version === v.current ? v.verify_status : null;
+  var box = el("div", "", "check verify"); box.id = "verify-line";
+  var btn = el("button", st ? "Check again" : "Check that this server runs the real release", "linkish"); btn.type = "button"; btn.id = "verify-start";
+  btn.addEventListener("click", verifyStart);
+  var fresh = st && st.state === "checking" && (Date.now() / 1000 - st.at) < 300;
+  if (st && st.state === "checking" && !fresh && !VER.timer) st = { state: "failed", code: "unexpected", digest: "", at: st.at };
+  if (VER.timer || fresh) {
+    box.appendChild(el("div", "Checking that this server runs its signed release. This takes up to a minute.", "muted"));
+    if (!VER.timer) verifyPoll();
+    return box;
+  }
+  if (!st) { box.appendChild(btn); return box; }
+  var short = st.digest ? " (image " + st.digest.slice(0, 15) + "\u2026" + st.digest.slice(-6) + ")" : "";
+  if (st.state === "verified") {
+    box.appendChild(el("div", "\u2713 Runs exactly the signed " + v.current + " release" + short, "ok"));
+    box.appendChild(el("div", "Checked " + new Date(st.at * 1000).toLocaleString() + ". A signature shows who built it, not that it has no bugs.", "muted"));
+  } else if (st.code === "running_mismatch") {
+    box.appendChild(el("div", "\u2715 This server is NOT running the signed " + v.current + " release", "bad"));
+    box.appendChild(el("div", "Something changed the program this server runs. Pause new payments (Settings, Pause payments), do not change any settings, and ask for help.", "muted"));
+  } else if (st.code === "built_locally") {
+    box.appendChild(el("div", "This server runs a copy built on this computer, so there is no signed release to compare it with.", "muted"));
+  } else {
+    box.appendChild(el("div", "! The check could not finish", "warn"));
+    box.appendChild(el("div", st.code === "not_running" ? "The payment server was not running." : updReason(st.code), "muted"));
+  }
+  box.appendChild(btn);
+  return box;
+}
+function verifyStart() {
+  var b = $("verify-start"); if (b) b.disabled = true;
+  api("POST", "/admin/update/verify", {}).then(function (r) {
+    VER.id = (r && r.request_id) || ""; VER.until = Date.now() + 180000;
+    verifyPoll();
+    loadVersion();
+  }).catch(function (e) {
+    var l = $("verify-line"); if (b) b.disabled = false;
+    if (l) { var m = el("div", e.message, "bad"); l.appendChild(m); }
+  });
+}
+function verifyPoll() {
+  if (VER.timer) clearTimeout(VER.timer);
+  VER.timer = setTimeout(function () {
+    VER.timer = null;
+    api("GET", "/api/v1/admin/version").then(function (v) {
+      var st = v.verify_status;
+      var waiting = Date.now() < VER.until && (!st || st.state === "checking" || (VER.id && st.request_id && st.request_id !== VER.id));
+      if (waiting) { VER.timer = setTimeout(function () { VER.timer = null; verifyPoll(); }, 0); }
+      renderVersionRow(v);
+    }).catch(function () { /* try again on the next look at Home */ });
+  }, 3000);
 }
 
 function renderUpdate(v) {

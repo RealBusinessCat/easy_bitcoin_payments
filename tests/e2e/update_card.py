@@ -251,6 +251,63 @@ def main():
             want(pr, "checked version", t, "check version " + NEW)
             if "203.0.113.9" in t: pr.append("a sign-in line must not show its detail")
         ok &= run_case(pw, "security activity: update lines name the version and digest", activity, c_activity)
+
+        # The running-release check under the Version row (helper version 2 and newer).
+        def vst(state, code="ok", version=CUR, at=None):
+            return {"state": state, "code": code, "request_id": "ab" * 8, "running": version, "version": version,
+                    "digest": "sha256:" + "e" * 64, "commit": COMMIT, "run_url": "", "at": at or int(time.time())}
+        def verify_flow():
+            st = {"n": 0}
+            def h(path, req, calls):
+                if path == "/admin/update/verify":
+                    st["n"] = 1; return 200, {"request_id": "ab" * 8}
+                if path == "/api/v1/admin/version":
+                    v = version(helper=2, available=False); v["helper_can_verify"] = True
+                    if st["n"] == 1: v["verify_status"] = vst("checking"); st["n"] = 2
+                    elif st["n"] >= 2: v["verify_status"] = vst("verified")
+                    return 200, v
+                return None
+            return h
+        def c_verify(p, pr, calls):
+            if not p.is_visible("#verify-start"): pr.append("a button to check the running release"); return
+            want(pr, "button", p.inner_text("#verify-start"), "Check that this server runs the real release")
+            p.click("#verify-start"); p.wait_for_timeout(500)
+            if not [c for c in calls if c[1] == "/admin/update/verify"]: pr.append("the button asks the helper")
+            want(pr, "while it checks", p.inner_text("#verify-line"), "Checking that this server runs its signed release")
+            p.wait_for_timeout(7000)
+            t = p.inner_text("#verify-line")
+            want(pr, "the answer", t, "Runs exactly the signed " + CUR + " release")
+            want(pr, "which image", t, "sha256:eeeeeeee")
+            want(pr, "honest about what it shows", t, "not that it has no bugs")
+        ok &= run_case(pw, "verify: the running release is checked on request and confirmed", verify_flow(), c_verify)
+        def answer(status, helper=2):
+            def h(path, req, calls):
+                if path == "/api/v1/admin/version":
+                    v = version(helper=helper, available=False); v["helper_can_verify"] = helper >= 2; v["verify_status"] = status
+                    return 200, v
+                return None
+            return h
+        def c_mismatch(p, pr, calls):
+            t = p.inner_text("#verify-line") if p.is_visible("#verify-line") else ""
+            want(pr, "a red line", t, "This server is NOT running the signed " + CUR + " release")
+            want(pr, "what to do", t, "Pause new payments")
+            if not p.locator("#verify-line .bad").count(): pr.append("shown as a problem (red)")
+        ok &= run_case(pw, "verify: a different running image is a red line with what to do", answer(vst("refused", "running_mismatch")), c_mismatch)
+        def c_local(p, pr, calls):
+            want(pr, "said plainly, not called wrong", p.inner_text("#verify-line"), "built on this computer")
+            if p.locator("#verify-line .bad").count(): pr.append("a local build is not a red line")
+        ok &= run_case(pw, "verify: a server built on its own computer is said plainly", answer(vst("refused", "built_locally")), c_local)
+        def c_stale(p, pr, calls):
+            t = p.inner_text("#verify-line") if p.is_visible("#verify-line") else ""
+            if "Runs exactly" in t: pr.append("an answer about an older version is not shown as today's")
+            want(pr, "offers a fresh check", t, "Check that this server runs the real release")
+        ok &= run_case(pw, "verify: an answer from before the last update is not shown", answer(vst("verified", version="0.2.0")), c_stale)
+        def c_stuck(p, pr, calls):
+            want(pr, "a check that never finished says so", p.inner_text("#verify-line"), "The check could not finish")
+        ok &= run_case(pw, "verify: a check left unfinished long ago says so", answer(vst("checking", at=int(time.time()) - 3600)), c_stuck)
+        def c_old_helper(p, pr, calls):
+            if p.locator("#verify-line").count(): pr.append("an older helper cannot check, so no button")
+        ok &= run_case(pw, "verify: an older helper offers no check", answer(None, helper=1), c_old_helper)
     sys.exit(0 if ok else 1)
 
 

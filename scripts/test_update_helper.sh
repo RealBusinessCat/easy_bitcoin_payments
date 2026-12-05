@@ -33,6 +33,9 @@ new_sandbox() {
 #!/usr/bin/env bash
 case "$*" in
   *"exec -T ebp curl"*) [ -n "${FAKE_RUNNING:-}" ] && echo "{\"status\":\"ok\",\"version\":\"$FAKE_RUNNING\"}"; exit 0 ;;
+  *"compose ps -q ebp"*) echo "c0ffee"; exit 0 ;;
+  *"inspect --format {{.Image}} c0ffee"*) echo "sha256:img"; exit 0 ;;
+  *"image inspect"*) echo "${FAKE_RUNNING_DIGESTS:-}"; exit 0 ;;
 esac
 exit 0
 F
@@ -156,6 +159,26 @@ request 'junk'; helper
 [ "$(cat "$work/victim")" = keep ] || fail "status write followed a symlink"
 [ ! -L updates/status/status.json ] || fail "status.json is still a symlink"
 echo "ok  status writes never follow a symlink"
+done_sandbox
+
+# "verify": is the running server exactly its signed release? Answered in verify.json, and the
+# update card's status.json is left alone.
+new_sandbox; export FAKE_RUNNING="0.2.1-rc1" FAKE_RUNNING_DIGESTS="$REF_OK"
+printf '%s\n' '{"state":"done","code":"ok","request_id":"","running":"","version":"0.2.1-rc1","digest":"","commit":"","run_url":"","at":1}' > updates/status/status.json
+request "{\"action\":\"verify\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+v() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' updates/status/verify.json "$1"; }
+[ "$(v state)" = verified ] && [ "$(v code)" = ok ] || fail "verify: $(cat updates/status/verify.json)"
+[ "$(v digest)" = "$DIGEST_OK" ] || fail "verify names the digest it checked"
+[ "$(field state)" = "done" ] || fail "verify must not touch the update card's status: $(status)"
+[ ! -e updates/inbox/request.json ] || fail "verify request not used up"
+[ ! -f "$work/start.log" ] || fail "verify restarted the server"
+grep -q '"helper_version":2' updates/status/helper.json || fail "helper version 2 announces verify"
+echo "ok  verify: answered in its own file, nothing changed, update status untouched"
+FAKE_RUNNING_DIGESTS="ghcr.io/reya01/easy_bitcoin_payments@sha256:$(rep d 64)"
+export FAKE_RUNNING_DIGESTS
+request "{\"action\":\"verify\",\"version\":\"0.2.1-rc1\",\"id\":\"$ID\"}"; helper
+[ "$(v state)" = refused ] && [ "$(v code)" = running_mismatch ] || fail "verify mismatch: $(cat updates/status/verify.json)"
+echo "ok  verify: a different running image is reported"
 done_sandbox
 
 echo "update helper tests passed"

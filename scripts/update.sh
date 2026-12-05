@@ -8,6 +8,7 @@
 #   ./scripts/update.sh 0.2.1-rc1              # signed image, about a minute
 #   ./scripts/update.sh --check 0.2.1-rc1      # only check it, change nothing
 #   ./scripts/update.sh --from-source 0.2.1-rc1  # build it yourself (slow, fully independent)
+#   ./scripts/update.sh --verify-running       # is the server running exactly its signed release?
 #
 # The update helper (scripts/update-helper.sh) runs this same script when the owner
 # presses Update on the admin page's Home tab. It sets EBP_UPDATE_STATUS so each
@@ -144,6 +145,96 @@ pinned_cosign_ok() {
     && ./scripts/get-cosign.sh --verify-local >/dev/null 2>&1
 }
 
+# Check the image's signature: it must have been built and signed by this project's release
+# workflow for exactly this tag and the tag's commit. Dies (with a status) if not; on success
+# sets S_COMMIT and S_RUN_URL. Used for updating and for checking the running server.
+verify_signature() {
+  local tag="$1" ref="$2"
+  local cosign=""
+  if pinned_cosign_ok; then
+    cosign=./bin/cosign
+  else
+    say "Getting the signature checker (cosign) once, checked against a pinned fingerprint..."
+    if [ -x ./scripts/get-cosign.sh ] && ./scripts/get-cosign.sh >/dev/null 2>&1 && pinned_cosign_ok; then
+      cosign=./bin/cosign
+    elif command -v cosign >/dev/null 2>&1; then
+      cosign="$(command -v cosign)"
+      say "Could not get the pinned signature checker, so using the cosign already installed on this computer ($cosign)."
+    else
+      die "the signature checker 'cosign' could not be set up automatically (it needs internet). Install it yourself (https://docs.sigstore.dev/cosign/system_config/installation/) and run this again." no_cosign
+    fi
+  fi
+  local identity="https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${tag}"
+  # The files in this folder must come from the very commit the image was built from.
+  # So the tag's commit is read first, and the signature is checked FOR that commit:
+  # cosign refuses the image unless its certificate names exactly that commit. (The
+  # certificate's commit is not printed by every cosign version or signature format,
+  # so asking cosign to enforce it is the check that works for all of them.)
+  git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub" fetch_failed
+  local want_sha built_sha
+  want_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
+  [ -n "$want_sha" ] || die "the release files for $tag are not on GitHub (no such tag)" no_tag
+  say "Checking the signature (this asks the public Sigstore service, so it needs internet)..."
+  local out
+  if ! out="$("$cosign" verify "$ref" \
+        --certificate-identity "$identity" \
+        --certificate-oidc-issuer "$OIDC_ISSUER" \
+        --certificate-github-workflow-sha "$want_sha" 2>/dev/null)"; then
+    # Say which of the two things failed: the signature itself, or the commit.
+    if "$cosign" verify "$ref" \
+        --certificate-identity "$identity" \
+        --certificate-oidc-issuer "$OIDC_ISSUER" >/dev/null 2>&1; then
+      die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
+    fi
+    die "the signature check FAILED for $ref. This image was not signed by this project's release workflow for $tag. It was not used. If you are sure a release exists, try again in a few minutes; otherwise do not update and tell the project." signature_failed
+  fi
+  # Cosign accepted the image for exactly this commit. If it also prints the commit
+  # (older signature format), that must agree too.
+  built_sha="$want_sha"
+  local printed
+  printed="$(printf '%s' "$out" | sed -n 's/.*"githubWorkflowSha" *: *"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
+  if [ -n "$printed" ] && [ "$printed" != "$want_sha" ]; then
+    die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
+  fi
+  S_COMMIT="$built_sha"
+  S_RUN_URL="$(printf '%s' "$out" | grep -Eo "https://github\.com/${REPO}/actions/runs/[0-9]+(/attempts/[0-9]+)?" | head -n 1 || true)"
+}
+
+# For the Home tab's "running the real release" line: is the image this server runs exactly
+# the one this project's release workflow signed for the version it says it runs? Reads only;
+# changes nothing. (It can catch a swapped or changed image. It cannot protect against someone
+# who controls this whole computer, who could change this script too.)
+verify_running_server() {
+  local now=""
+  now="$(running_version)"
+  S_RUNNING="$now"
+  [ -n "$now" ] || die "could not read the version this server runs now (is it running?)" no_running_version
+  printf '%s' "$now" | grep -Eq "$VERSION_RE" || die "the running version does not look like a version" bad_version
+  S_VERSION="$now"
+  local tag="v$now"
+  local ref
+  ref="$(curl -fsSL -m 30 --max-filesize 2000 "https://github.com/${REPO}/releases/download/${tag}/IMAGE_DIGEST" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+  [ -n "$ref" ] || die "could not download the image address for $tag (no such release, or no internet)" no_digest
+  printf '%s' "$ref" | grep -Eq "^${IMAGE_REPO//./\\.}@sha256:[0-9a-f]{64}$" || die "the image address for $tag is not in the expected form" bad_digest
+  S_DIGEST="${ref#*@}"
+  # What is running: the image of the ebp container, by the registry address it was pulled by.
+  local cid="" img="" digests=""
+  cid="$(docker compose ps -q ebp 2>/dev/null | head -n 1 || true)"
+  [ -n "$cid" ] || die "the payment server is not running" not_running
+  img="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
+  digests="$(docker image inspect --format '{{join .RepoDigests " "}}' "$img" 2>/dev/null || true)"
+  if [ -z "$digests" ]; then
+    die "this server runs an image built on this computer, not a downloaded release, so there is nothing signed to compare it with" built_locally
+  fi
+  case " $digests " in
+    *" $ref "*) ;;
+    *) die "this server does NOT run the signed image for $now. Something changed it. Pause new payments and ask for help." running_mismatch ;;
+  esac
+  verify_signature "$tag" "$ref"
+  status verified ok
+  say "This server runs exactly the image this project's release workflow signed for $now ($S_DIGEST)."
+}
+
 usage() {
   sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
@@ -151,13 +242,14 @@ usage() {
 main() {
   cd "$(dirname "$0")/.."
 
-  local check_only="" assume_yes="" from_source="" allow_unknown="" version="" expect_digest=""
+  local check_only="" assume_yes="" from_source="" allow_unknown="" version="" expect_digest="" verify_running=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --check) check_only=1 ;;
       --yes) assume_yes=1 ;;
       --from-source) from_source=1 ;;
       --allow-unknown-running-version) allow_unknown=1 ;;
+      --verify-running) verify_running=1 ;;
       --expect-digest)
         shift
         [ "$#" -gt 0 ] || die "--expect-digest needs a value like sha256:..." bad_request
@@ -175,6 +267,12 @@ main() {
   if [ -n "$STATUS_FILE" ]; then
     [ -z "$allow_unknown" ] || die "the update helper never skips the downgrade check" not_allowed
     [ -z "$from_source" ] || die "the update helper only installs the signed image" not_allowed
+  fi
+
+  if [ -n "$verify_running" ]; then
+    [ -z "$version" ] || die "--verify-running takes no version: it checks the version running now" bad_request
+    verify_running_server
+    exit 0
   fi
 
   if [ -z "$version" ]; then
@@ -233,54 +331,8 @@ main() {
   fi
 
   # 3. The signature.
-  local cosign=""
-  if pinned_cosign_ok; then
-    cosign=./bin/cosign
-  else
-    say "Getting the signature checker (cosign) once, checked against a pinned fingerprint..."
-    if [ -x ./scripts/get-cosign.sh ] && ./scripts/get-cosign.sh >/dev/null 2>&1 && pinned_cosign_ok; then
-      cosign=./bin/cosign
-    elif command -v cosign >/dev/null 2>&1; then
-      cosign="$(command -v cosign)"
-      say "Could not get the pinned signature checker, so using the cosign already installed on this computer ($cosign)."
-    else
-      die "the signature checker 'cosign' could not be set up automatically (it needs internet). Install it yourself (https://docs.sigstore.dev/cosign/system_config/installation/) and run this again." no_cosign
-    fi
-  fi
-  local identity="https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${tag}"
-  # The files in this folder must come from the very commit the image was built from.
-  # So the tag's commit is read first, and the signature is checked FOR that commit:
-  # cosign refuses the image unless its certificate names exactly that commit. (The
-  # certificate's commit is not printed by every cosign version or signature format,
-  # so asking cosign to enforce it is the check that works for all of them.)
-  git fetch -q --tags origin 2>/dev/null || die "could not fetch the release files from GitHub" fetch_failed
-  local want_sha built_sha
-  want_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
-  [ -n "$want_sha" ] || die "the release files for $tag are not on GitHub (no such tag)" no_tag
-  say "Checking the signature (this asks the public Sigstore service, so it needs internet)..."
-  local out
-  if ! out="$("$cosign" verify "$ref" \
-        --certificate-identity "$identity" \
-        --certificate-oidc-issuer "$OIDC_ISSUER" \
-        --certificate-github-workflow-sha "$want_sha" 2>/dev/null)"; then
-    # Say which of the two things failed: the signature itself, or the commit.
-    if "$cosign" verify "$ref" \
-        --certificate-identity "$identity" \
-        --certificate-oidc-issuer "$OIDC_ISSUER" >/dev/null 2>&1; then
-      die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
-    fi
-    die "the signature check FAILED for $ref. This image was not signed by this project's release workflow for $tag. It was not used. If you are sure a release exists, try again in a few minutes; otherwise do not update and tell the project." signature_failed
-  fi
-  # Cosign accepted the image for exactly this commit. If it also prints the commit
-  # (older signature format), that must agree too.
-  built_sha="$want_sha"
-  local printed
-  printed="$(printf '%s' "$out" | sed -n 's/.*"githubWorkflowSha" *: *"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
-  if [ -n "$printed" ] && [ "$printed" != "$want_sha" ]; then
-    die "the tag $tag points at a different commit than the one the image was built from. Something is wrong; do not update." commit_mismatch
-  fi
-  S_COMMIT="$built_sha"
-  S_RUN_URL="$(printf '%s' "$out" | grep -Eo "https://github\.com/${REPO}/actions/runs/[0-9]+(/attempts/[0-9]+)?" | head -n 1 || true)"
+  verify_signature "$tag" "$ref"
+  local built_sha="$S_COMMIT"
 
   # 4. Show everything, then ask.
   say

@@ -103,6 +103,11 @@ pub async fn version(
         // its last answer. Read-only here; see routes/update_helper.rs.
         "helper_version": crate::updates::helper_installed(),
         "helper_status": crate::updates::helper_status(),
+        // "Is this server running exactly its signed release?": whether the helper can
+        // answer, and its last answer (status/verify.json).
+        "helper_can_verify": crate::updates::helper_installed()
+            .is_some_and(|v| v >= crate::updates::HELPER_VERIFY_VERSION),
+        "verify_status": crate::updates::helper_verify(),
         "repo_url": crate::updates::REPO_URL,
     })))
 }

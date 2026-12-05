@@ -34,6 +34,9 @@ case "$*" in
   *"exec -T ebp curl"*)
     [ -n "${FAKE_RUNNING:-}" ] && echo "{\"status\":\"ok\",\"version\":\"$FAKE_RUNNING\"}"
     exit 0 ;;
+  *"compose ps -q ebp"*) [ "${FAKE_NOT_RUNNING:-}" = 1 ] || echo "c0ffee"; exit 0 ;;
+  *"inspect --format {{.Image}} c0ffee"*) echo "sha256:img"; exit 0 ;;
+  *"image inspect"*) echo "${FAKE_RUNNING_DIGESTS:-}"; exit 0 ;;
 esac
 exit 0
 F
@@ -235,4 +238,34 @@ grep -q 'compose build ebp' "$FAKE_LOG" || fail "no image chosen: should build f
 rm -f .env
 EBP_REQUIRE_PREBUILT=1 PATH="$sandbox2/bin:$PATH" ./scripts/start.sh >/dev/null 2>&1 && fail "required a signed image but built anyway"
 echo "ok  start.sh never swaps a failed download for a build"
+# The running server's release check (--verify-running): reads only, changes nothing.
+verify() { new_sandbox; export FAKE_RUNNING="0.2.1-rc1"; unset FAKE_NOT_RUNNING FAKE_RUNNING_DIGESTS; "$@"; }
+vstatus() { # run --verify-running with a status file; print its state and code
+  PATH="$work/bin:$PATH" EBP_UPDATE_STATUS="$work/verify.json" ./scripts/update.sh --verify-running >/dev/null 2>&1 || true
+  sed -n 's/.*"state":"\([a-z_]*\)","code":"\([a-z_]*\)".*/\1 \2/p' "$work/verify.json"
+}
+verify export FAKE_RUNNING_DIGESTS="other.example/x@sha256:$(rep b 64) $REF_OK"
+[ "$(vstatus)" = "verified ok" ] || fail "the signed image running was not confirmed: $(cat "$work/verify.json")"
+grep -q -- "--certificate-github-workflow-sha $FAKE_SHA" "$work/cosign.log" || fail "verify did not check the signature for the tag's commit"
+no_change verify-ok; echo "ok  verify: the signed image running is confirmed, its signature checked"
+rm -rf "$work"; trap - EXIT
+verify export FAKE_RUNNING_DIGESTS="ghcr.io/reya01/easy_bitcoin_payments@sha256:$(rep c 64)"
+[ "$(vstatus)" = "refused running_mismatch" ] || fail "a different image was not caught: $(cat "$work/verify.json")"
+[ ! -f "$work/cosign.log" ] || fail "no signature check is needed to know it is a different image"
+no_change verify-mismatch; echo "ok  verify: a different image is caught"
+rm -rf "$work"; trap - EXIT
+verify export FAKE_RUNNING_DIGESTS=""
+[ "$(vstatus)" = "refused built_locally" ] || fail "a locally built image was not said: $(cat "$work/verify.json")"
+echo "ok  verify: an image built on the computer is said, not called wrong"
+rm -rf "$work"; trap - EXIT
+verify export FAKE_RUNNING_DIGESTS="$REF_OK" FAKE_COSIGN_FAIL=1
+[ "$(vstatus)" = "refused signature_failed" ] || fail "a bad signature was not caught: $(cat "$work/verify.json")"
+echo "ok  verify: a bad signature on the release is caught"
+rm -rf "$work"; trap - EXIT
+verify export FAKE_NOT_RUNNING=1
+[ "$(vstatus)" = "refused not_running" ] || fail "a stopped server was not said: $(cat "$work/verify.json")"
+out="$(run --verify-running 0.2.1-rc1)"; printf '%s' "$out" | grep -q "takes no version" || fail "verify with a version should be refused: $out"
+echo "ok  verify: a stopped server is said; a version argument is refused"
+rm -rf "$work"; trap - EXIT
+
 echo "update.sh tests passed"

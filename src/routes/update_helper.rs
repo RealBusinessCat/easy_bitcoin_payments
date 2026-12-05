@@ -199,6 +199,30 @@ pub async fn apply(
     Ok(Json(json!({ "request_id": id })))
 }
 
+/// `POST /admin/update/verify` — ask the helper whether the server runs exactly the
+/// image this project's release workflow signed for the version it runs. Reads only:
+/// the helper changes nothing, and the answer comes back in `verify_status` on
+/// `GET /api/v1/admin/version`. Needs helper version 2 or newer.
+pub async fn verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    require_session(&state, &headers).await?;
+    match updates::helper_installed() {
+        None => return Err(not_installed()),
+        Some(v) if v < updates::HELPER_VERIFY_VERSION => {
+            return Err(AppError::Conflict(
+                "The update helper on this server is too old for this check. Update once from Home, then try again."
+                    .into(),
+            ))
+        }
+        Some(_) => {}
+    }
+    let id =
+        updates::write_request("verify", updates::CURRENT, None).map_err(|_| not_installed())?;
+    Ok(Json(json!({ "request_id": id })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

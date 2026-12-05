@@ -10,6 +10,8 @@
 #       -> runs  ./scripts/update.sh --check VERSION          (changes nothing)
 #   {"action":"apply","version":"0.2.2-rc1","digest":"sha256:<64 hex>","id":"<hex>"}
 #       -> runs  ./scripts/update.sh --yes --expect-digest DIGEST VERSION
+#   {"action":"verify","version":"0.2.2-rc1","id":"<hex>"}
+#       -> runs  ./scripts/update.sh --verify-running  (changes nothing; answer in status/verify.json)
 #
 # Every safety check lives in update.sh, unchanged: the cosign signature must come
 # from this project's release workflow for exactly that tag, the tag's commit must
@@ -30,13 +32,14 @@
 # script as it runs. Wrapping everything in main makes bash read it all first.
 set -euo pipefail
 
-HELPER_VERSION=1
+# 2: also "verify" (is the running server exactly its signed release?), answered in verify.json.
+HELPER_VERSION=2
 
 main() {
   cd "$(dirname "$0")/.."
   local dir="${EBP_UPDATES_DIR:-$PWD/updates}"
   local inbox="$dir/inbox" outdir="$dir/status"
-  local req="$inbox/request.json" status_file="$outdir/status.json"
+  local req="$inbox/request.json" status_file="$outdir/status.json" verify_file="$outdir/verify.json"
   [ -d "$inbox" ] && [ -d "$outdir" ] || { echo "update helper: $inbox or $outdir is missing (run scripts/install-update-helper.sh)" >&2; exit 1; }
 
   # One run at a time.
@@ -73,6 +76,17 @@ main() {
       EBP_UPDATE_STATUS="$status_file" EBP_UPDATE_REQUEST_ID="$id" \
         ./scripts/update.sh --yes --expect-digest "$digest" "$version" > "$log" 2>&1 < /dev/null || true
       ;;
+    verify)
+      # Its own answer file, so a check never hides the update card's last answer.
+      write_status "$verify_file" checking ok "$id" "$version"
+      EBP_UPDATE_STATUS="$verify_file" EBP_UPDATE_REQUEST_ID="$id" \
+        ./scripts/update.sh --verify-running > "$log" 2>&1 < /dev/null || true
+      if grep -q '"state":"checking"' "$verify_file" 2>/dev/null; then
+        write_status "$verify_file" failed unexpected "$id" "$version"
+      fi
+      chmod 0644 "$log" 2>/dev/null || true
+      exit 0
+      ;;
     *)
       write_status "$status_file" refused bad_request "$id" ""
       exit 0
@@ -108,7 +122,7 @@ try:
         sys.exit(1)
     action, version, rid = d.get("action"), d.get("version"), d.get("id")
     digest = d.get("digest", "")
-    if action not in ("check", "apply"):
+    if action not in ("check", "apply", "verify"):
         sys.exit(1)
     if not isinstance(version, str) or len(version) > 64 or not VERSION.match(version):
         sys.exit(1)

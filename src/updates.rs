@@ -260,9 +260,22 @@ fn hex_of_len(s: &str, min: usize, max: usize) -> bool {
 
 /// Parse the helper's status, dropping any field that does not match its pattern.
 pub fn parse_status(v: &Value) -> Option<HelperStatus> {
+    parse_with_states(
+        v,
+        &["checking", "ready", "refused", "updating", "done", "failed"],
+    )
+}
+
+/// Parse the helper's answer to "is the running server exactly its signed release?"
+/// (`status/verify.json`): checking, verified, refused or failed.
+pub fn parse_verify(v: &Value) -> Option<HelperStatus> {
+    parse_with_states(v, &["checking", "verified", "refused", "failed"])
+}
+
+fn parse_with_states(v: &Value, states: &[&str]) -> Option<HelperStatus> {
     let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let state = get("state");
-    if !["checking", "ready", "refused", "updating", "done", "failed"].contains(&state.as_str()) {
+    if !states.contains(&state.as_str()) {
         return None;
     }
     let code = get("code");
@@ -321,6 +334,16 @@ pub fn helper_status() -> Option<HelperStatus> {
     )?)
 }
 
+/// The helper's last answer to the running-release check, if any.
+pub fn helper_verify() -> Option<HelperStatus> {
+    parse_verify(&read_small(
+        &updates_dir().join("status").join("verify.json"),
+    )?)
+}
+
+/// The first helper version that can check the running server (`verify`).
+pub const HELPER_VERIFY_VERSION: i64 = 2;
+
 /// Drop a request for the helper. `digest` is set only for "apply". Written to a
 /// temporary file and renamed, so the helper never sees half a request.
 /// Returns the request id.
@@ -343,6 +366,30 @@ pub fn write_request(action: &str, version: &str, digest: Option<&str>) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_running_release_check_has_its_own_states_and_checked_fields() {
+        let ok = json!({"state":"verified","code":"ok","request_id":"0123456789abcdef","running":"0.3.4-rc5",
+            "version":"0.3.4-rc5","digest": format!("sha256:{}", "a".repeat(64)),"commit":"b".repeat(40),"run_url":"","at":5});
+        let v = parse_verify(&ok).unwrap();
+        assert_eq!(v.state, "verified");
+        assert_eq!(v.version, "0.3.4-rc5");
+        assert!(v.digest.starts_with("sha256:"));
+        assert!(
+            parse_status(&ok).is_none(),
+            "the update card never reads a verify answer"
+        );
+        assert!(
+            parse_verify(&json!({"state":"done"})).is_none(),
+            "nor the other way round"
+        );
+        let bad = parse_verify(
+            &json!({"state":"refused","code":"running_mismatch","digest":"sha256:zz"}),
+        )
+        .unwrap();
+        assert_eq!(bad.code, "running_mismatch");
+        assert_eq!(bad.digest, "", "a bad field is dropped");
+    }
     use serde_json::json;
 
     #[test]
