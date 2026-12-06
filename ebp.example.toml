@@ -31,10 +31,20 @@ max_expiry_minutes = 1440
 # Default fiat currency when an invoice does not name one.
 default_currency = "EUR"
 
-# The Bitcoin price comes from five public price sources, asked every ten
-# minutes in the background; the median is used. Nothing to configure except
-# how long each one gets to answer (seconds).
+# The Bitcoin price comes from public price sources, asked every ten minutes
+# in the background; the median is used. By default that is five sources
+# (mempool, blockchain, coingecko, kraken, coinbase), so there is nothing to
+# configure except how long each one gets to answer (seconds).
 rates_timeout_secs = 4
+
+# Optional: choose the sources yourself. Names: mempool, blockchain, coingecko,
+# kraken, coinbase, bullbitcoin (Bull Bitcoin is only asked when it is named
+# here). The same choice from the environment is EBP_RATES_SOURCES, a comma
+# separated list such as "bullbitcoin,mempool", and it wins over this file.
+# Use at least two: a price is only set from nothing when two sources agree, and
+# the server warns at startup if fewer are listed. An empty list or an unknown
+# name stops the server at startup.
+# rates_sources = ["mempool", "bullbitcoin"]
 
 # The till sends all of its money on to settlement_destination once it holds the
 # minimum (1,500 sats for an Ark address, 50,000 for an on-chain one; you can

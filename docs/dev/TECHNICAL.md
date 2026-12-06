@@ -285,6 +285,7 @@ variables. See [`ebp.example.toml`](../../ebp.example.toml) for every key.
 | `EBP_LIGHTNING_RECEIVE_ENABLED` | `true` | LN invoice per checkout invoice |
 | `EBP_MODE` | `test` | The setup page's default network: `test` (signet, play money) or `live` (mainnet, real money, experimental). The owner chooses on the setup page; once the wallet exists that choice is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |
 | `EBP_RATES_TIMEOUT_SECS` | `4` | How long each Bitcoin-price source gets to answer. The price is fetched in the background (see "The Bitcoin price" below), so this never slows a page down |
+| `EBP_RATES_SOURCES` | unset (the usual five) | Which Bitcoin-price sources to ask, as a comma separated list: `mempool`, `blockchain`, `coingecko`, `kraken`, `coinbase`, `bullbitcoin` (not case sensitive; `rates_sources = ["mempool", "bullbitcoin"]` in the config file). Unset means mempool.space, blockchain.info, CoinGecko, Kraken and Coinbase, as before; Bull Bitcoin is only asked when named. An empty list, an unknown name or a name twice stops the server at startup and says which. With fewer than two sources the server logs a warning: a price is only set from nothing when two agree. See "The Bitcoin price" below |
 | `EBP_MAX_EXPIRY_MINUTES` | `1440` | Upper bound on invoice lifetime |
 | `EBP_WEBHOOK_TIMEOUT_SECS` | `10` | Webhook delivery timeout |
 | `EBP_WEBHOOK_ALLOW_PRIVATE` | unset | `1` lets webhook URLs target loopback/private addresses, and turns off the connection-time check that a website name points at a public address (local dev, or a shop on your own private network; env-only, not in the TOML) |
@@ -335,12 +336,22 @@ an outside website. The same price writes "1,000 sats ($0.40)" and converts orde
 a currency into sats (an order can be a little cheaper or more expensive than the very latest
 price: accepted, in exchange for never failing because of a price site).
 
+Which sources are asked can be chosen with `EBP_RATES_SOURCES` (see the settings table above).
+The default is the five named here. `bullbitcoin` is an extra, opt-in source: Bull Bitcoin's
+public `getRate` call (`POST https://www.bullbitcoin.com/api/price`, JSON-RPC, one request per
+currency; it quotes USD, EUR, CAD and AUD only, and the market `indexPrice` is used, not the
+quote with Bull's own spread). Currencies a chosen source does not quote only have the other
+sources' answers, so with a short list a currency may have fewer than two and not be set from
+nothing; one already stored is still kept up to date (within 5% of the last price). A list with
+fewer than two sources logs a warning at startup.
+
 - Any sources failing is fine; none answering keeps the last good price.
 - A new price more than 25% from one under an hour old waits for the next round.
 - After 24 hours without a refresh the price is dropped: dollars disappear and currency-priced
   orders get a 503 `unavailable` (sats-priced orders are unaffected). Home warns after one hour.
 - There is no built-in table of prices, in any mode. At 10-minute pace each source sees about
-  4,300 requests a month; one request per source returns all currencies.
+  4,300 requests a month; one request per source returns all currencies (Bull Bitcoin: one
+  request per currency it quotes).
 
 ## Docker (VPS-first)
 
