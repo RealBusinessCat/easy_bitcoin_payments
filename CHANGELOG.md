@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Settings row icons:** added the missing icons for **Your currency**, **Your checkout's look**, **Use your own address**, and **Get help** on **your payment server → Settings** (they showed as solid dark squares). Display only; no database change.
+
 ## 0.3.5-rc1 — check that your server runs the real release, Home in your own currency, money received and milestones, a weekly summary, your logo on the checkout, a backup reminder (4 December 2026)
 
 **No breaking changes and no database change.** The Update button never goes back to an older version, on purpose (to go back, restore the backup you took before updating: `docs/UPGRADING.md`, "The safety net"). Update the WooCommerce plugin too: the zip is attached to the release. In the plugin only the version number and the stated minimums changed (WordPress 6.8, PHP 8.1, WooCommerce 10.6).

@@ -1562,6 +1562,7 @@ def main():
                 if not d.query_selector("summary .fs").inner_text().strip().endswith("."): pr.append("a folded row needs a one-sentence summary: " + name)
                 if d.query_selector("summary .fo") or d.query_selector("summary .fc"): pr.append("no Expand/Collapse words any more, the whole row opens it: " + name)
                 if d.evaluate("e => e.previousElementSibling && e.previousElementSibling.tagName === 'H2' && e.previousElementSibling.textContent !== 'Settings'"): pr.append("the title must be inside the row, not a separate heading: " + name)
+                if not d.evaluate("e => getComputedStyle(e).getPropertyValue('--ic').trim().startsWith('url(')"): pr.append("every Settings row needs an icon (--ic in dashboard.css): " + name)
             if p.locator("#v-set #phone-set").count(): pr.append("phone alerts belong on the Alerts tab, not in Settings")
             if p.is_visible("#pause-card") or p.is_visible("#pw-save") or p.is_visible("#bk-go"):
                 pr.append("section contents must be hidden until opened")
