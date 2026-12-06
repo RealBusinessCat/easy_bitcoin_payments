@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Your logo and colour now also show on your payment server's own screens, and the logo on the checkout page is larger** (64px tall instead of 40px so it is easy to see). Your logo replaces the orange dot in the top bar across Home and all admin tabs, and your chosen colour applies to primary buttons with automatic light/dark text contrast. Updating or removing them in Settings takes effect right away. Display only; no database change.
 - **Settings row icons:** added the missing icons for **Your currency**, **Your checkout's look**, **Use your own address**, and **Get help** on **your payment server → Settings** (they showed as solid dark squares). Display only; no database change.
 
 ## 0.3.5-rc1 — check that your server runs the real release, Home in your own currency, money received and milestones, a weekly summary, your logo on the checkout, a backup reminder (4 December 2026)

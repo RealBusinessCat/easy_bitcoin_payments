@@ -94,4 +94,4 @@ details{margin-top:16px}summary{cursor:pointer;color:var(--muted);font-size:14px
 .countdown{background:transparent;border-width:1.5px;color:var(--muted);font-weight:600}
 /* Paid: a big check mark in the message */
 .status.ok::before{content:"\2713";width:auto;height:auto;border:0;background:none;color:var(--ok);font-size:22px;font-weight:800;line-height:1;vertical-align:-2px;margin-right:8px}
-.logo{height:40px;max-width:160px;width:auto;object-fit:contain;border-radius:8px}header .dot.hidden{display:none}
+.logo{height:64px;max-width:240px;width:auto;object-fit:contain;border-radius:12px}header .dot.hidden{display:none}

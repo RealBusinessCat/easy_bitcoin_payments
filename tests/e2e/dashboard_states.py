@@ -55,6 +55,8 @@ def run_case(pw, name, handler_for, checks):
         if out is None:
             return route.fulfill(status=200, content_type="application/json", body="{}")
         code, body = out
+        if isinstance(body, bytes):
+            return route.fulfill(status=code, content_type="image/png", body=body)
         return route.fulfill(status=code, content_type="application/json", body=json.dumps(body))
 
     p.route(ORIGIN + "/**", handler)
@@ -417,10 +419,12 @@ def main():
             if p.locator("#bal-received").count(): pr.append("no total line before the first payment, or from an older server")
         ok &= run_case(pw, "Home: the balance card says how much the server has received", received_handler_for({"renewals_waiting": 0, "received_sats_total": 1234567, "payments_counted": 64}), c_received)
         PNG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "mascot", "lifter.png")
+        PNG_BYTES = open(PNG_PATH, "rb").read()
         def brand_handler():
             st = {"accent": None, "logo": None, "bodies": []}
             def view(): return {"accent": st["accent"], "logo": st["logo"]}
             def h(path, req, calls):
+                if path == "/brand/logo": return (200, PNG_BYTES) if st["logo"] else (404, {})
                 if path == "/admin/brand/status": return 200, view()
                 if path == "/admin/brand/logo":
                     body = req.post_data_buffer or b""
@@ -447,13 +451,45 @@ def main():
                 pr.append(f"the picture itself is sent, as plain bytes: {sent}")
             if not p.is_visible("#brand-logo-preview"): pr.append("the saved logo is shown as a preview")
             if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"): pr.append("it says the logo was saved")
+            if not p.locator("#dash-logo").count() or not p.evaluate("() => document.querySelector('header .dot').classList.contains('hidden')"):
+                pr.append("saving a logo shows it in the payment server header")
             p.evaluate("var c=document.getElementById('brand-accent'); c.value='#1a3f8f'; c.dispatchEvent(new Event('input'))")
             p.click("#brand-accent-save"); p.wait_for_timeout(400)
             if bh.st["accent"] != "#1a3f8f": pr.append(f"the colour is saved: {bh.st['accent']!r}")
+            if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()") != "#1a3f8f":
+                pr.append("saving a colour updates the admin buttons immediately")
+            if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--on-accent').trim()") != "#ffffff":
+                pr.append("dark accent colour gets white button text")
             if not p.is_visible("#brand-accent-reset"): pr.append("a saved colour can go back to the standard orange")
+            p.click("#brand-accent-reset"); p.wait_for_timeout(400)
+            if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()") != "#ff8a00":
+                pr.append("resetting the colour restores standard orange")
             p.click("#brand-logo-remove"); p.wait_for_timeout(400)
             if p.locator("#brand-logo-preview").count(): pr.append("Remove takes the logo away")
-        ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, and refuses other files", bh, c_brand_settings)
+            if p.locator("#dash-logo").count() or p.evaluate("() => document.querySelector('header .dot').classList.contains('hidden')"):
+                pr.append("removing the logo restores the header dot")
+        ok &= run_case(pw, "settings: the checkout's look takes a logo picture and a colour, applies them to admin screens too, and refuses other files", bh, c_brand_settings)
+        def brand_home_handler(brand_val):
+            def h(path, req, calls):
+                if path == "/brand/logo": return 200, PNG_BYTES
+                if path == "/api/v1/admin/status":
+                    return 200, {"checks": [], "counters": {"renewals_waiting": 0}, "wallet": {"offchain_sats": 0, "in_transit_sats": 0},
+                                 "mode": "live", "usd_per_btc": 67000, "payout_set": True, "brand": brand_val}
+                if path == "/api/v1/admin/settlements": return 200, []
+                return signed_in(path, req, calls)
+            return h
+        def c_brand_home(p, pr, calls):
+            p.wait_for_timeout(500)
+            if not p.locator("#dash-logo").count(): pr.append("Home shows the saved logo in the header")
+            if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()") != "#1a3f8f":
+                pr.append("Home applies the saved button colour")
+        ok &= run_case(pw, "Home: shows the shop's saved logo and button colour on load", brand_home_handler({"accent": "#1a3f8f", "logo": "/brand/logo?v=abc123"}), c_brand_home)
+        def c_brand_home_bad(p, pr, calls):
+            p.wait_for_timeout(500)
+            if p.locator("#dash-logo").count(): pr.append("external logo URL is ignored on Home")
+            if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()") != "#ff8a00":
+                pr.append("invalid colour string is ignored on Home")
+        ok &= run_case(pw, "Home: ignores external logo URLs and invalid colour strings", brand_home_handler({"accent": "red;background:url(x)", "logo": "https://evil.example/logo.png"}), c_brand_home_bad)
         # Home in the owner's own currency (display only), chosen in Settings.
         CHOICES = ["USD", "EUR", "GBP", "CHF", "CAD", "AUD", "JPY"]
         PRICES = {"USD": 67000, "EUR": 61000, "GBP": 52000, "JPY": 10000000}

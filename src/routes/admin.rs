@@ -403,6 +403,11 @@ pub async fn status(
         .call(move |c| crate::display_currency::view(c, &rates))
         .await
         .unwrap_or_else(|_| json!({"code": "USD", "source": "default", "per_btc": usd_per_btc, "choices": crate::rates::CURRENCIES}));
+    let brand = state
+        .db
+        .call(|c| crate::brand::view(c))
+        .await
+        .unwrap_or_else(|_| json!({"accent": null, "logo": null}));
     let display_fiat = display["code"]
         .as_str()
         .and_then(|c| crate::rates::CURRENCIES.iter().copied().find(|x| *x == c))
@@ -582,6 +587,8 @@ pub async fn status(
         // The money Home shows next to sats: {code, source ("chosen", "shop" or "default"),
         // per_btc (null when no recent price: then only sats), choices}. Display only.
         "display_currency": display,
+        // The shop's optional logo and button colour, shown on checkout and admin screens.
+        "brand": brand,
         // Whether an automatic transfer has somewhere to go (Home explains a wait only then).
         "payout_set": payout_set,
         // Seconds since the price was last refreshed; null = never yet.

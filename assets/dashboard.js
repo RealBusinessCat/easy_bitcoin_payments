@@ -157,6 +157,40 @@ function apiCall(method, path, body) {
 
 // Your checkout's look: a logo (PNG, JPEG or WebP, under 200 KB; the server checks the file itself)
 // and an accent colour, both shown on the page where customers pay. Design only.
+// Apply the shop's logo and button colour on the payment server's own screens too.
+// Design only; invalid or external values leave the standard look.
+function applyDashBrand(b) {
+  try {
+    var root = document.documentElement.style;
+    var a = b && typeof b.accent === "string" && /^#[0-9a-f]{6}$/i.test(b.accent) ? b.accent : null;
+    if (a) {
+      var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
+      var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
+      root.setProperty("--accent", a);
+      root.setProperty("--on-accent", lum < 0.55 ? "#ffffff" : "#1d1530");
+    } else {
+      root.removeProperty("--accent");
+      root.removeProperty("--on-accent");
+    }
+    var dot = document.querySelector("header .dot");
+    var existing = $("dash-logo");
+    if (b && typeof b.logo === "string" && b.logo.indexOf("/brand/logo") === 0) {
+      if (existing) {
+        if (existing.getAttribute("src") !== b.logo) existing.src = b.logo;
+      } else if (dot) {
+        var img = document.createElement("img");
+        img.className = "logo"; img.alt = ""; img.id = "dash-logo";
+        img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); if (dot) dot.classList.remove("hidden"); };
+        img.src = b.logo;
+        dot.classList.add("hidden");
+        dot.parentNode.insertBefore(img, dot);
+      }
+    } else {
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+      if (dot) dot.classList.remove("hidden");
+    }
+  } catch (e) { /* the standard look stays */ }
+}
 function loadBrand() {
   var box = $("brand-card"); if (!box) return;
   api("POST", "/admin/brand/status", {}).then(function (b) { renderBrand(b || {}); }).catch(function (e) {
@@ -164,10 +198,11 @@ function loadBrand() {
   });
 }
 function renderBrand(b) {
+  applyDashBrand(b);
   var box = $("brand-card"); clear(box);
   var msg = el("p", "", "msg hidden"); msg.id = "brand-msg";
   function say(t, bad) { msg.textContent = t; msg.className = "msg " + (bad ? "bad" : "ok"); }
-  box.appendChild(el("p", "Customers see this at the top of the payment page, next to your shop's name. Leave it empty for the standard look.", "muted"));
+  box.appendChild(el("p", "Shown at the top of the payment page (next to your shop's name) and on your payment server pages. Leave it empty for the standard look.", "muted"));
   // Logo
   box.appendChild(el("h3", "Logo", ""));
   if (b.logo) {
@@ -1152,6 +1187,7 @@ function loadHome() {
     // Older servers send only the dollar price.
     FIAT = dc ? (dc.per_btc > 0 ? { code: dc.code, rate: Number(dc.per_btc) } : null) : (USD ? { code: "USD", rate: USD } : null);
     DISPLAY = dc;
+    if (s.brand) applyDashBrand(s.brand);
     // Home refreshes every few seconds: leave the menu alone while someone is using it.
     if (document.activeElement !== $("cur-select")) renderCurrency();
     tpPreview();
