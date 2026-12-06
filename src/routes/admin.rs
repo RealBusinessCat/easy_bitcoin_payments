@@ -631,9 +631,9 @@ pub async fn status(
         "payout_set": payout_set,
         // Seconds since the price was last refreshed; null = never yet.
         "price_age_secs": state.rates.newest_age_secs(),
-        // Which of the five price sources answered last time.
+        // Which of the configured price sources answered last time.
         "price_sources": state.rates.usd_sources(),
-        "price_sources_total": crate::rates::default_sources().len(),
+        "price_sources_total": state.rates.sources_total(),
     })))
 }
 

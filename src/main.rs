@@ -177,10 +177,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     // The Bitcoin price: one stored value, refreshed in the background from
-    // five public sources (see src/rates.rs). Pages and invoice creation only
+    // public sources, five unless the owner chose others (see src/rates.rs). Pages and invoice creation only
     // read it, so an outside website can never slow them down or break them.
     let rates = Arc::new(RateService::new());
-    rates.clone().spawn(db.clone(), config.rates_timeout_secs);
+    rates
+        .clone()
+        .spawn(db.clone(), config.rates_timeout_secs, &config.rates_sources);
     let webhooks = Arc::new(WebhookEmitter::new(config.webhook_timeout_secs));
 
     let state = AppState {

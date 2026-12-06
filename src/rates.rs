@@ -1,8 +1,9 @@
 //! The Bitcoin price: ONE source of truth for the whole server.
 //!
-//! A background task asks five public sources for the price every ten
-//! minutes (all at once, a few seconds each), takes the median, and keeps the
-//! answer in memory and in the database. Everything else only READS that
+//! A background task asks the configured public sources for the price every
+//! ten minutes (all at once, a few seconds each; by default five, see
+//! [`DEFAULT_SOURCE_KINDS`], or the ones chosen with `EBP_RATES_SOURCES`),
+//! takes the median, and keeps the answer in memory and in the database. Everything else only READS that
 //! stored price, so nothing a customer or the owner does can ever wait on, or
 //! fail because of, an outside website.
 //!
@@ -24,6 +25,7 @@
 //! - there is no built-in fixed table of prices, in testing or anywhere else.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -38,8 +40,9 @@ use crate::util::now_unix;
 /// for all of them in a single request.
 pub const CURRENCIES: [&str; 7] = ["USD", "EUR", "GBP", "CHF", "CAD", "AUD", "JPY"];
 
-/// How often the sources are asked. Five sources at this pace is about 4,300
-/// requests a month each, far below any free-tier limit we know of.
+/// How often the sources are asked. At this pace a source gets about 4,300
+/// requests a month (Bull Bitcoin four times that: one request per currency),
+/// far below any free-tier limit we know of.
 pub const REFRESH_SECS: u64 = 600;
 
 /// A price older than this is no longer used (dollars hidden, orders priced
@@ -105,6 +108,8 @@ pub fn saved_quote(conn: &rusqlite::Connection, currency: &str, now: i64) -> Opt
 #[derive(Default)]
 pub struct RateService {
     prices: RwLock<BTreeMap<String, Entry>>,
+    /// How many sources [`RateService::spawn`] was given; 0 until then.
+    source_total: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +214,15 @@ impl RateService {
             .get("USD")
             .map(|e| e.sources.clone())
             .unwrap_or_default()
+    }
+
+    /// How many price sources are configured (for the admin status, next to
+    /// [`usd_sources`](Self::usd_sources)). The default set until `spawn` runs.
+    pub fn sources_total(&self) -> usize {
+        match self.source_total.load(Ordering::Relaxed) {
+            0 => DEFAULT_SOURCE_KINDS.len(),
+            n => n,
+        }
     }
 
     /// Seconds since the newest price was fetched; `None` = never.
@@ -338,7 +352,16 @@ impl RateService {
     /// Keep the price fresh for as long as the server runs: restore the saved
     /// one, then refresh now and every [`REFRESH_SECS`]. A failing or even
     /// crashing round only loses that round.
-    pub fn spawn(self: Arc<Self>, db: Db, timeout_secs: u64) {
+    pub fn spawn(self: Arc<Self>, db: Db, timeout_secs: u64, kinds: &[SourceKind]) {
+        let sources = sources_for(kinds);
+        self.source_total.store(sources.len(), Ordering::Relaxed);
+        tracing::info!(
+            sources = %kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(","),
+            "Bitcoin price sources"
+        );
+        if let Some(warning) = too_few_sources_warning(sources.len()) {
+            tracing::warn!("{warning}");
+        }
         tokio::spawn(async move {
             if let Ok(Some(json)) = db.call(|c| crate::settings::get(c, SETTINGS_KEY)).await {
                 self.load_json(&json);
@@ -348,7 +371,6 @@ impl RateService {
                 .user_agent(concat!("ebp/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
-            let sources = default_sources();
             let mut tick = tokio::time::interval(Duration::from_secs(REFRESH_SECS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -407,6 +429,19 @@ pub enum SourceKind {
 /// those are never asked of it.
 pub const BULL_CURRENCIES: [&str; 4] = ["USD", "EUR", "CAD", "AUD"];
 
+/// The sources used when none are chosen: the same five as ever. Bull Bitcoin
+/// is available (see [`SourceKind::from_config_name`]) but not part of this set.
+pub const DEFAULT_SOURCE_KINDS: [SourceKind; 5] = [
+    SourceKind::MempoolSpace,
+    SourceKind::BlockchainInfo,
+    SourceKind::CoinGecko,
+    SourceKind::Kraken,
+    SourceKind::Coinbase,
+];
+
+/// A price is only set from nothing when at least this many sources agree.
+pub const MIN_SOURCES: usize = 2;
+
 /// A source and the address to ask.
 #[derive(Debug, Clone)]
 pub struct Source {
@@ -414,24 +449,118 @@ pub struct Source {
     pub url: String,
 }
 
-/// The five sources asked every round.
+/// The sources asked every round when none are chosen.
 pub fn default_sources() -> Vec<Source> {
-    [
-        SourceKind::MempoolSpace,
-        SourceKind::BlockchainInfo,
-        SourceKind::CoinGecko,
-        SourceKind::Kraken,
-        SourceKind::Coinbase,
-    ]
-    .into_iter()
-    .map(|kind| Source {
-        kind,
-        url: kind.default_url(),
+    sources_for(&DEFAULT_SOURCE_KINDS)
+}
+
+/// The given sources, each with its usual address.
+pub fn sources_for(kinds: &[SourceKind]) -> Vec<Source> {
+    kinds
+        .iter()
+        .map(|&kind| Source {
+            kind,
+            url: kind.default_url(),
+        })
+        .collect()
+}
+
+/// Read a chosen list of sources, such as `bullbitcoin,mempool`. Names are
+/// not case sensitive and spaces around them are ignored. `Err` is a plain
+/// sentence saying what is wrong: an empty list or entry, a name that is not
+/// a source, or a source named twice (it would count twice in the median).
+pub fn parse_source_list(raw: &str) -> Result<Vec<SourceKind>, String> {
+    parse_source_names(raw.split(','))
+}
+
+/// Like [`parse_source_list`], for a list that is already split up.
+pub fn parse_source_names<I, S>(names: I) -> Result<Vec<SourceKind>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut kinds: Vec<SourceKind> = Vec::new();
+    for name in names {
+        let name = name.as_ref().trim();
+        if name.is_empty() {
+            return Err(format!(
+                "a source name is empty (choose from: {})",
+                SourceKind::choices()
+            ));
+        }
+        let Some(kind) = SourceKind::from_config_name(name) else {
+            return Err(format!(
+                "\"{name}\" is not a price source (choose from: {})",
+                SourceKind::choices()
+            ));
+        };
+        if kinds.contains(&kind) {
+            return Err(format!("\"{name}\" is listed twice"));
+        }
+        kinds.push(kind);
+    }
+    if kinds.is_empty() {
+        return Err(format!(
+            "the list is empty; name at least one source (choose from: {})",
+            SourceKind::choices()
+        ));
+    }
+    Ok(kinds)
+}
+
+/// What to tell the owner at startup when too few sources are chosen, or
+/// `None` when there are enough.
+pub fn too_few_sources_warning(count: usize) -> Option<String> {
+    (count < MIN_SOURCES).then(|| {
+        format!(
+            "{count} Bitcoin price source(s) configured; at least {MIN_SOURCES} are needed to set \
+             a price from nothing (first start, or after an hour without one), so dollar amounts \
+             may stay unavailable, and a single source is not cross-checked"
+        )
     })
-    .collect()
 }
 
 impl SourceKind {
+    /// Every source, in the order [`SourceKind::choices`] lists them.
+    pub const ALL: [SourceKind; 6] = [
+        Self::MempoolSpace,
+        Self::BlockchainInfo,
+        Self::CoinGecko,
+        Self::Kraken,
+        Self::Coinbase,
+        Self::BullBitcoin,
+    ];
+
+    /// The name used to choose this source (`EBP_RATES_SOURCES`, `rates_sources`).
+    pub fn config_name(self) -> &'static str {
+        match self {
+            Self::MempoolSpace => "mempool",
+            Self::BlockchainInfo => "blockchain",
+            Self::CoinGecko => "coingecko",
+            Self::Kraken => "kraken",
+            Self::Coinbase => "coinbase",
+            Self::BullBitcoin => "bullbitcoin",
+        }
+    }
+
+    /// The source called `name` (any letter case). The names in logs and the
+    /// admin status (`mempool.space`, `blockchain.info`) are accepted too.
+    pub fn from_config_name(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|kind| name == kind.config_name() || name == kind.name())
+    }
+
+    /// The names that can be chosen, for messages.
+    pub fn choices() -> String {
+        Self::ALL
+            .iter()
+            .map(|kind| kind.config_name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::MempoolSpace => "mempool.space",
@@ -1444,5 +1573,121 @@ mod tests {
         assert_eq!(report.updated, vec!["EUR".to_string(), "USD".to_string()]);
         assert_eq!(service.usd_per_btc(), Some(100_000.0));
         assert_eq!(service.usd_sources(), vec!["bullbitcoin", "mempool.space"]);
+    }
+
+    #[test]
+    fn the_default_sources_are_the_usual_five_without_bull_bitcoin() {
+        let names: Vec<_> = default_sources().iter().map(|s| s.kind.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "mempool.space",
+                "blockchain.info",
+                "coingecko",
+                "kraken",
+                "coinbase"
+            ]
+        );
+        assert_eq!(DEFAULT_SOURCE_KINDS.len(), 5);
+        assert!(!DEFAULT_SOURCE_KINDS.contains(&SourceKind::BullBitcoin));
+        // Nothing has been spawned: the admin status counts the default set.
+        assert_eq!(RateService::new().sources_total(), 5);
+    }
+
+    #[test]
+    fn every_source_can_be_chosen_by_name_and_round_trips() {
+        assert_eq!(SourceKind::ALL.len(), 6);
+        for kind in SourceKind::ALL {
+            assert_eq!(SourceKind::from_config_name(kind.config_name()), Some(kind));
+            assert_eq!(SourceKind::from_config_name(kind.name()), Some(kind));
+        }
+        for kind in DEFAULT_SOURCE_KINDS {
+            assert!(SourceKind::ALL.contains(&kind));
+        }
+        assert_eq!(
+            SourceKind::choices(),
+            "mempool, blockchain, coingecko, kraken, coinbase, bullbitcoin"
+        );
+        assert_eq!(SourceKind::from_config_name("nope"), None);
+    }
+
+    #[test]
+    fn a_chosen_list_is_read_in_order_ignoring_case_and_spaces() {
+        assert_eq!(
+            parse_source_list("bullbitcoin,mempool").unwrap(),
+            vec![SourceKind::BullBitcoin, SourceKind::MempoolSpace]
+        );
+        assert_eq!(
+            parse_source_list(" Mempool.space , KRAKEN ,coinbase").unwrap(),
+            vec![
+                SourceKind::MempoolSpace,
+                SourceKind::Kraken,
+                SourceKind::Coinbase
+            ]
+        );
+        // One source is accepted here (the server warns about it).
+        assert_eq!(
+            parse_source_list("mempool").unwrap(),
+            vec![SourceKind::MempoolSpace]
+        );
+        assert_eq!(
+            parse_source_names(["coingecko", "bullbitcoin"]).unwrap(),
+            vec![SourceKind::CoinGecko, SourceKind::BullBitcoin]
+        );
+        let all = SourceKind::choices().replace(", ", ",");
+        assert_eq!(parse_source_list(&all).unwrap(), SourceKind::ALL.to_vec());
+    }
+
+    #[test]
+    fn an_empty_unknown_or_repeated_choice_is_refused_in_plain_words() {
+        for empty in ["", "   ", ",", "mempool,", ",mempool", "mempool,,kraken"] {
+            let why = parse_source_list(empty).unwrap_err();
+            assert!(why.contains("empty"), "{empty:?}: {why}");
+        }
+        assert!(parse_source_names(Vec::<&str>::new())
+            .unwrap_err()
+            .contains("list is empty"));
+        let why = parse_source_list("mempool,binance").unwrap_err();
+        assert!(why.contains("\"binance\" is not a price source"), "{why}");
+        assert!(why.contains("bullbitcoin"), "the choices are listed: {why}");
+        let why = parse_source_list("kraken,mempool,Kraken").unwrap_err();
+        assert!(why.contains("listed twice"), "{why}");
+        let why = parse_source_list("mempool,mempool.space").unwrap_err();
+        assert!(why.contains("listed twice"), "{why}");
+    }
+
+    #[test]
+    fn fewer_than_two_sources_get_a_warning() {
+        assert!(too_few_sources_warning(1).is_some());
+        assert!(too_few_sources_warning(0).is_some());
+        assert!(too_few_sources_warning(2).is_none());
+        assert!(too_few_sources_warning(5).is_none());
+        assert!(too_few_sources_warning(1).unwrap().contains("at least 2"));
+    }
+
+    #[test]
+    fn chosen_sources_get_their_usual_addresses() {
+        let chosen = sources_for(&[SourceKind::BullBitcoin, SourceKind::MempoolSpace]);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].url, "https://www.bullbitcoin.com/api/price");
+        assert_eq!(chosen[1].url, "https://mempool.space/api/v1/prices");
+    }
+
+    #[tokio::test]
+    async fn a_single_chosen_source_cannot_set_a_price_from_nothing() {
+        let base = mock_server().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let only_bull = vec![Source {
+            kind: SourceKind::BullBitcoin,
+            url: format!("{base}/bull"),
+        }];
+        let service = RateService::new();
+        let report = service.refresh(&client, &only_bull).await;
+        assert_eq!(report.answered, vec!["bullbitcoin"]);
+        assert!(report.updated.is_empty());
+        assert_eq!(service.usd_per_btc(), None);
     }
 }

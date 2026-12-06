@@ -59,6 +59,9 @@ pub struct Config {
     /// How long each Bitcoin-price source gets to answer (seconds). The price
     /// is fetched in the background, so this never slows a page down.
     pub rates_timeout_secs: u64,
+    /// Which Bitcoin-price sources to ask (`rates_sources` in the config
+    /// file, `EBP_RATES_SOURCES` in the environment). Default: the usual five.
+    pub rates_sources: Vec<crate::rates::SourceKind>,
     /// Deployment mode: `"test"` (default — signet, play money, test
     /// invoices flagged in metadata and excluded from the accounting
     /// export) or `"live"` (mainnet). Set via `mode` in the config file or
@@ -125,6 +128,7 @@ impl Default for Config {
             renewal_lead_time_secs: 604_800,
             lightning_receive_enabled: true,
             rates_timeout_secs: 4,
+            rates_sources: crate::rates::DEFAULT_SOURCE_KINDS.to_vec(),
             mode: "test".to_string(),
             public_rate_limit_per_min: 120,
             trust_proxy_headers: false,
@@ -245,6 +249,7 @@ struct FileConfig {
     lightning_receive_enabled: Option<bool>,
     rates_provider: Option<toml::Value>,
     rates_timeout_secs: Option<u64>,
+    rates_sources: Option<Vec<String>>,
     mode: Option<String>,
     public_rate_limit_per_min: Option<u32>,
     trust_proxy_headers: Option<bool>,
@@ -403,6 +408,13 @@ impl Config {
         if let Some(v) = file.rates_timeout_secs {
             self.rates_timeout_secs = v;
         }
+        if let Some(v) = file.rates_sources {
+            self.rates_sources =
+                crate::rates::parse_source_names(&v).map_err(|why| ConfigError::Invalid {
+                    key: "rates_sources".to_string(),
+                    value: format!("[{}] ({why})", v.join(", ")),
+                })?;
+        }
         if let Some(v) = file.mode {
             self.mode = Config::parse_mode(&v)?;
         }
@@ -532,6 +544,13 @@ impl Config {
         }
         if let Some(v) = lookup("EBP_RATES_TIMEOUT_SECS") {
             self.rates_timeout_secs = positive_u64("EBP_RATES_TIMEOUT_SECS", &v)?;
+        }
+        if let Some(v) = lookup("EBP_RATES_SOURCES") {
+            self.rates_sources =
+                crate::rates::parse_source_list(&v).map_err(|why| ConfigError::Invalid {
+                    key: "EBP_RATES_SOURCES".to_string(),
+                    value: format!("{v} ({why})"),
+                })?;
         }
         if let Some(v) = lookup("EBP_LIGHTNING_RECEIVE_ENABLED") {
             self.lightning_receive_enabled = parse_bool("EBP_LIGHTNING_RECEIVE_ENABLED", &v)?;
@@ -887,4 +906,74 @@ pub fn saved_mode(conn: &rusqlite::Connection) -> Result<Option<String>, crate::
 
 pub fn save_mode(conn: &rusqlite::Connection, mode: &str) -> Result<(), crate::error::AppError> {
     crate::settings::set(conn, SERVER_MODE_KEY, mode)
+}
+
+#[cfg(test)]
+mod rates_sources_tests {
+    use super::*;
+    use crate::rates::SourceKind;
+
+    fn env(value: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |key| (key == "EBP_RATES_SOURCES").then(|| value.to_string())
+    }
+
+    #[test]
+    fn unset_means_the_usual_five_sources() {
+        let mut c = Config::default();
+        c.apply_env(|_| None).unwrap();
+        assert_eq!(c.rates_sources, crate::rates::DEFAULT_SOURCE_KINDS.to_vec());
+        c.apply_file(toml::from_str("rates_timeout_secs = 5").unwrap())
+            .unwrap();
+        assert_eq!(c.rates_sources, crate::rates::DEFAULT_SOURCE_KINDS.to_vec());
+    }
+
+    #[test]
+    fn the_environment_chooses_the_sources() {
+        let mut c = Config::default();
+        c.apply_env(env("bullbitcoin, mempool")).unwrap();
+        assert_eq!(
+            c.rates_sources,
+            vec![SourceKind::BullBitcoin, SourceKind::MempoolSpace]
+        );
+    }
+
+    #[test]
+    fn the_config_file_chooses_the_sources_and_the_environment_wins() {
+        let mut c = Config::default();
+        let file: FileConfig =
+            toml::from_str("rates_sources = [\"kraken\", \"coinbase\", \"bullbitcoin\"]").unwrap();
+        c.apply_file(file).unwrap();
+        assert_eq!(
+            c.rates_sources,
+            vec![
+                SourceKind::Kraken,
+                SourceKind::Coinbase,
+                SourceKind::BullBitcoin
+            ]
+        );
+        c.apply_env(env("mempool,kraken")).unwrap();
+        assert_eq!(
+            c.rates_sources,
+            vec![SourceKind::MempoolSpace, SourceKind::Kraken]
+        );
+    }
+
+    #[test]
+    fn a_bad_list_stops_the_server_and_says_why() {
+        for bad in ["", " ", "mempool,nope", "mempool,,kraken", "kraken,kraken"] {
+            let mut c = Config::default();
+            let err = c.apply_env(env(bad)).unwrap_err().to_string();
+            assert!(err.contains("EBP_RATES_SOURCES"), "{bad:?}: {err}");
+            assert!(err.contains(bad.trim()), "{bad:?}: {err}");
+        }
+        let mut c = Config::default();
+        let err = c.apply_env(env("mempool,nope")).unwrap_err().to_string();
+        assert!(err.contains("\"nope\" is not a price source"), "{err}");
+
+        for bad in ["[]", "[\"\"]", "[\"nope\"]", "[\"kraken\", \"kraken\"]"] {
+            let file: FileConfig = toml::from_str(&format!("rates_sources = {bad}")).unwrap();
+            let err = Config::default().apply_file(file).unwrap_err().to_string();
+            assert!(err.contains("rates_sources"), "{bad}: {err}");
+        }
+    }
 }
