@@ -573,6 +573,33 @@ pub async fn status(
         .await
         .ok()
         .flatten();
+    // An automatic sweep is upcoming if a payment arrived recently (within two sweep
+    // intervals plus a minute, so the sweep timer has not had time to run yet) or if
+    // coins are currently renewing in an Ark round before sweeping.
+    let newest_payment_at = state
+        .db
+        .call(|c| {
+            Ok(
+                c.query_row("SELECT MAX(detected_at) FROM payments", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })?,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+    let sweep_grace_secs = (state.config.settlement_interval_secs as i64)
+        .saturating_mul(2)
+        .saturating_add(60);
+    let payment_recent = newest_payment_at
+        .is_some_and(|at| crate::util::now_unix().saturating_sub(at) <= sweep_grace_secs);
+    let renewing = wallet
+        .get("in_round_sats")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0
+        || counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
+    facts.sweep_upcoming = payment_recent || renewing;
     let checks = crate::health_checks::build(&facts);
 
     Ok(Json(json!({

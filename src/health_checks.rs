@@ -111,6 +111,10 @@ pub struct Facts {
     pub plugin_seen: Option<String>,
     /// This server's own version; empty = unknown (no plugin line shown).
     pub server_version: String,
+    /// An automatic sweep is scheduled to send this balance out soon (for example,
+    /// a payment just arrived within the sweep window, or coins are finishing a
+    /// renewal round before sweeping).
+    pub sweep_upcoming: bool,
 }
 
 /// The WooCommerce plugin against this server: a yellow line with the quick steps when the
@@ -493,23 +497,36 @@ pub fn build(f: &Facts) -> Vec<Check> {
         // withdrawal pays network fees per coin). The wording differs when the
         // balance is more than twice the send minimum (money is not moving on
         // as it should) and when the owner set a very large minimum.
+        // Do not flash a scary warning when automatic sweep is set up, healthy,
+        // and about to move this balance out soon (for example right after a
+        // large payment lands or while coins finish an Ark renewal round).
         if f.hot_wallet_cap_sats > 0 && offchain > LARGE_BALANCE_FLOOR_SATS {
             let unusual = offchain > f.hot_wallet_cap_sats.saturating_mul(2);
-            let first = if !unusual {
-                "You have set this server to keep a lot of money."
-            } else if f.payout == Payout::Set {
-                "More is held here than usual. Money is normally sent on to your own wallet by itself; look under Recent transfers on Home, or press Move my money now."
-            } else {
-                "Set a withdrawal address in Settings so money is sent on to your own wallet by itself."
-            };
-            push(
-                "balance",
-                Level::Warn,
-                "A large balance is sitting in the shop wallet",
-                &format!(
-                    "{first} If the Ark server ever stopped working, getting a large balance out costs real network fees, and more coins cost more. We recommend sending money on to an Ark mobile wallet such as Noah or Arké (use its Ark address as your withdrawal address) and, if you turned on the emergency withdrawal, keeping less money here (Settings, Emergency) or sending money on at a lower amount (Settings, Where your money goes), so money moves on more often."
-                ),
-            );
+            let waiting_for_sweep = unusual
+                && f.sweep_upcoming
+                && f.payout == Payout::Set
+                && !f.last_settlement_failed
+                && !f.transfer_unknown
+                && !f.wallet_update_needed
+                && f.wallet_reachable
+                && f.asp_connected == Some(true);
+            if !waiting_for_sweep {
+                let first = if !unusual {
+                    "You have set this server to keep a lot of money."
+                } else if f.payout == Payout::Set {
+                    "More is held here than usual. Money is normally sent on to your own wallet by itself; look under Recent transfers on Home, or press Move my money now."
+                } else {
+                    "Set a withdrawal address in Settings so money is sent on to your own wallet by itself."
+                };
+                push(
+                    "balance",
+                    Level::Warn,
+                    "A large balance is sitting in the shop wallet",
+                    &format!(
+                        "{first} If the Ark server ever stopped working, getting a large balance out costs real network fees, and more coins cost more. We recommend sending money on to an Ark mobile wallet such as Noah or Arké (use its Ark address as your withdrawal address) and, if you turned on the emergency withdrawal, keeping less money here (Settings, Emergency) or sending money on at a lower amount (Settings, Where your money goes), so money moves on more often."
+                    ),
+                );
+            }
         }
     }
 
@@ -1028,5 +1045,43 @@ mod tests {
         // Under the floor nothing is said, whatever the kept amount.
         f.offchain_sats = Some(100_000);
         assert!(build(&f).iter().all(|x| x.id != "balance"));
+    }
+
+    #[test]
+    fn a_large_balance_waiting_for_an_upcoming_sweep_does_not_warn() {
+        let mut f = healthy();
+        f.payout = Payout::Set;
+        f.hot_wallet_cap_sats = 1_500;
+        f.offchain_sats = Some(100_963);
+        f.sweep_upcoming = true;
+        assert!(
+            build(&f).iter().all(|x| x.id != "balance"),
+            "healthy upcoming sweep should not flash a scary warning"
+        );
+
+        // Once the sweep window has passed without sweeping, the warning fires.
+        f.sweep_upcoming = false;
+        assert_eq!(find(&build(&f), "balance").level, Level::Warn);
+
+        // If anything is wrong with sweeping or payout, still warn even if sweep_upcoming is true.
+        f.sweep_upcoming = true;
+        let cases: [fn(&mut Facts); 5] = [
+            |x| x.last_settlement_failed = true,
+            |x| x.transfer_unknown = true,
+            |x| x.wallet_update_needed = true,
+            |x| x.payout = Payout::NotSet,
+            |x| x.asp_connected = Some(false),
+        ];
+        for mutate in cases {
+            let mut bad = f.clone();
+            mutate(&mut bad);
+            assert_eq!(find(&build(&bad), "balance").level, Level::Warn);
+        }
+
+        // If the owner set a huge send minimum (>100k), automatic sweep won't trigger yet: still warn.
+        let mut big_min = f.clone();
+        big_min.hot_wallet_cap_sats = 500_000;
+        big_min.offchain_sats = Some(900_000);
+        assert_eq!(find(&build(&big_min), "balance").level, Level::Warn);
     }
 }
