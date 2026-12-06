@@ -222,6 +222,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/admin/address/cancel", post(own_domain::cancel))
         .route("/api/v1/admin/invoices/{id}", get(manual_invoices::get_one))
         .route(
+            "/api/v1/admin/invoices/{id}/print",
+            get(manual_invoices::print_view),
+        )
+        .route(
             "/api/v1/admin/invoices/{id}/lightning",
             post(manual_invoices::fresh_lightning),
         )

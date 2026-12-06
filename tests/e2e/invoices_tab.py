@@ -473,8 +473,13 @@ def main():
             p.click("text=Copy receipt"); p.wait_for_timeout(300)
             if p.evaluate("navigator.clipboard.readText()") != r: pr.append("Copy receipt copies the shown receipt")
             if "Receipt copied." not in p.inner_text("#inv-out-msg"): pr.append("it says the receipt was copied")
+            if not p.is_visible("#inv-receipt-pic"): pr.append("a paid invoice shows a receipt picture to copy or save")
+            if not p.is_visible("#inv-print"): pr.append("an invoice has a Print / Save PDF button")
+            p.click("#inv-list button:has-text('Duplicate')"); p.wait_for_timeout(200)
+            if p.input_value("#inv-amt") != "25000" or p.input_value("#inv-cust") != "Sam Rivera":
+                pr.append("Duplicate in the invoice list pre-fills the new-invoice form")
             if SHOTS: p.locator("#inv-out").screenshot(path=os.path.join(SHOTS, "invoice-receipt.png"))
-        ok &= run(pw, "a paid invoice offers a receipt without the customer name or addresses", s_receipt)
+        ok &= run(pw, "a paid invoice offers a receipt (text and picture), Print/Save PDF, and Duplicate", s_receipt)
     sys.exit(0 if ok else 1)
 
 

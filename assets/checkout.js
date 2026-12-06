@@ -115,7 +115,11 @@ els.pickLn.addEventListener("click", function () { select("ln"); });
 els.pickArk.addEventListener("click", function () { select("ark"); });
 function copyText(t, btn, label) {
   if (!t || t === "—") return;
-  var done = function () { btn.textContent = "Copied!"; setTimeout(function () { btn.textContent = label; }, 1500); };
+  var done = function () {
+    btn.textContent = "\u2713 Copied!";
+    btn.classList.add("copied");
+    setTimeout(function () { btn.textContent = label; btn.classList.remove("copied"); }, 1500);
+  };
   try { navigator.clipboard.writeText(t).then(done, function () {}); } catch (e) {}
 }
 // The main button and the visible payment details copy the same thing.
@@ -130,6 +134,34 @@ function closeCard() { $("pay-card").classList.add("hidden"); els.cd.textContent
 function goBackLabel(text) {
   s.backText = text;
   if (s.back) { els.backLink.textContent = text; els.back.classList.remove("hidden"); }
+}
+// After a paid order, gently count down 6 seconds before returning to the shop,
+// with a Stay button so the customer is always in control.
+function startAutoReturn(shop) {
+  var box = $("auto-return");
+  if (!box || s.autoRetStarted) return;
+  var href = s.back && els.backLink ? els.backLink.getAttribute("href") : "";
+  if (!href || !/^https?:\/\//i.test(href)) return;
+  s.autoRetStarted = true;
+  var secs = 6;
+  var msg = document.createElement("span");
+  var stay = document.createElement("button"); stay.type = "button"; stay.id = "stay-here"; stay.textContent = "Stay on this page";
+  function draw() { msg.textContent = "Returning to " + shop + " in " + secs + " second" + (secs === 1 ? "" : "s") + "\u2026"; }
+  box.textContent = ""; box.appendChild(msg); box.appendChild(stay); box.classList.remove("hidden");
+  draw();
+  var timer = setInterval(function () {
+    secs--;
+    if (secs <= 0) {
+      clearInterval(timer);
+      try { window.location.assign(href); } catch (e) {}
+    } else {
+      draw();
+    }
+  }, 1000);
+  stay.addEventListener("click", function () {
+    clearInterval(timer);
+    box.classList.add("hidden");
+  });
 }
 // The big amount: the whole price, or (while part-paid) only what is still missing.
 function setTotals() {
@@ -339,9 +371,11 @@ function poll() {
       if (b.status === "paid" || b.status === "overpaid") {
         s.part = null; setTotals();
         setStatus("Paid. Thank you! " + (b.status === "overpaid" ? "You sent a little extra, so please contact the store about the difference." : "Your payment is complete."), "ok");
-        els.backLink.classList.add("done"); goBackLabel("Done: return to " + (s.data && s.data.store_name ? s.data.store_name : "the shop"));
+        var shop = s.data && s.data.store_name ? s.data.store_name : "the shop";
+        els.backLink.classList.add("done"); goBackLabel("Done: return to " + shop);
         closeCard();
         showMascot();
+        if (b.status === "paid") startAutoReturn(shop);
         return stop();
       }
       if (b.status === "underpaid") {

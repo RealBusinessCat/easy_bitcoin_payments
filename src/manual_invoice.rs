@@ -16,7 +16,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::AppError;
-use crate::models::Invoice;
+use crate::models::{Invoice, InvoiceStatus};
 
 /// Settings key: "1" when the Invoices tab is turned on.
 pub const ENABLED_KEY: &str = "invoices_enabled";
@@ -383,6 +383,250 @@ pub fn bolt11_expires_at(bolt11: &str) -> Option<i64> {
     created.checked_add(expiry)
 }
 
+/// Format a satoshi amount with thousands separators (never the ₿ symbol).
+pub fn format_sats(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 6);
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push_str(" sats");
+    out
+}
+
+/// Amount line for an invoice or receipt (sats, plus exact fiat if priced in a currency).
+pub fn amount_label(m: &ManualInvoice) -> String {
+    let sats = format_sats(m.invoice.amount_sats);
+    match (
+        m.invoice.fiat_currency.as_deref(),
+        m.invoice.fiat_amount.as_deref(),
+    ) {
+        (Some(cur), Some(amt)) if !cur.is_empty() && !amt.is_empty() => {
+            format!("{sats} ({cur} {amt})")
+        }
+        _ => sats,
+    }
+}
+
+/// Plain-text receipt for a paid or overpaid invoice. Facts only; no customer name.
+pub fn receipt_text(
+    m: &ManualInvoice,
+    store_name: &str,
+    paid_at_label: Option<&str>,
+    test_mode: bool,
+) -> Option<String> {
+    if !matches!(
+        m.invoice.status,
+        InvoiceStatus::Paid | InvoiceStatus::Overpaid
+    ) {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if test_mode {
+        lines.push("TEST RECEIPT: play money (signet), not real Bitcoin.".into());
+        lines.push(String::new());
+    }
+    lines.push(format!("Receipt from {store_name}"));
+    let num = m.invoice_number.as_deref().unwrap_or("");
+    let title = match m.note.as_deref().filter(|s| !s.is_empty()) {
+        Some(note) => format!("Invoice {num}: {note}"),
+        None => format!("Invoice {num}"),
+    };
+    lines.push(title);
+    let label = amount_label(m);
+    if m.invoice.status == InvoiceStatus::Overpaid {
+        lines.push(format!(
+            "Paid: {} (the invoice was for {label})",
+            format_sats(m.invoice.paid_sats)
+        ));
+    } else {
+        lines.push(format!("Paid in full: {label}"));
+    }
+    if let Some(when) = paid_at_label.filter(|s| !s.is_empty()) {
+        lines.push(format!("Paid on {when}"));
+    }
+    lines.push(String::new());
+    lines.push("Thank you!".into());
+    Some(lines.join("\n"))
+}
+
+/// Escape text for safe HTML output.
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Self-contained printable HTML (for Print / Save as PDF in the browser).
+/// Uses zero external resources and zero inline scripts so EBP's strict CSP holds.
+#[allow(clippy::too_many_arguments)]
+pub fn render_printable_html(
+    m: &ManualInvoice,
+    store_name: &str,
+    created_label: &str,
+    expires_label: &str,
+    paid_label: Option<&str>,
+    test_mode: bool,
+    logo_url: Option<&str>,
+    accent: Option<&str>,
+) -> String {
+    let is_paid = matches!(
+        m.invoice.status,
+        InvoiceStatus::Paid | InvoiceStatus::Overpaid
+    );
+    let doc_kind = if is_paid { "Receipt" } else { "Invoice" };
+    let num = m.invoice_number.as_deref().unwrap_or("");
+    let safe_store = escape_html(store_name);
+    let safe_num = escape_html(num);
+    let safe_amt = escape_html(&amount_label(m));
+    let safe_accent = accent
+        .and_then(crate::brand::valid_accent)
+        .unwrap_or_else(|| "#ff8a00".to_string());
+    let on_accent = crate::brand::on_accent(&safe_accent);
+    let logo_html = match logo_url.filter(|u| u.starts_with("/brand/logo")) {
+        Some(u) => format!("<img class=\"logo\" src=\"{}\" alt=\"\">", escape_html(u)),
+        None => "<span class=\"dot\" aria-hidden=\"true\"></span>".to_string(),
+    };
+    let test_html = if test_mode {
+        "<div class=\"banner\">TEST MODE: play money (signet). Nothing here is real.</div>"
+    } else {
+        ""
+    };
+    let status_text = match m.invoice.status {
+        InvoiceStatus::Paid => "Paid in full",
+        InvoiceStatus::Overpaid => "Paid (overpaid)",
+        InvoiceStatus::Underpaid => "Part paid",
+        InvoiceStatus::Pending => "Open",
+        InvoiceStatus::Expired => "Expired",
+        InvoiceStatus::Cancelled => "Cancelled",
+    };
+    let status_cls = if is_paid { "pill ok" } else { "pill" };
+    let note_html = match m.note.as_deref().filter(|s| !s.is_empty()) {
+        Some(n) => format!(
+            "<div class=\"row\"><span>For</span><strong>{}</strong></div>",
+            escape_html(n)
+        ),
+        None => String::new(),
+    };
+    let customer_html = match m.customer_name.as_deref().filter(|s| !s.is_empty()) {
+        Some(c) => format!(
+            "<div class=\"row\"><span>Customer</span><strong>{}</strong></div>",
+            escape_html(c)
+        ),
+        None => String::new(),
+    };
+    let paid_row = match paid_label.filter(|s| !s.is_empty()) {
+        Some(p) => format!(
+            "<div class=\"row\"><span>Paid on</span><strong>{}</strong></div>",
+            escape_html(p)
+        ),
+        None => format!(
+            "<div class=\"row\"><span>Open until</span><strong>{}</strong></div>",
+            escape_html(expires_label)
+        ),
+    };
+    let paid_extra = if m.invoice.status == InvoiceStatus::Overpaid {
+        format!(
+            "<div class=\"row\"><span>Amount received</span><strong>{}</strong></div>",
+            escape_html(&format_sats(m.invoice.paid_sats))
+        )
+    } else {
+        String::new()
+    };
+    let pay_details = if matches!(
+        m.invoice.status,
+        InvoiceStatus::Pending | InvoiceStatus::Underpaid
+    ) {
+        let ln_block = match m.bolt11.as_deref().filter(|s| !s.is_empty()) {
+            Some(ln) => format!(
+                "<div class=\"code-block\"><div class=\"lbl\">Lightning invoice</div><code>{}</code></div>",
+                escape_html(ln)
+            ),
+            None => String::new(),
+        };
+        let ark_block = format!(
+            "<div class=\"code-block\"><div class=\"lbl\">Ark address (type exact amount: {})</div><code>{}</code></div>",
+            escape_html(&format_sats(m.invoice.amount_sats)),
+            escape_html(&m.invoice.ark_address)
+        );
+        format!("<section class=\"box\"><h2>How to pay</h2>{ln_block}{ark_block}</section>")
+    } else if is_paid {
+        "<section class=\"box okbox\"><strong>Payment complete.</strong> Thank you for your business!</section>".to_string()
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"robots\" content=\"noindex, nofollow\">\n\
+<title>{doc_kind} {safe_num} — {safe_store}</title>\n\
+<style>\n\
+:root{{--accent:{safe_accent};--on-accent:{on_accent};--fg:#1d1530;--muted:#5c5470;--line:#1d1530;--soft:#ece6da;--ok:#0b6556;--ok-bg:#d8f5ec}}\n\
+*{{box-sizing:border-box}}\n\
+body{{margin:0;padding:24px;font:15px/1.5 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;color:var(--fg);background:#fff}}\n\
+main{{max-width:680px;margin:0 auto}}\n\
+.noprint{{background:#fff8ec;border:2px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:20px;font-size:14px}}\n\
+.banner{{background:#fff1b8;border:2px solid var(--line);border-radius:10px;padding:10px 14px;font-weight:700;margin-bottom:16px}}\n\
+header{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--line);padding-bottom:14px;margin-bottom:18px}}\n\
+.brand{{display:flex;align-items:center;gap:12px}}\n\
+.logo{{height:52px;max-width:200px;object-fit:contain;border-radius:10px}}\n\
+.dot{{width:20px;height:20px;border-radius:50%;background:var(--accent);border:2px solid var(--line);display:inline-block}}\n\
+h1{{margin:0;font-size:22px}}h2{{margin:0 0 8px;font-size:16px}}\n\
+.pill{{display:inline-block;padding:4px 12px;border-radius:999px;border:2px solid var(--line);font-weight:700;font-size:13px;background:var(--accent);color:var(--on-accent)}}\n\
+.pill.ok{{background:var(--ok-bg);color:var(--ok)}}\n\
+.amt{{font-size:28px;font-weight:800;margin:8px 0 16px}}\n\
+.row{{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--soft)}}\n\
+.row span{{color:var(--muted)}}\n\
+.box{{margin-top:20px;padding:14px 16px;border:2px solid var(--line);border-radius:12px}}\n\
+.okbox{{background:var(--ok-bg);color:var(--ok)}}\n\
+.code-block{{margin-top:10px}}.lbl{{font-size:13px;font-weight:700;color:var(--muted);margin-bottom:4px}}\n\
+code{{display:block;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:#f7f5f0;padding:8px;border-radius:8px}}\n\
+footer{{margin-top:24px;font-size:12px;color:var(--muted)}}\n\
+@media print{{.noprint{{display:none}}body{{padding:0}}}}\n\
+</style>\n\
+</head>\n\
+<body>\n\
+<main>\n\
+<div class=\"noprint\">Use your browser's <strong>Print</strong> menu (Ctrl+P / Cmd+P, or Share → Print on a phone) and choose <strong>Save as PDF</strong>.</div>\n\
+{test_html}\n\
+<header><div class=\"brand\">{logo_html}<div><h1>{safe_store}</h1><div style=\"color:var(--muted);font-size:14px\">{doc_kind} {safe_num}</div></div></div><span class=\"{status_cls}\">{status_text}</span></header>\n\
+<div class=\"amt\">{safe_amt}</div>\n\
+<div class=\"row\"><span>Invoice number</span><strong>{safe_num}</strong></div>\n\
+{customer_html}\n\
+{note_html}\n\
+<div class=\"row\"><span>Created</span><strong>{}</strong></div>\n\
+{paid_row}\n\
+{paid_extra}\n\
+{pay_details}\n\
+<footer>Bitcoin payments cannot be reversed. Generated by Easy Bitcoin Payments.</footer>\n\
+</main>\n\
+</body>\n\
+</html>",
+        escape_html(created_label)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +860,91 @@ mod tests {
             assert!(export_all(conn, &s.id)?
                 .iter()
                 .all(|m| m.late_sats() != 999));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_text_and_printable_html_are_built_safely_in_rust() {
+        assert_eq!(format_sats(0), "0 sats");
+        assert_eq!(format_sats(25_000), "25,000 sats");
+        assert_eq!(format_sats(1_234_567), "1,234,567 sats");
+
+        let db = Db::open(":memory:").unwrap();
+        db.call(|conn| {
+            let (s, _, _) = store::create(conn, "Sam's Plumbing", None)?;
+            insert(conn, &new_invoice(&s.id, "inv_rcpt"))?;
+            finish_new(
+                conn,
+                &s.id,
+                "inv_rcpt",
+                Some("Tap & pipe"),
+                "6",
+                "Alice <script>alert(1)</script>",
+            )?;
+
+            let pending = get(conn, &s.id, "inv_rcpt")?.unwrap();
+            assert!(
+                receipt_text(&pending, "Sam's Shop", None, true).is_none(),
+                "pending invoice has no receipt"
+            );
+            let open_html = render_printable_html(
+                &pending,
+                "Sam's <Shop>",
+                "2026-12-05T10:00:00Z",
+                "2026-12-06T10:00:00Z",
+                None,
+                true,
+                Some("/brand/logo?v=abc"),
+                Some("#1a3f8f"),
+            );
+            assert!(open_html.contains("TEST MODE: play money (signet)"));
+            assert!(open_html.contains("Sam&#39;s &lt;Shop&gt;"));
+            assert!(open_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+            assert!(!open_html.contains("<script>"));
+            assert!(open_html.contains("/brand/logo?v=abc"));
+            assert!(open_html.contains("How to pay"));
+
+            conn.execute(
+                "UPDATE invoices SET status = 'paid', paid_sats = 25000, paid_at = 1765000000 WHERE id = 'inv_rcpt'",
+                [],
+            )?;
+            let paid = get(conn, &s.id, "inv_rcpt")?.unwrap();
+            let text = receipt_text(&paid, "Sam's Plumbing", Some("2026-12-05T12:00:00Z"), true)
+                .expect("paid invoice has receipt text");
+            assert!(text.contains("TEST RECEIPT"));
+            assert!(text.contains("Receipt from Sam's Plumbing"));
+            assert!(text.contains("Invoice 6: Tap & pipe"));
+            assert!(text.contains("Paid in full: 25,000 sats"));
+            assert!(text.contains("Paid on 2026-12-05T12:00:00Z"));
+            assert!(text.contains("Thank you!"));
+            assert!(
+                !text.contains("Alice"),
+                "receipt text never includes customer name"
+            );
+
+            let paid_html = render_printable_html(
+                &paid,
+                "Sam's Plumbing",
+                "2026-12-05T10:00:00Z",
+                "2026-12-06T10:00:00Z",
+                Some("2026-12-05T12:00:00Z"),
+                false,
+                Some("https://evil.example/logo.png"),
+                Some("javascript:alert(1)"),
+            );
+            assert!(paid_html.contains("Receipt 6"));
+            assert!(paid_html.contains("Paid in full"));
+            assert!(
+                !paid_html.contains("evil.example"),
+                "external logo URL is ignored"
+            );
+            assert!(
+                !paid_html.contains("javascript:"),
+                "invalid accent colour is ignored"
+            );
             Ok(())
         })
         .await

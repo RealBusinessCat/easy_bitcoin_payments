@@ -39,7 +39,7 @@ pub async fn get(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     require_session(&state, &headers).await?;
-    Ok(Json(state.db.call(|c| brand::view(c)).await?))
+    Ok(Json(state.db.call(|c| brand::admin_view(c)).await?))
 }
 
 pub async fn set_logo(
@@ -54,7 +54,7 @@ pub async fn set_logo(
             .db
             .call(move |c| {
                 brand::set_logo(c, &body)?;
-                brand::view(c)
+                brand::admin_view(c)
             })
             .await?,
     ))
@@ -70,7 +70,7 @@ pub async fn remove_logo(
             .db
             .call(|c| {
                 brand::clear_logo(c)?;
-                brand::view(c)
+                brand::admin_view(c)
             })
             .await?,
     ))
@@ -92,7 +92,7 @@ pub async fn set_accent(
             .db
             .call(move |c| {
                 brand::set_accent(c, req.accent.as_deref())?;
-                brand::view(c)
+                brand::admin_view(c)
             })
             .await?,
     ))

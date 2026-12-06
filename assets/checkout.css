@@ -95,3 +95,7 @@ details{margin-top:16px}summary{cursor:pointer;color:var(--muted);font-size:14px
 /* Paid: a big check mark in the message */
 .status.ok::before{content:"\2713";width:auto;height:auto;border:0;background:none;color:var(--ok);font-size:22px;font-weight:800;line-height:1;vertical-align:-2px;margin-right:8px}
 .logo{height:64px;max-width:240px;width:auto;object-fit:contain;border-radius:12px}header .dot.hidden{display:none}
+.auto-ret{text-align:center;margin:8px 0 14px;font-size:14px;color:var(--muted);display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}
+.auto-ret button{background:none;border:0;padding:4px 6px;font:inherit;font-weight:700;color:var(--fg);text-decoration:underline;cursor:pointer}
+.quick-steps{margin:6px 0 0;padding-left:20px;font-size:14px;color:var(--muted)}.quick-steps li{margin:6px 0}
+.btn.copied{background:var(--ok-bg);color:var(--ok)}

@@ -93,10 +93,56 @@ pub fn accent(conn: &Connection) -> Result<Option<String>, AppError> {
     Ok(settings::get(conn, ACCENT_KEY)?.and_then(|a| valid_accent(&a)))
 }
 
-/// What the checkout page and the Settings tab are told.
+/// Relative luminance (0.0 = black, 1.0 = white) of a valid `#rrggbb` colour.
+fn luminance(accent: &str) -> Option<f64> {
+    let hex = accent.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f64;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f64;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f64;
+    Some((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0)
+}
+
+/// Readable button text colour for a `#rrggbb` accent colour.
+pub fn on_accent(accent: &str) -> &'static str {
+    match luminance(accent) {
+        Some(l) if l < 0.55 => "#ffffff",
+        _ => "#1d1530",
+    }
+}
+
+/// True when a colour is so light it can look faint against white cards.
+pub fn is_very_light(accent: &str) -> bool {
+    luminance(accent).is_some_and(|l| l > 0.88)
+}
+
+/// What the checkout page is told.
 pub fn view(conn: &Connection) -> Result<Value, AppError> {
     let logo = logo(conn)?.map(|(_, b)| format!("/brand/logo?v={}", logo_version(&b)));
     Ok(json!({ "accent": accent(conn)?, "logo": logo }))
+}
+
+/// What the Settings tab is told (adds contrast info and the shop's name for the live preview).
+pub fn admin_view(conn: &Connection) -> Result<Value, AppError> {
+    let acc = accent(conn)?;
+    let logo = logo(conn)?.map(|(_, b)| format!("/brand/logo?v={}", logo_version(&b)));
+    let eff = acc.as_deref().unwrap_or("#ff8a00");
+    let store_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM stores ORDER BY created_at LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(json!({
+        "accent": acc,
+        "logo": logo,
+        "on_accent": on_accent(eff),
+        "very_light": is_very_light(eff),
+        "store_name": store_name,
+    }))
 }
 
 #[cfg(test)]
@@ -179,5 +225,20 @@ mod tests {
         clear_logo(&c).unwrap();
         set_accent(&c, None).unwrap();
         assert_eq!(view(&c).unwrap(), json!({"accent": null, "logo": null}));
+    }
+
+    #[test]
+    fn contrast_and_admin_view_help_the_live_preview() {
+        assert_eq!(on_accent("#1a3f8f"), "#ffffff");
+        assert_eq!(on_accent("#ff8a00"), "#1d1530");
+        assert_eq!(on_accent("invalid"), "#1d1530");
+        assert!(is_very_light("#f8f9fa"));
+        assert!(!is_very_light("#ff8a00"));
+        let c = Connection::open_in_memory().unwrap();
+        set_accent(&c, Some("#1a3f8f")).unwrap();
+        let v = admin_view(&c).unwrap();
+        assert_eq!(v["accent"], "#1a3f8f");
+        assert_eq!(v["on_accent"], "#ffffff");
+        assert_eq!(v["very_light"], false);
     }
 }

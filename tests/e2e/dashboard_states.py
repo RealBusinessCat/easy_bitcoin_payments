@@ -483,7 +483,11 @@ def main():
                 pr.append(f"a >500 KB picture is shrunk to <= 500 KB before upload: {bh.st['bodies']}")
             if "Saved. Your logo is on the payment page" not in p.inner_text("#brand-card"):
                 pr.append("a shrunk picture saves cleanly")
+            if not p.is_visible("#brand-preview"): pr.append("Settings shows a live checkout preview card")
+            p.evaluate("var c=document.getElementById('brand-accent'); c.value='#f9f9f9'; c.dispatchEvent(new Event('input'))")
+            if not p.is_visible("#brand-contrast-note"): pr.append("a very light colour shows a low-contrast hint")
             p.evaluate("var c=document.getElementById('brand-accent'); c.value='#1a3f8f'; c.dispatchEvent(new Event('input'))")
+            if p.is_visible("#brand-contrast-note"): pr.append("a readable colour hides the low-contrast hint")
             p.click("#brand-accent-save"); p.wait_for_timeout(400)
             if bh.st["accent"] != "#1a3f8f": pr.append(f"the colour is saved: {bh.st['accent']!r}")
             if p.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()") != "#1a3f8f":

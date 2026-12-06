@@ -298,6 +298,42 @@ function renderBrand(b) {
   box.appendChild(el("h3", "Colour", ""));
   var col = document.createElement("input"); col.type = "color"; col.id = "brand-accent"; col.value = b.accent || "#ff8a00";
   box.appendChild(col);
+  var cnote = el("p", "", "msg warn hidden"); cnote.id = "brand-contrast-note";
+  box.appendChild(cnote);
+  // Live checkout preview (updates as you drag the colour picker)
+  var pvBox = el("div", "", "brand-pv"); pvBox.id = "brand-preview";
+  var pvHead = el("div", "", "brand-pv-head");
+  var pvDot = null;
+  if (b.logo && b.logo.indexOf("/brand/logo") === 0) {
+    var pvImg = document.createElement("img"); pvImg.src = b.logo; pvImg.alt = ""; pvImg.className = "brand-pv-logo";
+    pvHead.appendChild(pvImg);
+  } else {
+    pvDot = el("span", "", "brand-pv-dot");
+    pvHead.appendChild(pvDot);
+  }
+  pvHead.appendChild(el("span", b.store_name || "Your shop"));
+  pvBox.appendChild(pvHead);
+  pvBox.appendChild(el("div", "USD 10.00", "brand-pv-amt"));
+  pvBox.appendChild(el("div", "about 15,000 sats", "muted"));
+  var pvBtn = el("div", "Open in my wallet app", "brand-pv-btn"); pvBtn.id = "brand-preview-btn";
+  pvBox.appendChild(pvBtn);
+  box.appendChild(pvBox);
+  function paintPreview(hex) {
+    var a = /^#[0-9a-f]{6}$/i.test(hex) ? hex : "#ff8a00";
+    var n = parseInt(a.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, bl = n & 255;
+    var lum = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255;
+    var on = lum < 0.55 ? "#ffffff" : "#1d1530";
+    pvBtn.style.background = a; pvBtn.style.color = on;
+    if (pvDot) pvDot.style.background = a;
+    if (lum > 0.88) {
+      cnote.textContent = "This colour is very light and may look faint on white cards. A darker shade is easier to see.";
+      cnote.classList.remove("hidden");
+    } else {
+      cnote.classList.add("hidden");
+    }
+  }
+  paintPreview(col.value);
+  col.addEventListener("input", function () { paintPreview(col.value); });
   var row2 = el("div", "", "btns");
   var sv = el("button", "Save this colour", "primary"); sv.type = "button"; sv.id = "brand-accent-save";
   sv.addEventListener("click", function () {
@@ -3053,6 +3089,57 @@ function invReceipt(r) {
   return lines.join("\n");
 }
 
+// Branded PNG receipt card for a paid/overpaid invoice (no customer name).
+function invReceiptPicture(r) {
+  var W = 640, H = r.test_mode ? 390 : 340, pad = 28;
+  var cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  var ctx = cv.getContext("2d");
+  ctx.fillStyle = "#fff8ec"; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "#1d1530"; ctx.lineWidth = 4; ctx.strokeRect(10, 10, W - 20, H - 20);
+  var y = pad + 12;
+  if (r.test_mode) {
+    ctx.fillStyle = "#fff1b8"; ctx.fillRect(pad, y - 6, W - pad * 2, 34);
+    ctx.strokeStyle = "#1d1530"; ctx.lineWidth = 2; ctx.strokeRect(pad, y - 6, W - pad * 2, 34);
+    ctx.fillStyle = "#1d1530"; ctx.font = "bold 14px sans-serif";
+    ctx.fillText("TEST RECEIPT: play money (signet), not real Bitcoin.", pad + 10, y + 16);
+    y += 48;
+  }
+  var acc = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#ff8a00";
+  ctx.fillStyle = acc; ctx.beginPath(); ctx.arc(pad + 10, y + 8, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#1d1530"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#1d1530"; ctx.font = "bold 24px sans-serif";
+  ctx.fillText(String(r.store_name || "Receipt").slice(0, 36), pad + 30, y + 16);
+  // Green Paid pill
+  ctx.fillStyle = "#d8f5ec"; ctx.fillRect(W - pad - 118, y - 8, 118, 32);
+  ctx.strokeStyle = "#0b6556"; ctx.lineWidth = 2; ctx.strokeRect(W - pad - 118, y - 8, 118, 32);
+  ctx.fillStyle = "#0b6556"; ctx.font = "bold 15px sans-serif";
+  ctx.fillText("\u2713 Paid", W - pad - 92, y + 13);
+  y += 48;
+  ctx.fillStyle = "#5c5470"; ctx.font = "600 16px sans-serif";
+  ctx.fillText("Receipt for Invoice " + (r.invoice_number || ""), pad, y);
+  y += 42;
+  ctx.fillStyle = "#1d1530"; ctx.font = "bold 32px sans-serif";
+  ctx.fillText(invAmountLabel(r), pad, y);
+  y += 32;
+  if (r.status === "overpaid") {
+    ctx.fillStyle = "#5c5470"; ctx.font = "15px sans-serif";
+    ctx.fillText("Received: " + invSats(r.paid_sats), pad, y);
+    y += 24;
+  }
+  if (r.note) {
+    ctx.fillStyle = "#1d1530"; ctx.font = "16px sans-serif";
+    ctx.fillText("For: " + String(r.note).slice(0, 60), pad, y);
+    y += 26;
+  }
+  if (r.paid_at) {
+    ctx.fillStyle = "#5c5470"; ctx.font = "15px sans-serif";
+    ctx.fillText("Paid on " + invWhen(r.paid_at), pad, y);
+    y += 28;
+  }
+  ctx.fillStyle = "#0b6556"; ctx.font = "bold 16px sans-serif";
+  ctx.fillText("Paid in full. Thank you!", pad, H - pad - 4);
+  return cv;
+}
 function renderInvoice(r) {
   INV.cur = r;
   invWatch(r);
@@ -3129,15 +3216,20 @@ function renderInvoice(r) {
     if (b3.firstChild) box.appendChild(b3);
   }
   if (r.status === "paid" || r.status === "overpaid") {
-    var rtext = invReceipt(r);
+    var rtext = r.receipt_text || invReceipt(r);
+    var rname = "receipt-" + String(r.invoice_number || "").replace(/[^A-Za-z0-9_-]+/g, "-") + ".png";
     box.appendChild(el("h3", "Receipt"));
-    box.appendChild(el("p", "Send your customer a receipt if they want one:", "muted"));
+    box.appendChild(el("p", "Send your customer a receipt (text or picture):", "muted"));
     var rt = el("div", rtext, "inv-text"); rt.id = "inv-receipt"; box.appendChild(rt);
+    var rcv = invReceiptPicture(r);
+    var rimg = el("img", undefined, "inv-pic"); rimg.alt = "Receipt picture for invoice " + (r.invoice_number || ""); rimg.id = "inv-receipt-pic";
+    try { rimg.src = rcv.toDataURL("image/png"); } catch (e) {}
+    box.appendChild(rimg);
     var rb = el("div", "", "btns");
-    rb.appendChild(button("Copy receipt", function () { invCopyText(rtext, msgId, "Receipt copied."); }));
-    if (navigator.share) rb.appendChild(button("Share receipt", function () {
-      navigator.share({ text: rtext }).catch(function (e) { if (e && e.name !== "AbortError") say(msgId, "Could not open sharing. Use Copy receipt instead.", true); });
-    }));
+    rb.appendChild(button("Copy receipt", function () { invCopyText(rtext, msgId, "Receipt copied."); }, "primary"));
+    rb.appendChild(button("Copy receipt picture", function () { invCopyPicture(rcv, msgId); }));
+    rb.appendChild(button("Save receipt picture", function () { invSavePicture(rcv, rname, msgId); }));
+    if (navigator.share) rb.appendChild(button("Share receipt", function () { invShare(rtext, rcv, rname, msgId); }));
     box.appendChild(rb);
   }
   var b4 = el("div", "", "btns");
@@ -3154,6 +3246,10 @@ function renderInvoice(r) {
     invFill({ sats: r.amount_sats, currency: r.fiat_currency, fiat: r.fiat_amount, customer: r.customer_name, note: r.note,
       msg: "Filled in from invoice " + (r.invoice_number || "") + ". Change anything you need, then press Make the invoice." });
   }));
+  var plink = el("a", "Print / Save PDF", "btn"); plink.id = "inv-print";
+  plink.href = "/api/v1/admin/invoices/" + encodeURIComponent(r.id) + "/print";
+  plink.target = "_blank"; plink.rel = "noopener noreferrer";
+  b4.appendChild(plink);
   box.appendChild(b4);
   var m = el("p", "", "msg hidden"); m.id = msgId; box.appendChild(m);
 }
@@ -3163,6 +3259,7 @@ function loadInvList() {
   api("GET", "/api/v1/admin/invoices?limit=100" + (q ? "&q=" + encodeURIComponent(q) : "")).then(function (list) {
     var box = $("inv-list"); clear(box);
     list.forEach(function (r) {
+      var wrap = el("div", "", "inv-item");
       var b = el("button", "", "inv-row"); b.type = "button";
       var l = el("span", "", "pl");
       l.appendChild(el("span", invAmountLabel(r), "pa"));
@@ -3172,7 +3269,13 @@ function loadInvList() {
       else if (r.status === "underpaid") l.appendChild(el("span", "Part paid: " + Number(r.paid_sats).toLocaleString("en-US") + " of " + Number(r.amount_sats).toLocaleString("en-US") + " sats", "pd"));
       b.appendChild(l); b.appendChild(invPills(r));
       b.addEventListener("click", function () { renderInvoice(r); try { $("inv-out").scrollIntoView({ behavior: "smooth" }); } catch (e) {} });
-      box.appendChild(b);
+      var dup = el("button", "Duplicate", "small"); dup.type = "button";
+      dup.addEventListener("click", function () {
+        invFill({ sats: r.amount_sats, currency: r.fiat_currency, fiat: r.fiat_amount, customer: r.customer_name, note: r.note,
+          msg: "Duplicated from invoice " + (r.invoice_number || "") + ". Check it, then press Make the invoice." });
+      });
+      wrap.appendChild(b); wrap.appendChild(dup);
+      box.appendChild(wrap);
     });
     if (!list.length) box.appendChild(el("span", q ? "No invoice matches that search." : "No invoices yet. Make your first one above.", "muted"));
   }).catch(function (e) { $("inv-list").textContent = e.message; });

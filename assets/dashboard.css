@@ -43,7 +43,7 @@ details.fold>summary::after{content:"\25B8"}
 details.fold[open]>summary::after{content:"\25BE"}
 details.fold[open]>summary{margin-bottom:10px}
 summary{cursor:pointer;min-height:44px;padding:10px 0}
-button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button,a.btn{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
 button.primary{background:var(--accent);color:var(--on-accent);font-weight:700;box-shadow:0 3px 0 var(--shadow)}
 button.primary:active{transform:translateY(2px);box-shadow:0 1px 0 var(--shadow)}
 button.plain{background:transparent}
@@ -104,8 +104,15 @@ details.updfold>summary{cursor:pointer;color:var(--muted);font-size:.95em;paddin
 .inv-pic{display:block;width:100%;height:auto;border-radius:14px;margin:10px 0;border:2px solid var(--line)}
 .warnbox{background:var(--warn-bg);color:var(--fg);border:2px solid var(--line);border-radius:16px;padding:12px;margin-top:12px;font-size:14px;line-height:1.45}
 .warnbox strong{display:block;margin-bottom:4px}
+.inv-item{display:flex;align-items:center;gap:8px;border-bottom:1.5px solid var(--soft)}.inv-item:last-child{border-bottom:0}.inv-item .inv-row{flex:1;min-width:0;border-bottom:0}
 .inv-row{display:flex;justify-content:space-between;gap:10px;width:100%;text-align:left;min-height:52px;padding:8px 4px;border:0;border-bottom:1.5px solid var(--soft);border-radius:0;background:none;white-space:normal}
 .inv-row:last-child{border-bottom:0}.inv-row span{min-width:0;overflow-wrap:anywhere}
+.brand-pv{margin:14px 0 6px;padding:14px;border:2px solid var(--line);border-radius:16px;background:var(--bg);box-shadow:0 3px 0 var(--shadow)}
+.brand-pv-head{display:flex;align-items:center;gap:10px;font-weight:700;margin-bottom:6px}
+.brand-pv-logo{height:40px;max-width:150px;object-fit:contain;border-radius:8px;flex:none}
+.brand-pv-dot{width:16px;height:16px;border-radius:50%;border:2px solid var(--line);flex:none}
+.brand-pv-amt{font-size:22px;font-weight:800;line-height:1.15}
+.brand-pv-btn{display:block;width:100%;margin-top:10px;padding:10px 14px;border-radius:12px;border:2px solid var(--line);text-align:center;font-weight:700;font-size:14px;box-shadow:0 2px 0 var(--shadow)}
 .ark-amt{border:2px solid var(--line);border-radius:16px;padding:10px 12px;margin:10px 0;font-size:14px}.ark-amt strong{display:block;font-size:30px;line-height:1.15;font-weight:800;margin-top:2px}
 /* Status pills: a symbol and one word, so colour is never the only signal; never split across lines. */
 .st{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none;font-size:13px;font-weight:700;line-height:1;padding:5px 10px;border-radius:999px;border:1.5px solid var(--line);background:var(--card);color:var(--muted)}

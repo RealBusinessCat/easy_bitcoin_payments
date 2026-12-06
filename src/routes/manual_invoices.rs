@@ -58,6 +58,8 @@ pub struct ManualInvoiceResponse {
     pub store_name: String,
     pub ark_server: Option<String>,
     pub test_mode: bool,
+    /// Plain-text receipt for a paid/overpaid invoice (generated in Rust; no customer name).
+    pub receipt_text: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,6 +139,12 @@ fn to_response(m: &ManualInvoice, state: &AppState, store_name: &str) -> ManualI
         store_name: store_name.to_string(),
         ark_server: ark_server(&state.config).map(str::to_string),
         test_mode: state.config.mode == "test",
+        receipt_text: manual_invoice::receipt_text(
+            m,
+            store_name,
+            inv.paid_at.map(to_rfc3339).as_deref(),
+            state.config.mode == "test",
+        ),
     }
 }
 
@@ -640,6 +648,38 @@ pub async fn get_one(
         }
     }
     Ok(Json(to_response(&m, &state, &auth.store.name)))
+}
+
+/// `GET /api/v1/admin/invoices/{id}/print` — self-contained printable invoice/receipt
+/// page (Print -> Save as PDF in the browser). Owner-only.
+pub async fn print_view(
+    State(state): State<AppState>,
+    auth: OwnerAuth,
+    Path(id): Path<String>,
+) -> Result<axum::response::Html<String>, AppError> {
+    let store_id = auth.store.id.clone();
+    let (m, brand) = state
+        .db
+        .call(move |conn| {
+            let m = manual_invoice::get(conn, &store_id, &id)?.ok_or(AppError::NotFound)?;
+            let b = crate::brand::view(conn)?;
+            Ok((m, b))
+        })
+        .await?;
+    let created = to_rfc3339(m.invoice.created_at);
+    let expires = to_rfc3339(m.invoice.expires_at);
+    let paid = m.invoice.paid_at.map(to_rfc3339);
+    let html = manual_invoice::render_printable_html(
+        &m,
+        &auth.store.name,
+        &created,
+        &expires,
+        paid.as_deref(),
+        state.config.mode == "test",
+        brand["logo"].as_str(),
+        brand["accent"].as_str(),
+    );
+    Ok(axum::response::Html(html))
 }
 
 /// `POST /api/v1/admin/invoices/{id}/cancel`.
