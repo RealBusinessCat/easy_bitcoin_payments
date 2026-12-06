@@ -390,7 +390,8 @@ impl RateService {
     }
 }
 
-/// The public sources. Each answers for all [`CURRENCIES`] in one request.
+/// The public sources. Most answer for all [`CURRENCIES`] in one request;
+/// Bull Bitcoin is asked once per currency in [`BULL_CURRENCIES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     MempoolSpace,
@@ -398,7 +399,13 @@ pub enum SourceKind {
     CoinGecko,
     Kraken,
     Coinbase,
+    BullBitcoin,
 }
+
+/// The currencies Bull Bitcoin's public `getRate` call quotes against BTC.
+/// It answers "pair not supported" for the others (GBP, CHF and JPY), so
+/// those are never asked of it.
+pub const BULL_CURRENCIES: [&str; 4] = ["USD", "EUR", "CAD", "AUD"];
 
 /// A source and the address to ask.
 #[derive(Debug, Clone)]
@@ -432,6 +439,7 @@ impl SourceKind {
             Self::CoinGecko => "coingecko",
             Self::Kraken => "kraken",
             Self::Coinbase => "coinbase",
+            Self::BullBitcoin => "bullbitcoin",
         }
     }
 
@@ -456,11 +464,16 @@ impl SourceKind {
                     .join(",")
             ),
             Self::Coinbase => "https://api.coinbase.com/v2/exchange-rates?currency=BTC".to_string(),
+            // A public JSON-RPC call (POST), one currency per request.
+            Self::BullBitcoin => "https://www.bullbitcoin.com/api/price".to_string(),
         }
     }
 
     /// Pull every usable fiat-per-BTC price out of one source's JSON answer.
     fn parse(self, body: &Value) -> HashMap<String, f64> {
+        if self == Self::BullBitcoin {
+            return parse_bull_bitcoin(body);
+        }
         let mut out = HashMap::new();
         for currency in CURRENCIES {
             let rate = match self {
@@ -497,6 +510,8 @@ impl SourceKind {
                     .and_then(|r| r.get(currency))
                     .and_then(Value::as_str)
                     .and_then(|s| s.parse::<f64>().ok()),
+                // Answered before the loop (one quote per answer).
+                Self::BullBitcoin => None,
             };
             if let Some(rate) = rate.filter(|r| r.is_finite() && *r > 0.0) {
                 out.insert(currency.to_string(), rate);
@@ -504,6 +519,46 @@ impl SourceKind {
         }
         out
     }
+}
+
+/// One Bull Bitcoin `getRate` answer is one currency's quote:
+/// `{"result": {"element": {"fromCurrency": "BTC", "toCurrency": "USD",
+/// "precision": 2, "price": 4380587, "indexPrice": 4497114, ...}}}`.
+/// The numbers are whole units of 10^-precision. `price` already has Bull's
+/// own spread in it; `indexPrice` is the market rate and is the one used.
+fn parse_bull_bitcoin(body: &Value) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    if body.get("error").is_some_and(|e| !e.is_null()) {
+        return out;
+    }
+    let Some(element) = body.get("result").and_then(|r| r.get("element")) else {
+        return out;
+    };
+    if element.get("fromCurrency").and_then(Value::as_str) != Some("BTC") {
+        return out;
+    }
+    let Some(currency) = element
+        .get("toCurrency")
+        .and_then(Value::as_str)
+        .and_then(|c| BULL_CURRENCIES.iter().find(|known| **known == c))
+    else {
+        return out;
+    };
+    let Some(precision) = element
+        .get("precision")
+        .and_then(Value::as_u64)
+        .filter(|p| *p <= 8)
+    else {
+        return out;
+    };
+    let rate = element
+        .get("indexPrice")
+        .and_then(Value::as_f64)
+        .map(|raw| raw / 10f64.powi(precision as i32));
+    if let Some(rate) = rate.filter(|r| r.is_finite() && *r > 0.0) {
+        out.insert((*currency).to_string(), rate);
+    }
+    out
 }
 
 /// Median of the sample, `None` when it is empty. Even-sized samples average
@@ -522,13 +577,9 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     }
 }
 
-/// Ask one source. `Err` is a plain-words reason for the log.
-async fn fetch_one(
-    client: &reqwest::Client,
-    source: &Source,
-) -> Result<HashMap<String, f64>, String> {
-    let response = client
-        .get(&source.url)
+/// Send a request and read its JSON answer. `Err` is a plain-words reason.
+async fn fetch_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    let response = request
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -538,12 +589,69 @@ async fn fetch_one(
     if bytes.len() > MAX_BODY_BYTES {
         return Err("the answer was unexpectedly large".to_string());
     }
-    let body: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let rates = source.kind.parse(&body);
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// Ask one source. `Err` is a plain-words reason for the log.
+async fn fetch_one(
+    client: &reqwest::Client,
+    source: &Source,
+) -> Result<HashMap<String, f64>, String> {
+    let rates = match source.kind {
+        SourceKind::BullBitcoin => fetch_bull_bitcoin(client, &source.url).await?,
+        _ => {
+            let body = fetch_json(client.get(&source.url)).await?;
+            source.kind.parse(&body)
+        }
+    };
     if rates.is_empty() {
         return Err("no usable prices in the answer".to_string());
     }
     Ok(rates)
+}
+
+/// Bull Bitcoin answers one currency per call, so ask for each of
+/// [`BULL_CURRENCIES`] at once. A currency that fails is skipped; it is an
+/// error only when none of them gave a price.
+async fn fetch_bull_bitcoin(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<HashMap<String, f64>, String> {
+    let mut lookups = tokio::task::JoinSet::new();
+    for currency in BULL_CURRENCIES {
+        let request = client.post(url).json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": format!("ebp-{currency}"),
+            "method": "getRate",
+            "params": {"element": {"fromCurrency": "BTC", "toCurrency": currency}},
+        }));
+        lookups.spawn(async move {
+            let rates = fetch_json(request)
+                .await
+                .map(|body| parse_bull_bitcoin(&body));
+            (currency, rates)
+        });
+    }
+    let mut out = HashMap::new();
+    let mut problems = Vec::new();
+    while let Some(joined) = lookups.join_next().await {
+        match joined {
+            // Keep only the currency that was asked for.
+            Ok((currency, Ok(mut rates))) => match rates.remove(currency) {
+                Some(rate) => {
+                    out.insert(currency.to_string(), rate);
+                }
+                None => problems.push(format!("{currency}: no usable price")),
+            },
+            Ok((currency, Err(why))) => problems.push(format!("{currency}: {why}")),
+            Err(why) => problems.push(format!("a price lookup crashed: {why}")),
+        }
+    }
+    if out.is_empty() {
+        problems.sort();
+        return Err(problems.join("; "));
+    }
+    Ok(out)
 }
 
 /// Convert a fiat amount to sats at a locked rate, rounding to the nearest sat.
@@ -645,7 +753,10 @@ pub fn sats_with_usd(sats: i64, usd_per_btc: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::get, Json, Router};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
     use serde_json::json;
 
     #[test]
@@ -745,6 +856,65 @@ mod tests {
         assert_eq!(p.len(), 2);
     }
 
+    fn bull_answer(currency: &str, price: i64, index_price: i64) -> Value {
+        json!({"jsonrpc": "2.0", "id": "x", "result": {"element": {
+            "fromCurrency": "BTC",
+            "toCurrency": currency,
+            "price": price,
+            "priceCurrency": currency,
+            "precision": 2,
+            "indexPrice": index_price,
+            "createdAt": "2026-12-06T11:22:51.297Z"
+        }}})
+    }
+
+    #[test]
+    fn bull_bitcoin_answers_parse_to_the_index_price() {
+        // The spread price (4,380,587) is ignored; the index price is used,
+        // scaled down by the precision.
+        let p = SourceKind::BullBitcoin.parse(&bull_answer("USD", 4_380_587, 4_497_114));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.get("USD"), Some(&44_971.14));
+        let p = SourceKind::BullBitcoin.parse(&bull_answer("AUD", 6_608_818, 6_867_600));
+        assert_eq!(p.get("AUD"), Some(&68_676.0));
+    }
+
+    #[test]
+    fn bull_bitcoin_answers_that_are_not_a_usable_quote_are_skipped() {
+        let usable = bull_answer("EUR", 4_027_636, 4_151_585);
+        assert_eq!(SourceKind::BullBitcoin.parse(&usable).len(), 1);
+
+        // An error answer (a pair Bull does not quote).
+        let error = json!({"jsonrpc": "2.0", "id": "x", "error": {
+            "code": -32602, "message": "Invalid Params",
+            "data": {"apiError": {"code": "ERR_PRC_PAIR404"}}
+        }});
+        assert!(SourceKind::BullBitcoin.parse(&error).is_empty());
+
+        // A currency it is not asked for, the wrong direction, a missing or
+        // silly precision, and a zero, negative or non-number price.
+        assert!(SourceKind::BullBitcoin
+            .parse(&bull_answer("JPY", 1, 9_000_000))
+            .is_empty());
+        let mut backwards = usable.clone();
+        backwards["result"]["element"]["fromCurrency"] = json!("USD");
+        assert!(SourceKind::BullBitcoin.parse(&backwards).is_empty());
+        let mut no_precision = usable.clone();
+        no_precision["result"]["element"]
+            .as_object_mut()
+            .unwrap()
+            .remove("precision");
+        assert!(SourceKind::BullBitcoin.parse(&no_precision).is_empty());
+        let mut huge_precision = usable.clone();
+        huge_precision["result"]["element"]["precision"] = json!(9);
+        assert!(SourceKind::BullBitcoin.parse(&huge_precision).is_empty());
+        for bad in [json!(0), json!(-5), json!("4151585"), json!(null)] {
+            let mut answer = usable.clone();
+            answer["result"]["element"]["indexPrice"] = bad;
+            assert!(SourceKind::BullBitcoin.parse(&answer).is_empty());
+        }
+    }
+
     #[test]
     fn junk_answers_give_no_prices() {
         for kind in [
@@ -753,6 +923,7 @@ mod tests {
             SourceKind::CoinGecko,
             SourceKind::Kraken,
             SourceKind::Coinbase,
+            SourceKind::BullBitcoin,
         ] {
             assert!(kind.parse(&json!({})).is_empty());
             assert!(kind.parse(&json!([1, 2, 3])).is_empty());
@@ -923,6 +1094,32 @@ mod tests {
         assert_eq!(junk.newest_age_secs(), None);
     }
 
+    /// A stand-in for Bull Bitcoin's `getRate`: USD, EUR, CAD and AUD answer,
+    /// anything else is "pair not supported".
+    async fn bull_rpc(Json(request): Json<Value>) -> Json<Value> {
+        assert_eq!(request["method"], "getRate");
+        assert_eq!(request["params"]["element"]["fromCurrency"], "BTC");
+        let currency = request["params"]["element"]["toCurrency"]
+            .as_str()
+            .unwrap_or_default();
+        Json(match currency {
+            "USD" => bull_answer("USD", 9_900_000, 10_000_000),
+            "EUR" => bull_answer("EUR", 8_900_000, 9_000_000),
+            _ => json!({"jsonrpc": "2.0", "id": "x", "error": {"code": -32602}}),
+        })
+    }
+
+    /// Only one currency answers; the others are server errors.
+    async fn bull_rpc_one_currency(
+        Json(request): Json<Value>,
+    ) -> Result<Json<Value>, axum::http::StatusCode> {
+        if request["params"]["element"]["toCurrency"] == "CAD" {
+            Ok(Json(bull_answer("CAD", 13_000_000, 13_100_000)))
+        } else {
+            Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+
     async fn mock_server() -> String {
         let app = Router::new()
             .route(
@@ -939,7 +1136,9 @@ mod tests {
                 "/broken",
                 get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "oops") }),
             )
-            .route("/junk", get(|| async { "<html>not json</html>" }));
+            .route("/junk", get(|| async { "<html>not json</html>" }))
+            .route("/bull", post(bull_rpc))
+            .route("/bull-down", post(bull_rpc_one_currency));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -1198,5 +1397,52 @@ mod tests {
             now_unix()
         ));
         assert_eq!(held.usd_per_btc(), Some(62_000.0));
+    }
+
+    #[tokio::test]
+    async fn bull_bitcoin_is_asked_one_currency_at_a_time() {
+        let base = mock_server().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let bull = Source {
+            kind: SourceKind::BullBitcoin,
+            url: format!("{base}/bull"),
+        };
+        let rates = fetch_one(&client, &bull).await.unwrap();
+        // Four are asked; two answered. The failed ones are just left out.
+        assert_eq!(rates.len(), 2, "{rates:?}");
+        assert_eq!(rates.get("USD"), Some(&100_000.0));
+        assert_eq!(rates.get("EUR"), Some(&90_000.0));
+
+        // Some currencies failing is fine; every one failing is an error.
+        let partial = Source {
+            kind: SourceKind::BullBitcoin,
+            url: format!("{base}/bull-down"),
+        };
+        let rates = fetch_one(&client, &partial).await.unwrap();
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates.get("CAD"), Some(&131_000.0));
+        let dead = Source {
+            kind: SourceKind::BullBitcoin,
+            url: "http://127.0.0.1:1/price".to_string(),
+        };
+        assert!(fetch_one(&client, &dead).await.is_err());
+
+        // Together with mempool.space, the two agree and set the price.
+        let sources = vec![
+            Source {
+                kind: SourceKind::MempoolSpace,
+                url: format!("{base}/mempool"),
+            },
+            bull,
+        ];
+        let service = RateService::new();
+        let report = service.refresh(&client, &sources).await;
+        assert_eq!(report.answered, vec!["bullbitcoin", "mempool.space"]);
+        assert_eq!(report.updated, vec!["EUR".to_string(), "USD".to_string()]);
+        assert_eq!(service.usd_per_btc(), Some(100_000.0));
+        assert_eq!(service.usd_sources(), vec!["bullbitcoin", "mempool.space"]);
     }
 }
