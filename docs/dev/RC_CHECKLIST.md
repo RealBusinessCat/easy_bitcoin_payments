@@ -74,13 +74,15 @@ that release's cut checklist on the test server. Still open:
    workflow runs `scripts/check_release_version.sh vX.Y.Z` first and stops
    before building if any of these disagree with the tag (you can run it
    yourself first).
-3a. **Release notes check** (before the owner tags). Read the notes against the diff since the last
-   tag (`git diff <last tag>..main`), not against the pull request titles:
+3a. **Release notes check** (before the owner tags). Read the notes against the full diff since the last
+   tag (`git diff <last tag>..main`), including `scripts/` and `.github/` — not just `src/` or pull request titles:
    - Every removed or renamed response header, file column, setting or button is named in the
      notes, even if only the admin page reads it ("API answers only add": a removal is breaking,
      so it needs the owner's yes first).
-   - Every blanket claim ("nothing changed", "only the wording changed", "one tool updated", "no
-     breaking changes") is true for the whole diff, or is scoped to the bullet it sits in.
+   - Every blanket or negative claim ("nothing changed", "only reads", "nothing is downloaded",
+     "only the wording changed", "one tool updated", "no breaking changes") is verified literally
+     against the actual diff hunks — do not write "nothing is downloaded" if a script calls `curl`,
+     `git fetch`, or `get-cosign.sh`, and scope any claim to the exact bullet it sits in.
    - Every security or money-safety change in `CHANGELOG.md` is also in the notes, in plain words.
    - After publishing, open the GitHub release page and check the WHOLE "Release notes" section was
      pasted (including "Also changed"). The page adds its own pull request list under it.
