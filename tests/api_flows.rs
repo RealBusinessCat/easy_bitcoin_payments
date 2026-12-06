@@ -6354,7 +6354,7 @@ async fn home_gets_the_total_received_from_counted_payments_only() {
 }
 
 /// The shop's own look on the checkout page: a logo picture (checked by its first bytes, at most
-/// 200 KB, served from this server) and an accent colour, both in the checkout data.
+/// 500 KB, served from this server) and an accent colour, both in the checkout data.
 #[tokio::test]
 async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictures() {
     use easy_bitcoin_payments::brand::MAX_LOGO_BYTES;
@@ -6409,13 +6409,20 @@ async fn the_checkout_shows_the_shops_logo_and_colour_and_takes_only_real_pictur
     assert_eq!(svg.status(), 400);
     let mut big = png.clone();
     big.resize(MAX_LOGO_BYTES + 1, 0);
-    assert_eq!(upload(big).await.unwrap().status(), 400, "just over 200 KB");
+    assert_eq!(upload(big).await.unwrap().status(), 400, "just over 500 KB");
     let mut huge = png.clone();
     huge.resize(MAX_LOGO_BYTES + 50_000, 0);
     assert_eq!(
         upload(huge).await.unwrap().status(),
         413,
         "refused before it is read"
+    );
+    let mut medium = png.clone();
+    medium.resize(300 * 1024, 0);
+    assert_eq!(
+        upload(medium).await.unwrap().status(),
+        200,
+        "300 KB logo is accepted under the 500 KB limit"
     );
 
     let ok = upload(png.clone()).await.unwrap();

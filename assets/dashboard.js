@@ -155,8 +155,57 @@ function apiCall(method, path, body) {
     });
 }
 
-// Your checkout's look: a logo (PNG, JPEG or WebP, under 200 KB; the server checks the file itself)
-// and an accent colour, both shown on the page where customers pay. Design only.
+// Your checkout's look: a logo (PNG, JPEG or WebP, under 500 KB; larger ones are shrunk in the
+// browser before upload, and the server still checks the file itself) and an accent colour, shown
+// on both the payment page and your payment server screens. Design only.
+var MAX_LOGO_BYTES = 500 * 1024;
+var MAX_RAW_LOGO_BYTES = 15 * 1024 * 1024;
+var MAX_LOGO_DIM = 512;
+function shrinkLogo(f) {
+  if (f.size <= MAX_LOGO_BYTES) return Promise.resolve(f);
+  if (f.size > MAX_RAW_LOGO_BYTES) return Promise.reject(new Error("That picture is too big. Use a smaller picture."));
+  if (f.type && f.type !== "image/png" && f.type !== "image/jpeg" && f.type !== "image/webp") {
+    return Promise.reject(new Error("Use a PNG, JPEG or WebP picture."));
+  }
+  return new Promise(function (resolve, reject) {
+    var fr = new FileReader();
+    fr.onerror = function () { reject(new Error("Use a PNG, JPEG or WebP picture.")); };
+    fr.onload = function () {
+      var img = new Image();
+      img.onload = function () {
+        var w = img.naturalWidth || img.width;
+        var h = img.naturalHeight || img.height;
+        if (!w || !h) { reject(new Error("Use a PNG, JPEG or WebP picture.")); return; }
+        var scale = Math.min(1, MAX_LOGO_DIM / Math.max(w, h));
+        var tw = Math.max(1, Math.round(w * scale));
+        var th = Math.max(1, Math.round(h * scale));
+        var tries = f.type === "image/png"
+          ? [["image/png", undefined, false], ["image/webp", 0.85, false], ["image/webp", 0.7, false], ["image/jpeg", 0.85, true], ["image/jpeg", 0.65, true]]
+          : f.type === "image/webp"
+            ? [["image/webp", 0.85, false], ["image/webp", 0.7, false], ["image/jpeg", 0.85, true], ["image/jpeg", 0.65, true]]
+            : [["image/jpeg", 0.85, true], ["image/jpeg", 0.7, true], ["image/jpeg", 0.55, true]];
+        var i = 0;
+        function next() {
+          if (i >= tries.length) { reject(new Error("That picture is too big. Use one under 500 KB.")); return; }
+          var t = tries[i++];
+          var c = document.createElement("canvas"); c.width = tw; c.height = th;
+          var ctx = c.getContext("2d");
+          if (!ctx) { reject(new Error("That picture is too big. Use one under 500 KB.")); return; }
+          if (t[2]) { ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, tw, th); }
+          ctx.drawImage(img, 0, 0, tw, th);
+          c.toBlob(function (blob) {
+            if (blob && blob.size > 0 && blob.size <= MAX_LOGO_BYTES) resolve(blob);
+            else next();
+          }, t[0], t[1]);
+        }
+        next();
+      };
+      img.onerror = function () { reject(new Error("Use a PNG, JPEG or WebP picture.")); };
+      img.src = fr.result;
+    };
+    fr.readAsDataURL(f);
+  });
+}
 // Apply the shop's logo and button colour on the payment server's own screens too.
 // Design only; invalid or external values leave the standard look.
 function applyDashBrand(b) {
@@ -212,20 +261,23 @@ function renderBrand(b) {
   }
   var file = document.createElement("input"); file.type = "file"; file.id = "brand-logo-file"; file.accept = "image/png,image/jpeg,image/webp";
   box.appendChild(file);
-  box.appendChild(el("p", "A PNG, JPEG or WebP picture under 200 KB. A wide logo on a clear background looks best.", "muted"));
+  box.appendChild(el("p", "A PNG, JPEG or WebP picture (larger ones are shrunk automatically, up to 500 KB). A wide logo on a clear background looks best.", "muted"));
   var row = el("div", "", "btns");
   var up = el("button", b.logo ? "Use this picture instead" : "Use this picture", "primary"); up.type = "button"; up.id = "brand-logo-save";
   up.addEventListener("click", function () {
     var f = file.files && file.files[0];
     if (!f) { say("Choose a picture first.", true); return; }
-    if (f.size > 200 * 1024) { say("That picture is too big. Use one under 200 KB.", true); return; }
     up.disabled = true;
-    fetch("/admin/brand/logo", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/octet-stream", "x-ebp-csrf": csrf }, body: f })
+    if (f.size > MAX_LOGO_BYTES) say("Shrinking picture\u2026", false);
+    shrinkLogo(f)
+      .then(function (body) {
+        return fetch("/admin/brand/logo", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/octet-stream", "x-ebp-csrf": csrf }, body: body });
+      })
       .then(function (r) {
         return r.text().then(function (t) {
           var j = null; try { j = JSON.parse(t); } catch (e) {}
           if (r.status === 401) { signedOut(); throw new Error("Please sign in again."); }
-          if (r.status === 413) throw new Error("That picture is too big. Use one under 200 KB.");
+          if (r.status === 413) throw new Error("That picture is too big. Use one under 500 KB.");
           if (!r.ok) throw new Error((j && j.error && j.error.message) || "The picture was not saved. Try again.");
           return j;
         });

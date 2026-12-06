@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Checkout logo: larger pictures are shrunk automatically in the browser, and the server accepts up to 500 KB** (up from 200 KB). On **your payment server → Settings → Your checkout's look**, if you pick a PNG, JPEG or WebP picture larger than 500 KB, the browser scales it down to fit (keeping transparent backgrounds where possible) before uploading. The server still checks the file's real bytes (PNG, JPEG or WebP only, at most 500 KB) and adds no new server-side image library. **Not breaking, no database change.**
 - **Your logo and colour now also show on your payment server's own screens, and the logo on the checkout page is larger** (64px tall instead of 40px so it is easy to see). Your logo replaces the orange dot in the top bar across Home and all admin tabs, and your chosen colour applies to primary buttons with automatic light/dark text contrast. Updating or removing them in Settings takes effect right away. Display only; no database change.
 - **Settings row icons:** added the missing icons for **Your currency**, **Your checkout's look**, **Use your own address**, and **Get help** on **your payment server → Settings** (they showed as solid dark squares). Display only; no database change.
 

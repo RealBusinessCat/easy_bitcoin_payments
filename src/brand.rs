@@ -1,7 +1,7 @@
 //! The shop's own look on the checkout page: an optional logo and an accent colour.
 //!
 //! The owner sets them on the Settings tab. The logo is stored in `settings` (hex), at most
-//! 200 KB, and must really be a PNG, JPEG or WebP picture: the server reads the file's first bytes
+//! 500 KB, and must really be a PNG, JPEG or WebP picture: the server reads the file's first bytes
 //! and ignores what the browser says it is. SVG is refused (it can carry scripts). The picture is
 //! served from this server (`/brand/logo`), so the checkout page loads nothing from anywhere else.
 //! Nothing here touches money.
@@ -16,7 +16,7 @@ use crate::settings;
 const LOGO_KEY: &str = "brand_logo_hex";
 const ACCENT_KEY: &str = "brand_accent";
 /// The largest logo accepted, in bytes.
-pub const MAX_LOGO_BYTES: usize = 200 * 1024;
+pub const MAX_LOGO_BYTES: usize = 500 * 1024;
 
 /// What a picture really is, from its first bytes. Only PNG, JPEG and WebP.
 pub fn logo_type(bytes: &[u8]) -> Option<&'static str> {
@@ -38,7 +38,7 @@ pub fn check_logo(bytes: &[u8]) -> Result<&'static str, AppError> {
     }
     if bytes.len() > MAX_LOGO_BYTES {
         return Err(AppError::BadRequest(
-            "That picture is too big. Use one under 200 KB (a small PNG or JPEG of your logo)."
+            "That picture is too big. Use one under 500 KB (a PNG, JPEG or WebP picture of your logo)."
                 .into(),
         ));
     }

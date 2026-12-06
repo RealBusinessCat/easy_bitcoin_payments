@@ -2,7 +2,7 @@
 //!
 //! * `GET  /brand/logo` — the logo, for the checkout page (public; 404 when there is none)
 //! * `GET  /admin/brand` — what is set
-//! * `POST /admin/brand/logo` — the picture's bytes as the body (PNG, JPEG or WebP, at most 200 KB)
+//! * `POST /admin/brand/logo` — the picture's bytes as the body (PNG, JPEG or WebP, at most 500 KB)
 //! * `POST /admin/brand/logo/remove` — back to no logo
 //! * `POST /admin/brand/accent` — `{"accent": "#1a7f5a"}`, or `null` for the standard orange
 
