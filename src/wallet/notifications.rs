@@ -28,6 +28,23 @@ const EMPTY_PAUSE: Duration = Duration::from_secs(1);
 /// The longest pause after failures (barkd restarting, an older barkd without
 /// this endpoint).
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Notifications count as healthy while the last clean answer is within this
+/// window (comfortably above `NOTIFICATIONS_WAIT_TIMEOUT` = 90s so an ordinary
+/// idle long-poll never flips health back and forth).
+pub const HEALTHY_MAX_AGE_SECS: i64 = 120;
+
+/// True when barkd's notification stream has answered recently with no
+/// failures since. Pure: unit tested.
+pub fn is_healthy_at(last_answer: i64, failures: u32, now: i64) -> bool {
+    failures == 0 && last_answer > 0 && now.saturating_sub(last_answer) <= HEALTHY_MAX_AGE_SECS
+}
+
+/// True when barkd's notification stream is currently healthy.
+pub fn is_healthy(now: i64) -> bool {
+    let last = LAST_ANSWER_UNIX.load(std::sync::atomic::Ordering::Relaxed);
+    let failures = FAILURES_IN_A_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    is_healthy_at(last, failures, now)
+}
 
 /// What to do after one answer: wake the watcher or not, and how long to pause.
 #[derive(Debug, PartialEq, Eq)]
@@ -161,5 +178,27 @@ mod tests {
             next_step(&err, Duration::ZERO, 2).pause,
             Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn notifications_health_requires_a_recent_answer_and_zero_failures() {
+        let now = 1_800_000_000_i64;
+        assert!(!is_healthy_at(0, 0, now), "never answered yet");
+        assert!(!is_healthy_at(-1, 0, now), "non-positive timestamp");
+        assert!(is_healthy_at(now, 0, now), "just answered");
+        assert!(
+            is_healthy_at(now - HEALTHY_MAX_AGE_SECS, 0, now),
+            "at exact boundary"
+        );
+        assert!(
+            !is_healthy_at(now - HEALTHY_MAX_AGE_SECS - 1, 0, now),
+            "past stale cutoff"
+        );
+        assert!(
+            !is_healthy_at(now, 1, now),
+            "any consecutive failure immediately marks unhealthy"
+        );
+        // Minor clock skew where last_answer is slightly ahead of now stays healthy.
+        assert!(is_healthy_at(now + 2, 0, now));
     }
 }

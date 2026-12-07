@@ -178,6 +178,40 @@ fn handled_key(p: &WalletPayment) -> Option<String> {
     ))
 }
 
+/// Multiplier applied to the safety-net poll interval while barkd's
+/// notification stream is healthy, no invoice is waiting on a customer, and
+/// the last tick succeeded (default 10s → 30s, cutting idle watcher CPU and
+/// barkd history/vtxo traffic by ~3×).
+const IDLE_HEALTHY_MULTIPLIER: u32 = 3;
+
+/// Choose how long the watcher waits before its next safety-net tick.
+///
+/// Any barkd notification still wakes the watcher immediately via
+/// [`crate::wake::watcher`]. As soon as an invoice is open, notifications look
+/// unhealthy, or the last tick failed, the wait stays at the base `interval`.
+pub(crate) fn next_poll_wait(
+    base: Duration,
+    notifications_healthy: bool,
+    has_open_invoice: bool,
+    last_tick_ok: bool,
+) -> Duration {
+    if notifications_healthy && !has_open_invoice && last_tick_ok {
+        base.saturating_mul(IDLE_HEALTHY_MULTIPLIER)
+    } else {
+        base
+    }
+}
+
+/// True when any invoice is waiting on a customer payment or top-up.
+fn has_open_invoice(conn: &rusqlite::Connection) -> Result<bool, AppError> {
+    let open: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invoices WHERE status IN ('pending', 'underpaid'))",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(open != 0)
+}
+
 impl PollingWatcher {
     pub fn new(
         wallet: Arc<dyn WalletAdapter>,
@@ -197,7 +231,9 @@ impl PollingWatcher {
         }
     }
 
-    /// Run forever, polling on the configured interval.
+    /// Run forever, polling on the configured interval (stretched 3× while idle
+    /// and barkd notifications are healthy, with immediate wake-ups on any
+    /// notification).
     pub async fn run(self) {
         // Resume from the persisted cursor so a restart mid-payment loses
         // nothing (re-deliveries are deduped, never double-credited).
@@ -224,34 +260,52 @@ impl PollingWatcher {
             Err(err) => tracing::warn!(error = %err, "could not load the persisted watcher cursor"),
         }
 
-        let mut ticker = tokio::time::interval(self.interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
         // SUPERVISION (beta hardening): each tick runs in its own spawned
         // task, so a panic inside one tick is logged and the loop carries on
         // instead of silently ending payment detection until a restart.
         let this = Arc::new(self);
         loop {
-            // The timer, or a wake-up from the wallet (a barkd notification:
-            // see `crate::wallet::notifications`), whichever comes first. The
-            // timer stays as the safety net: a missed wake-up only costs the
-            // old delay.
-            tokio::select! {
-                _ = ticker.tick() => {}
-                _ = crate::wake::watcher().notified() => {}
-            }
             let worker = Arc::clone(&this);
-            match tokio::spawn(async move { worker.tick().await }).await {
+            let last_tick_ok = match tokio::spawn(async move { worker.tick().await }).await {
                 Ok(Ok(applied)) => {
                     LAST_TICK_UNIX.store(now_unix(), Ordering::Relaxed);
                     if applied > 0 {
                         tracing::info!(applied, "watcher applied payments");
                     }
+                    true
                 }
-                Ok(Err(err)) => tracing::warn!(error = %err, "watcher tick failed"),
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "watcher tick failed");
+                    false
+                }
                 Err(join_err) => {
-                    tracing::error!(error = %join_err, "watcher tick PANICKED; continuing")
+                    tracing::error!(error = %join_err, "watcher tick PANICKED; continuing");
+                    false
                 }
+            };
+
+            let notifications_healthy = crate::wallet::notifications::is_healthy(now_unix());
+            let open_invoice = if last_tick_ok && notifications_healthy {
+                // Fail safe to `true` (keep the short interval) if the check fails.
+                this.db
+                    .call(|conn| has_open_invoice(conn))
+                    .await
+                    .unwrap_or(true)
+            } else {
+                false
+            };
+            let wait = next_poll_wait(
+                this.interval,
+                notifications_healthy,
+                open_invoice,
+                last_tick_ok,
+            );
+            // Wait for the safety-net timer or a wake-up from the wallet (a
+            // barkd notification: see `crate::wallet::notifications`),
+            // whichever comes first.
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = crate::wake::watcher().notified() => {}
             }
         }
     }
@@ -2637,5 +2691,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v1_status, "gone");
+    }
+
+    #[test]
+    fn idle_watcher_stretches_safety_net_only_when_notifications_are_healthy_and_idle() {
+        let base = Duration::from_secs(10);
+        // Only stretches 3x when notifications are healthy, no invoice is open, and last tick succeeded.
+        assert_eq!(
+            next_poll_wait(base, true, false, true),
+            Duration::from_secs(30)
+        );
+        // Any open invoice, unhealthy notifications, or failed tick keeps the base interval.
+        assert_eq!(next_poll_wait(base, true, true, true), base);
+        assert_eq!(next_poll_wait(base, false, false, true), base);
+        assert_eq!(next_poll_wait(base, true, false, false), base);
+        assert_eq!(next_poll_wait(base, false, true, true), base);
+        assert_eq!(next_poll_wait(base, false, false, false), base);
+        assert_eq!(next_poll_wait(base, true, true, false), base);
+        assert_eq!(next_poll_wait(base, false, true, false), base);
+    }
+
+    #[tokio::test]
+    async fn has_open_invoice_distinguishes_open_from_finished_invoices() {
+        let db = Db::open(":memory:").unwrap();
+        assert!(!db.call(|c| has_open_invoice(c)).await.unwrap());
+
+        db.call(|conn| {
+            let (store, _, _) = crate::store::create(conn, "Idle Shop", None)?;
+            for (id, status) in [
+                ("inv_paid", "paid"),
+                ("inv_over", "overpaid"),
+                ("inv_exp", "expired"),
+                ("inv_can", "cancelled"),
+            ] {
+                conn.execute(
+                    "INSERT INTO invoices (id, store_id, status, amount_sats, ark_address, onchain_address, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, 1000, 'tark1a', 'tb1a', 100, 100)",
+                    rusqlite::params![id, store.id, status],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            !db.call(|c| has_open_invoice(c)).await.unwrap(),
+            "terminal invoices do not count as open"
+        );
+
+        db.call(|conn| {
+            let store_id: String =
+                conn.query_row("SELECT id FROM stores LIMIT 1", [], |r| r.get(0))?;
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, ark_address, onchain_address, expires_at, created_at)
+                 VALUES ('inv_under', ?1, 'underpaid', 1000, 'tark1u', 'tb1u', 100, 100)",
+                rusqlite::params![store_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            db.call(|c| has_open_invoice(c)).await.unwrap(),
+            "underpaid invoices keep the short poll interval"
+        );
+
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE invoices SET status = 'pending' WHERE id = 'inv_under'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            db.call(|c| has_open_invoice(c)).await.unwrap(),
+            "pending invoices keep the short poll interval"
+        );
     }
 }

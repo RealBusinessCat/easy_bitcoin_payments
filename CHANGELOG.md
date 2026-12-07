@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Lower idle CPU when wallet notifications are healthy:** while `barkd`'s push notifications are answering cleanly and no customer invoice is currently open (`pending` or `underpaid`), the payment watcher stretches its safety-net poll interval 3× (e.g. 10s → 30s), cutting idle CPU and wallet history traffic by ~3× on small VPSs. Incoming payments still wake the watcher immediately on notification, and any open invoice, notification hiccup, or failed tick keeps the normal interval. **Not breaking, no database change.**
 - **Faster pages and leaner database on small VPSs:**
   - **One database snapshot for Home status (`GET /api/v1/admin/status`):** batched the 12 separate SQLite calls (and 4 separate scans of `payments`) into a single database round-trip before asking `barkd`, reducing lock contention and speeding up Home refreshes.
   - **`ETag` / `304 Not Modified` on built-in scripts, stylesheets, checkout page, and mascot art:** browsers still check for a newer copy after an upgrade (`no-cache`), while repeat loads on phones answer `304 Not Modified` with an empty body instead of re-downloading hundreds of kilobytes.
