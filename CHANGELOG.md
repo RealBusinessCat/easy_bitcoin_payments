@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Faster pages and leaner database on small VPSs:**
+  - **One database snapshot for Home status (`GET /api/v1/admin/status`):** batched the 12 separate SQLite calls (and 4 separate scans of `payments`) into a single database round-trip before asking `barkd`, reducing lock contention and speeding up Home refreshes.
+  - **`ETag` / `304 Not Modified` on built-in scripts, stylesheets, checkout page, and mascot art:** browsers still check for a newer copy after an upgrade (`no-cache`), while repeat loads on phones answer `304 Not Modified` with an empty body instead of re-downloading hundreds of kilobytes.
+  - **Bounded SQLite memory and tidy WAL on 1–2 GB VPSs:** caps SQLite's page cache (~4 MiB), disables `mmap`, limits `-wal` growth to 16 MiB (`journal_size_limit`), and truncates the WAL + runs `PRAGMA optimize` after every 6-hour log sweep and on clean shutdown. **Not breaking, no database schema change.**
 - **Live Checkout Preview in Settings:** **your payment server → Settings → Your checkout's look** now shows a live mini checkout card that updates as you pick a button colour (with Rust-backed contrast checking and a gentle note if a colour is very light). Display only; no database change.
 - **Branded Paid Receipt picture (and Rust receipt text):** paid invoices on **your payment server → Invoices** now build their canonical receipt text in Rust (`receipt_text`) and show a branded receipt picture you can copy, save, or share (with no customer name or addresses). Display only; no database change.
 - **Two-tap repeat billing (Duplicate + Print / Save PDF):** every row in the Invoices list now has a **Duplicate** button that pre-fills the form for a repeat client, and every invoice has a **Print / Save PDF** button backed by a self-contained Rust printable view (`GET /api/v1/admin/invoices/{id}/print`). Additive; no database change.

@@ -4,62 +4,159 @@
 
 use axum::{
     extract::{Path, Query, State},
-    response::Html,
+    http::{HeaderMap, HeaderValue},
+    response::Response,
     Json,
 };
 use rusqlite::OptionalExtension;
 
-use crate::{error::AppError, invoice, routes::AppState};
+use crate::{
+    error::AppError,
+    invoice,
+    routes::{
+        page_assets::{etag_header, StaticAsset},
+        AppState,
+    },
+};
+
+macro_rules! checkout_asset {
+    ($name:ident, $ct:expr, $cc:expr, $bytes:expr) => {
+        static $name: StaticAsset = {
+            const BODY: &[u8] = $bytes;
+            fn etag() -> HeaderValue {
+                etag_header(BODY)
+            }
+            StaticAsset::new($ct, $cc, BODY, etag)
+        };
+    };
+}
+
+const PNG: &str = "image/png";
+const MASCOT_CACHE: &str = "public, max-age=86400";
+
+checkout_asset!(
+    QR_JS,
+    "application/javascript; charset=utf-8",
+    "public, max-age=3600",
+    include_bytes!("../../assets/qr.js")
+);
+checkout_asset!(
+    CHECKOUT_HTML,
+    "text/html; charset=utf-8",
+    "no-cache",
+    include_bytes!("../../assets/checkout.html")
+);
+checkout_asset!(
+    MASCOT_SIR_BODY,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/sir-body.png")
+);
+checkout_asset!(
+    MASCOT_SIR_ARM,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/sir-arm.png")
+);
+checkout_asset!(
+    MASCOT_UFO_TOP,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/ufo-top.png")
+);
+checkout_asset!(
+    MASCOT_UFO_BEAM,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/ufo-beam.png")
+);
+checkout_asset!(
+    MASCOT_FANCY_BODY,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/fancy-body.png")
+);
+checkout_asset!(
+    MASCOT_FANCY_HAT,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/fancy-hat.png")
+);
+checkout_asset!(
+    MASCOT_ACRO,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/acro.png")
+);
+checkout_asset!(
+    MASCOT_SURFER,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/surfer.png")
+);
+checkout_asset!(
+    MASCOT_LIFTER,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/lifter.png")
+);
+checkout_asset!(
+    MASCOT_DJ,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/dj.png")
+);
+checkout_asset!(
+    MASCOT_COZY,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/cozy.png")
+);
+checkout_asset!(
+    MASCOT_DRUMS,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/drums.png")
+);
+checkout_asset!(
+    MASCOT_PLANET,
+    PNG,
+    MASCOT_CACHE,
+    include_bytes!("../../assets/mascot/planet.png")
+);
 
 /// The vendored QR generator (`assets/qr.js`), served same-origin so the
 /// page CSP (`script-src 'self'`) holds without a CDN. Public, cacheable.
-pub async fn qr_js() -> impl axum::response::IntoResponse {
-    (
-        [
-            (
-                axum::http::header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
-        ],
-        include_str!("../../assets/qr.js"),
-    )
+pub async fn qr_js(headers: HeaderMap) -> Response {
+    QR_JS.respond(&headers)
 }
 
 /// The success-screen mascot art (`assets/mascot/*.png`). The pictures are compiled into the
 /// program and served from this fixed list only: there is deliberately no way to add, replace or
 /// upload an image while the server runs, and any other name is a plain 404. GET only (the
 /// router answers every other method with 405). Public, cacheable.
-pub async fn mascot(
-    Path(name): Path<String>,
-) -> Result<impl axum::response::IntoResponse, AppError> {
-    let bytes: &'static [u8] = match name.as_str() {
-        "sir-body.png" => include_bytes!("../../assets/mascot/sir-body.png"),
-        "sir-arm.png" => include_bytes!("../../assets/mascot/sir-arm.png"),
-        "ufo-top.png" => include_bytes!("../../assets/mascot/ufo-top.png"),
-        "ufo-beam.png" => include_bytes!("../../assets/mascot/ufo-beam.png"),
-        "fancy-body.png" => include_bytes!("../../assets/mascot/fancy-body.png"),
-        "fancy-hat.png" => include_bytes!("../../assets/mascot/fancy-hat.png"),
-        "acro.png" => include_bytes!("../../assets/mascot/acro.png"),
-        "surfer.png" => include_bytes!("../../assets/mascot/surfer.png"),
-        "lifter.png" => include_bytes!("../../assets/mascot/lifter.png"),
-        "dj.png" => include_bytes!("../../assets/mascot/dj.png"),
-        "cozy.png" => include_bytes!("../../assets/mascot/cozy.png"),
-        "drums.png" => include_bytes!("../../assets/mascot/drums.png"),
-        "planet.png" => include_bytes!("../../assets/mascot/planet.png"),
+pub async fn mascot(Path(name): Path<String>, headers: HeaderMap) -> Result<Response, AppError> {
+    let asset: &'static StaticAsset = match name.as_str() {
+        "sir-body.png" => &MASCOT_SIR_BODY,
+        "sir-arm.png" => &MASCOT_SIR_ARM,
+        "ufo-top.png" => &MASCOT_UFO_TOP,
+        "ufo-beam.png" => &MASCOT_UFO_BEAM,
+        "fancy-body.png" => &MASCOT_FANCY_BODY,
+        "fancy-hat.png" => &MASCOT_FANCY_HAT,
+        "acro.png" => &MASCOT_ACRO,
+        "surfer.png" => &MASCOT_SURFER,
+        "lifter.png" => &MASCOT_LIFTER,
+        "dj.png" => &MASCOT_DJ,
+        "cozy.png" => &MASCOT_COZY,
+        "drums.png" => &MASCOT_DRUMS,
+        "planet.png" => &MASCOT_PLANET,
         _ => return Err(AppError::NotFound),
     };
-    Ok((
-        [
-            (axum::http::header::CONTENT_TYPE, "image/png"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        bytes,
-    ))
+    Ok(asset.respond(&headers))
 }
 
-pub async fn page() -> Html<&'static str> {
-    Html(include_str!("../../assets/checkout.html"))
+pub async fn page(headers: HeaderMap) -> Response {
+    CHECKOUT_HTML.respond(&headers)
 }
 
 /// One payload for everything the page renders once.

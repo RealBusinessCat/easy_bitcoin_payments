@@ -255,86 +255,189 @@ fn last_withdrawal_failed(rows: &[Value]) -> bool {
         .unwrap_or(false)
 }
 
+/// Every database-backed figure `GET /api/v1/admin/status` needs, read in one
+/// SQLite round-trip (one `spawn_blocking` hop, one connection lock, one
+/// consistent point-in-time snapshot) before any network calls to barkd.
+struct StatusSnapshot {
+    counters: Value,
+    recent_settlements: Vec<Value>,
+    webhook_configured: bool,
+    newest_withdrawal: Vec<Value>,
+    display: Value,
+    brand: Value,
+    backup_downloaded_at: Option<i64>,
+    transfer_unknown: bool,
+    payment_save_trouble: bool,
+    wallet_update_needed: bool,
+    exit_started_at: Option<i64>,
+    exit_claimable: bool,
+    too_small_to_renew_sats: Option<i64>,
+    too_small_lapse_at: Option<i64>,
+    payout: Option<crate::payout::Status>,
+    plugin_seen: Option<String>,
+    newest_payment_at: Option<i64>,
+}
+
+fn read_status_snapshot(
+    conn: &rusqlite::Connection,
+    rates: &crate::rates::RateService,
+    settlement_destination: Option<&str>,
+    mode: &str,
+    now: i64,
+) -> Result<StatusSnapshot, AppError> {
+    let count = |sql: &str| -> Result<i64, AppError> {
+        Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+    };
+    // Everything counted to an order or invoice since this server started (money that
+    // could not be counted is in unmatched_payments and not here), read in one scan
+    // together with the newest payment time used for the upcoming-sweep check.
+    let (received_sats_total, payments_counted, newest_payment_at): (i64, i64, Option<i64>) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(amount_sats), 0), COUNT(*), MAX(detected_at) FROM payments",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    let counters = json!({
+        "invoices_pending": count("SELECT COUNT(*) FROM invoices WHERE status = 'pending'")?,
+        "unmatched_payments_open":
+            count("SELECT COUNT(*) FROM unmatched_payments WHERE resolved_at IS NULL")?,
+        "webhooks_pending":
+            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'pending'")?,
+        "webhooks_failed":
+            count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed'")?,
+        // Renewals still waiting for an Ark round: Home then says when it starts.
+        "renewals_waiting":
+            count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,
+        "received_sats_total": received_sats_total,
+        "payments_counted": payments_counted,
+        // The largest milestone reached (0, 1 for the first payment, 100,000, 500,000,
+        // then every million). Home celebrates each one once.
+        "milestone_sats": crate::milestones::reached(received_sats_total),
+    });
+    // `sent_later`: the same rule as the transfers list (see `settlements`).
+    let mut stmt = conn.prepare(
+        "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
+                (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
+                    SELECT 1 FROM settlements later
+                    WHERE later.kind LIKE 'sweep%'
+                      AND later.status IN ('broadcast', 'done', 'confirmed')
+                      AND later.created_at > s.created_at))
+         FROM settlements s ORDER BY s.created_at DESC LIMIT 40",
+    )?;
+    let recent_settlements = stmt
+        .query_map(params![], |row| {
+            Ok(json!({
+                "kind": row.get::<_, String>(0)?,
+                "amount_sats": row.get::<_, i64>(1)?,
+                "destination": row.get::<_, Option<String>>(2)?,
+                "status": row.get::<_, String>(3)?,
+                "detail": row.get::<_, Option<String>>(4)?,
+                "created_at": to_rfc3339(row.get::<_, i64>(5)?),
+                "sent_later": row.get::<_, i64>(6)? != 0,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let webhook_configured =
+        count("SELECT COUNT(*) FROM stores WHERE webhook_url IS NOT NULL AND webhook_url <> ''")?
+            > 0;
+    // The newest withdrawal, looked up on its own: many renewals since
+    // must not push a failed withdrawal out of sight.
+    let newest_withdrawal: Vec<Value> = conn
+        .query_row(
+            "SELECT kind, status FROM settlements
+             WHERE kind NOT IN ('renew', 'consolidate')
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [],
+            |r| {
+                Ok(json!({
+                    "kind": r.get::<_, String>(0)?,
+                    "status": r.get::<_, String>(1)?,
+                }))
+            },
+        )
+        .optional()?
+        .into_iter()
+        .collect();
+    // The money Home shows next to sats (display only; see display_currency).
+    let display = crate::display_currency::view(conn, rates).unwrap_or_else(|_| {
+        json!({
+            "code": "USD",
+            "source": "default",
+            "per_btc": rates.usd_per_btc(),
+            "choices": crate::rates::CURRENCIES,
+        })
+    });
+    let brand = crate::brand::view(conn).unwrap_or_else(|_| json!({"accent": null, "logo": null}));
+    // How old the last downloaded backup is (Settings, Download a backup writes it to the log).
+    let backup_downloaded_at = conn.query_row(
+        "SELECT MAX(created_at) FROM audit_log WHERE action = 'admin.backup_downloaded'",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    let transfer_unknown = crate::wallet::settlement::transfer_unknown_showing(conn);
+    let payment_save_trouble = crate::watcher::save_trouble_showing(conn, now);
+    let wallet_update_needed = crate::wallet::settlement::update_needed_showing(conn, now);
+    let (exit_started_at, exit_claimable) = match (
+        crate::settings::get(conn, crate::emergency_exit::EXIT_STARTED_AT_KEY),
+        crate::settings::get(conn, crate::emergency_exit::EXIT_CLAIMABLE_KEY),
+    ) {
+        (Ok(started), Ok(claimable)) => (
+            started.and_then(|v| v.parse::<i64>().ok()),
+            claimable.as_deref() == Some("true"),
+        ),
+        _ => (None, false),
+    };
+    let (too_small_to_renew_sats, too_small_lapse_at) = match (
+        crate::settings::get(conn, crate::wallet::settlement::TOO_SMALL_SATS_KEY),
+        crate::settings::get(conn, crate::wallet::settlement::TOO_SMALL_LAPSE_AT_KEY),
+    ) {
+        (Ok(small), Ok(lapse_at)) => (
+            small.and_then(|v| v.parse().ok()),
+            lapse_at.and_then(|v| v.parse::<i64>().ok()),
+        ),
+        _ => (None, None),
+    };
+    let payout = crate::payout::status(conn, settlement_destination, mode).ok();
+    let plugin_seen = crate::settings::get(conn, crate::shop_plugin::KEY)
+        .ok()
+        .flatten();
+    Ok(StatusSnapshot {
+        counters,
+        recent_settlements,
+        webhook_configured,
+        newest_withdrawal,
+        display,
+        brand,
+        backup_downloaded_at,
+        transfer_unknown,
+        payment_save_trouble,
+        wallet_update_needed,
+        exit_started_at,
+        exit_claimable,
+        too_small_to_renew_sats,
+        too_small_lapse_at,
+        payout,
+        plugin_seen,
+        newest_payment_at,
+    })
+}
+
 pub async fn status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers).await?;
 
-    let (counters, recent_settlements, webhook_configured, newest_withdrawal) = state
+    let now = crate::util::now_unix();
+    let rates = state.rates.clone();
+    let cfg_dest = state.config.settlement_destination.clone();
+    let cfg_mode = state.config.mode.clone();
+    let snap = state
         .db
-        .call(|conn| {
-            let count = |sql: &str| -> Result<i64, AppError> {
-                Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))?)
-            };
-            let counters = json!({
-                "invoices_pending": count("SELECT COUNT(*) FROM invoices WHERE status = 'pending'")?,
-                "unmatched_payments_open":
-                    count("SELECT COUNT(*) FROM unmatched_payments WHERE resolved_at IS NULL")?,
-                "webhooks_pending":
-                    count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'pending'")?,
-                "webhooks_failed":
-                    count("SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'failed'")?,
-                // Renewals still waiting for an Ark round: Home then says when it starts.
-                "renewals_waiting":
-                    count("SELECT COUNT(*) FROM settlements WHERE kind = 'renew' AND status IN ('requested', 'waiting')")?,
-                // Everything counted to an order or invoice since this server started (money that
-                // could not be counted is in unmatched_payments and not here). Home shows it.
-                "received_sats_total": count("SELECT COALESCE(SUM(amount_sats), 0) FROM payments")?,
-                "payments_counted": count("SELECT COUNT(*) FROM payments")?,
-                // The largest milestone reached (0, 1 for the first payment, 100,000, 500,000,
-                // then every million). Home celebrates each one once.
-                "milestone_sats": crate::milestones::reached(crate::milestones::received_total(conn)?),
-            });
-            // `sent_later`: the same rule as the transfers list (see `settlements`).
-            let mut stmt = conn.prepare(
-                "SELECT s.kind, s.amount_sats, s.destination, s.status, s.detail, s.created_at,
-                        (s.status = 'waiting' AND s.kind LIKE 'sweep%' AND EXISTS (
-                            SELECT 1 FROM settlements later
-                            WHERE later.kind LIKE 'sweep%'
-                              AND later.status IN ('broadcast', 'done', 'confirmed')
-                              AND later.created_at > s.created_at))
-                 FROM settlements s ORDER BY s.created_at DESC LIMIT 40",
-            )?;
-            let rows = stmt
-                .query_map(params![], |row| {
-                    Ok(json!({
-                        "kind": row.get::<_, String>(0)?,
-                        "amount_sats": row.get::<_, i64>(1)?,
-                        "destination": row.get::<_, Option<String>>(2)?,
-                        "status": row.get::<_, String>(3)?,
-                        "detail": row.get::<_, Option<String>>(4)?,
-                        "created_at": to_rfc3339(row.get::<_, i64>(5)?),
-                        "sent_later": row.get::<_, i64>(6)? != 0,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let configured = count(
-                "SELECT COUNT(*) FROM stores WHERE webhook_url IS NOT NULL AND webhook_url <> ''",
-            )? > 0;
-            // The newest withdrawal, looked up on its own: many renewals since
-            // must not push a failed withdrawal out of sight.
-            let newest_withdrawal: Vec<Value> = conn
-                .query_row(
-                    "SELECT kind, status FROM settlements
-                     WHERE kind NOT IN ('renew', 'consolidate')
-                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    [],
-                    |r| {
-                        Ok(json!({
-                            "kind": r.get::<_, String>(0)?,
-                            "status": r.get::<_, String>(1)?,
-                        }))
-                    },
-                )
-                .optional()?
-                .into_iter()
-                .collect();
-            Ok((counters, rows, configured, newest_withdrawal))
-        })
+        .call(move |conn| read_status_snapshot(conn, &rates, cfg_dest.as_deref(), &cfg_mode, now))
         .await?;
 
-    let renewals_waiting = counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
+    let renewals_waiting = snap.counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
 
     // Wallet figures straight from barkd (best effort).
     let wallet = match BarkdClient::from_app_config(&state.config) {
@@ -396,22 +499,10 @@ pub async fn status(
 
     // Plain-language checklist for the Home tab (pure rules in health_checks).
     let usd_per_btc = state.usd_per_btc();
-    // The money Home shows next to sats (display only; see display_currency).
-    let rates = state.rates.clone();
-    let display = state
-        .db
-        .call(move |c| crate::display_currency::view(c, &rates))
-        .await
-        .unwrap_or_else(|_| json!({"code": "USD", "source": "default", "per_btc": usd_per_btc, "choices": crate::rates::CURRENCIES}));
-    let brand = state
-        .db
-        .call(|c| crate::brand::view(c))
-        .await
-        .unwrap_or_else(|_| json!({"accent": null, "logo": null}));
-    let display_fiat = display["code"]
+    let display_fiat = snap.display["code"]
         .as_str()
         .and_then(|c| crate::rates::CURRENCIES.iter().copied().find(|x| *x == c))
-        .zip(display["per_btc"].as_f64());
+        .zip(snap.display["per_btc"].as_f64());
     let mut facts = crate::health_checks::Facts {
         fiat: display_fiat,
         price_age_secs: state.rates.newest_age_secs(),
@@ -434,12 +525,15 @@ pub async fn status(
         private_targets_allowed: crate::webhook::allow_private_from_env(),
         // Filled in below from the payout settings (the most the server normally holds).
         hot_wallet_cap_sats: 0,
-        unmatched_open: counters["unmatched_payments_open"].as_i64().unwrap_or(0),
-        webhooks_failed: counters["webhooks_failed"].as_i64().unwrap_or(0),
-        webhook_configured,
-        last_settlement_failed: last_withdrawal_failed(&newest_withdrawal),
+        unmatched_open: snap.counters["unmatched_payments_open"]
+            .as_i64()
+            .unwrap_or(0),
+        webhooks_failed: snap.counters["webhooks_failed"].as_i64().unwrap_or(0),
+        webhook_configured: snap.webhook_configured,
+        last_settlement_failed: last_withdrawal_failed(&snap.newest_withdrawal),
         // Consecutive failed renewals, newest first (other kinds are skipped).
-        renewals_failing: recent_settlements
+        renewals_failing: snap
+            .recent_settlements
             .iter()
             .filter(|s| s["kind"] == "renew")
             .take_while(|s| s["status"] == "failed")
@@ -457,148 +551,65 @@ pub async fn status(
     )
     .is_none();
     facts.live = state.config.mode == "live";
-    // How old the last downloaded backup is (Settings, Download a backup writes it to the log).
     facts.backup_checked = true;
-    facts.backup_age_secs = state
-        .db
-        .call(|c| {
-            Ok(c.query_row(
-                "SELECT MAX(created_at) FROM audit_log WHERE action = 'admin.backup_downloaded'",
-                [],
-                |r| r.get::<_, Option<i64>>(0),
-            )?)
-        })
-        .await?
-        .map(|t| crate::util::now_unix() - t);
+    facts.backup_age_secs = snap.backup_downloaded_at.map(|t| now - t);
     facts.payout_delay_floored = state.config.payout_delay_is_floored();
-    facts.transfer_unknown = state
-        .db
-        .call(|c| Ok(crate::wallet::settlement::transfer_unknown_showing(c)))
-        .await
-        .unwrap_or(false);
-    facts.payment_save_trouble = state
-        .db
-        .call(|c| {
-            Ok(crate::watcher::save_trouble_showing(
-                c,
-                crate::util::now_unix(),
-            ))
-        })
-        .await
-        .unwrap_or(false);
-    facts.wallet_update_needed = state
-        .db
-        .call(|c| {
-            Ok(crate::wallet::settlement::update_needed_showing(
-                c,
-                crate::util::now_unix(),
-            ))
-        })
-        .await
-        .unwrap_or(false);
-    if let Ok((started, claimable)) = state
-        .db
-        .call(|c| {
-            Ok((
-                crate::settings::get(c, crate::emergency_exit::EXIT_STARTED_AT_KEY)?,
-                crate::settings::get(c, crate::emergency_exit::EXIT_CLAIMABLE_KEY)?,
-            ))
-        })
-        .await
-    {
-        facts.exit_running_for_secs = started
-            .and_then(|v| v.parse::<i64>().ok())
-            .map(|t| crate::util::now_unix() - t);
-        facts.exit_claimable = claimable.as_deref() == Some("true");
-    }
-    if let Ok((small, lapse_at)) = state
-        .db
-        .call(|c| {
-            Ok((
-                crate::settings::get(c, crate::wallet::settlement::TOO_SMALL_SATS_KEY)?,
-                crate::settings::get(c, crate::wallet::settlement::TOO_SMALL_LAPSE_AT_KEY)?,
-            ))
-        })
-        .await
-    {
-        facts.too_small_to_renew_sats = small.and_then(|v| v.parse().ok());
-        facts.too_small_lapse_in_secs = lapse_at
-            .and_then(|v| v.parse::<i64>().ok())
-            .map(|at| at - crate::util::now_unix());
-    }
+    facts.transfer_unknown = snap.transfer_unknown;
+    facts.payment_save_trouble = snap.payment_save_trouble;
+    facts.wallet_update_needed = snap.wallet_update_needed;
+    facts.exit_running_for_secs = snap.exit_started_at.map(|t| now - t);
+    facts.exit_claimable = snap.exit_claimable;
+    facts.too_small_to_renew_sats = snap.too_small_to_renew_sats;
+    facts.too_small_lapse_in_secs = snap.too_small_lapse_at.map(|at| at - now);
     facts.wallet_network = wallet
         .get("network")
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut payout_set = false;
-    {
-        let cfg = state.config.settlement_destination.clone();
-        let mode = state.config.mode.clone();
-        if let Ok(s) = state
-            .db
-            .call(move |c| crate::payout::status(c, cfg.as_deref(), &mode))
-            .await
-        {
-            use crate::health_checks::Payout;
-            facts.exit_opted_in = s.exit_opted_in;
-            payout_set = s.active.is_some();
-            if let Some(active) = s.active.as_deref() {
-                // The most the server normally holds: the amount at which it
-                // sends everything on.
-                use crate::payout::Rail;
-                let rail = Rail::of(active);
-                let min = match rail {
-                    Rail::Ark => s.ark_min_override,
-                    Rail::Onchain => s.onchain_min_override,
-                }
-                .unwrap_or(rail.floor());
-                facts.hot_wallet_cap_sats = min;
+    if let Some(s) = snap.payout {
+        use crate::health_checks::Payout;
+        facts.exit_opted_in = s.exit_opted_in;
+        payout_set = s.active.is_some();
+        if let Some(active) = s.active.as_deref() {
+            // The most the server normally holds: the amount at which it
+            // sends everything on.
+            use crate::payout::Rail;
+            let rail = Rail::of(active);
+            let min = match rail {
+                Rail::Ark => s.ark_min_override,
+                Rail::Onchain => s.onchain_min_override,
             }
-            let invalid = s
-                .active
-                .as_deref()
-                .is_some_and(|a| crate::payout::check(a, &state.config.mode).is_err());
-            facts.payout = match (s.active.is_some(), s.effective_at) {
-                (_, Some(at)) if s.pending.is_some() => Payout::ChangePending(at),
-                (true, _) if invalid => Payout::Invalid,
-                (true, _) => Payout::Set,
-                (false, _) => Payout::NotSet,
-            };
+            .unwrap_or(rail.floor());
+            facts.hot_wallet_cap_sats = min;
         }
+        let invalid = s
+            .active
+            .as_deref()
+            .is_some_and(|a| crate::payout::check(a, &state.config.mode).is_err());
+        facts.payout = match (s.active.is_some(), s.effective_at) {
+            (_, Some(at)) if s.pending.is_some() => Payout::ChangePending(at),
+            (true, _) if invalid => Payout::Invalid,
+            (true, _) => Payout::Set,
+            (false, _) => Payout::NotSet,
+        };
     }
     facts.server_version = crate::VERSION.to_string();
-    facts.plugin_seen = state
-        .db
-        .call(|c| crate::settings::get(c, crate::shop_plugin::KEY))
-        .await
-        .ok()
-        .flatten();
+    facts.plugin_seen = snap.plugin_seen;
     // An automatic sweep is upcoming if a payment arrived recently (within two sweep
     // intervals plus a minute, so the sweep timer has not had time to run yet) or if
     // coins are currently renewing in an Ark round before sweeping.
-    let newest_payment_at = state
-        .db
-        .call(|c| {
-            Ok(
-                c.query_row("SELECT MAX(detected_at) FROM payments", [], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })?,
-            )
-        })
-        .await
-        .ok()
-        .flatten();
     let sweep_grace_secs = (state.config.settlement_interval_secs as i64)
         .saturating_mul(2)
         .saturating_add(60);
-    let payment_recent = newest_payment_at
-        .is_some_and(|at| crate::util::now_unix().saturating_sub(at) <= sweep_grace_secs);
+    let payment_recent = snap
+        .newest_payment_at
+        .is_some_and(|at| now.saturating_sub(at) <= sweep_grace_secs);
     let renewing = wallet
         .get("in_round_sats")
         .and_then(Value::as_i64)
         .unwrap_or(0)
         > 0
-        || counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
+        || snap.counters["renewals_waiting"].as_i64().unwrap_or(0) > 0;
     facts.sweep_upcoming = payment_recent || renewing;
     let checks = crate::health_checks::build(&facts);
 
@@ -606,16 +617,16 @@ pub async fn status(
         "checks": checks,
         "mode": state.config.mode,
         "version": crate::VERSION,
-        "counters": counters,
-        "recent_settlements": recent_settlements,
+        "counters": snap.counters,
+        "recent_settlements": snap.recent_settlements,
         "wallet": wallet,
         // Dollars per bitcoin, for showing "(about $0.40)" next to sats; null when no price is known.
         "usd_per_btc": usd_per_btc,
         // The money Home shows next to sats: {code, source ("chosen", "shop" or "default"),
         // per_btc (null when no recent price: then only sats), choices}. Display only.
-        "display_currency": display,
+        "display_currency": snap.display,
         // The shop's optional logo and button colour, shown on checkout and admin screens.
-        "brand": brand,
+        "brand": snap.brand,
         // Whether an automatic transfer has somewhere to go (Home explains a wait only then).
         "payout_set": payout_set,
         // Seconds since the price was last refreshed; null = never yet.
@@ -677,5 +688,58 @@ mod withdrawal_banner_tests {
             row("sweep_ark", "failed"),
         ]));
         assert!(!last_withdrawal_failed(&[]));
+    }
+}
+
+#[cfg(test)]
+mod status_snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn single_db_snapshot_collects_counters_payments_and_settings() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let rates = crate::rates::RateService::new();
+        let now = 1_800_000_000_i64;
+
+        db.call(move |conn| {
+            let (store, _, _) =
+                crate::store::create(conn, "Snapshot Shop", Some("https://shop.example/hook"))?;
+            conn.execute(
+                "INSERT INTO invoices (id, store_id, status, amount_sats, ark_address, onchain_address, expires_at, created_at)
+                 VALUES ('inv_1', ?1, 'paid', 120000, 'tark1a', 'tb1a', ?2, ?2),
+                        ('inv_2', ?1, 'pending', 5000, 'tark1b', 'tb1b', ?2, ?2)",
+                params![store.id, now - 60],
+            )?;
+            conn.execute(
+                "INSERT INTO payments (id, invoice_id, rail, amount_sats, detected_at)
+                 VALUES ('p1', 'inv_1', 'ark', 70000, ?1),
+                        ('p2', 'inv_1', 'ark', 50000, ?2)",
+                params![now - 120, now - 30],
+            )?;
+            conn.execute(
+                "INSERT INTO audit_log (id, store_id, action, created_at)
+                 VALUES ('a1', ?1, 'admin.backup_downloaded', ?2)",
+                params![store.id, now - 3600],
+            )?;
+            crate::settings::set(conn, crate::shop_plugin::KEY, "0.3.5-rc1")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let snap = db
+            .call(move |conn| read_status_snapshot(conn, &rates, None, "test", now))
+            .await
+            .unwrap();
+
+        assert_eq!(snap.counters["invoices_pending"], 1);
+        assert_eq!(snap.counters["received_sats_total"], 120_000);
+        assert_eq!(snap.counters["payments_counted"], 2);
+        assert_eq!(snap.counters["milestone_sats"], 100_000);
+        assert_eq!(snap.newest_payment_at, Some(now - 30));
+        assert_eq!(snap.backup_downloaded_at, Some(now - 3600));
+        assert!(snap.webhook_configured);
+        assert_eq!(snap.plugin_seen.as_deref(), Some("0.3.5-rc1"));
+        assert_eq!(snap.display["code"], "USD");
     }
 }

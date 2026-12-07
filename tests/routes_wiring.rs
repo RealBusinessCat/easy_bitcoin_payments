@@ -181,5 +181,74 @@ async fn page_facing_routes_actually_answer_on_the_served_router() {
         .unwrap();
     assert_eq!(unauthorized.status(), 401);
 
+    // 5. Embedded dashboard/checkout assets and checkout HTML return strong ETags
+    //    and answer 304 Not Modified (with empty body and security headers) on repeat loads.
+    for path in [
+        "/assets/dashboard.js",
+        "/assets/dashboard.css",
+        "/assets/checkout.js",
+        "/assets/checkout.css",
+        "/assets/qr.js",
+        "/assets/mascot/dj.png",
+        "/i/inv_wiring",
+    ] {
+        let first = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200, "{path}");
+        let etag = first
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .expect("asset must carry an ETag")
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"'),
+            "{path}: {etag}"
+        );
+        let body = first.bytes().await.unwrap();
+        assert!(!body.is_empty(), "{path} body must be non-empty on 200");
+
+        let cached = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            cached.status(),
+            304,
+            "{path} must answer 304 on matching ETag"
+        );
+        assert_eq!(cached.headers()["etag"], etag, "{path}");
+        assert!(
+            cached.headers().contains_key("cache-control"),
+            "{path} 304 must preserve Cache-Control"
+        );
+        assert_eq!(
+            cached.headers()["x-content-type-options"],
+            "nosniff",
+            "{path} 304 must keep security headers"
+        );
+        assert!(
+            cached.bytes().await.unwrap().is_empty(),
+            "{path} 304 body must be empty"
+        );
+
+        let stale = client
+            .get(format!("{base}{path}"))
+            .header("host", "localhost")
+            .header("if-none-match", "\"older-release-etag\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 200, "{path} must answer 200 on stale ETag");
+        assert_eq!(stale.bytes().await.unwrap().len(), body.len(), "{path}");
+    }
+
     server.abort();
 }

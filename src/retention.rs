@@ -82,10 +82,20 @@ pub fn sweep_at(conn: &Connection, now: i64) -> Result<Swept, AppError> {
     Ok(out)
 }
 
-/// Sweep at startup and every six hours.
+/// Sweep at startup and every six hours, then truncate the WAL and refresh
+/// SQLite query-planner stats so disk usage stays bounded on small VPSs.
 pub async fn run(db: Db) {
     loop {
-        match db.call(|c| sweep(c)).await {
+        match db
+            .call(|c| {
+                let swept = sweep(c)?;
+                if let Err(err) = crate::db::tidy_wal(c) {
+                    tracing::warn!(error = %err, "database WAL checkpoint failed");
+                }
+                Ok(swept)
+            })
+            .await
+        {
             Ok(s) if s != Swept::default() => {
                 tracing::info!(?s, "retention sweep removed old log rows")
             }

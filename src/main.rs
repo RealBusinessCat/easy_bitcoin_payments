@@ -270,6 +270,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     watcher_handle.abort();
+    // Flush and truncate the WAL and save query-planner stats cleanly before exit.
+    if let Err(err) = db.call(|c| easy_bitcoin_payments::db::tidy_wal(c)).await {
+        tracing::warn!(error = %err, "database WAL checkpoint on shutdown failed");
+    }
     Ok(())
 }
 

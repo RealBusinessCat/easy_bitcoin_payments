@@ -94,11 +94,18 @@ impl Db {
     }
 
     pub fn from_connection(mut conn: Connection) -> Result<Self, rusqlite::Error> {
+        // Sized for a small 1–2 GB VPS: cap SQLite's page cache (~4 MiB), disable
+        // mmap so the DB file cannot inflate RSS, checkpoint WAL every ~4 MiB,
+        // and cap the -wal file at 16 MiB after checkpoints instead of unlimited.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 0;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 16777216;",
         )?;
         migrate(&mut conn)?;
         Ok(Self {
@@ -122,6 +129,33 @@ impl Db {
         .await
         .map_err(|e| AppError::Internal(format!("database task failed: {e}")))?
     }
+}
+
+/// Result of a WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpoint {
+    /// `0` when the checkpoint ran unhindered; `1` if another reader held it back.
+    pub busy: i64,
+    /// Total frames in the WAL (`-1` when not in WAL mode, e.g. `:memory:`).
+    pub log_frames: i64,
+    /// Frames copied back into the main database file (`-1` when not in WAL mode).
+    pub checkpointed_frames: i64,
+}
+
+/// Refresh SQLite query-planner statistics (`PRAGMA optimize`), then checkpoint
+/// and truncate the WAL file. Running `optimize` first ensures any updated
+/// `sqlite_stat1` rows are folded into the main file too, leaving `-wal` at 0
+/// bytes on small VPS disks.
+pub fn tidy_wal(conn: &Connection) -> Result<WalCheckpoint, AppError> {
+    conn.execute_batch("PRAGMA optimize;")?;
+    let cp = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok(WalCheckpoint {
+            busy: r.get(0)?,
+            log_frames: r.get(1)?,
+            checkpointed_frames: r.get(2)?,
+        })
+    })?;
+    Ok(cp)
 }
 
 // The settings table has ONE owner (src/settings.rs) — schema, ensure, and
@@ -325,5 +359,61 @@ mod tests {
             })
             .await;
         assert!(result.is_err(), "orphan invoice must be rejected");
+    }
+
+    #[tokio::test]
+    async fn sqlite_caps_memory_and_tidy_wal_truncates_wal_file() {
+        let dir = std::env::temp_dir().join(format!("ebp-wal-test-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ebp.sqlite3");
+        let path_s = path.to_string_lossy().to_string();
+        let db = Db::open(&path_s).unwrap();
+
+        let (cache_size, mmap_size, autocheckpoint, size_limit): (i64, Option<i64>, i64, i64) = db
+            .call(|conn| {
+                use rusqlite::OptionalExtension;
+                Ok((
+                    conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))
+                        .optional()?,
+                    conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(cache_size, -4000);
+        assert!(mmap_size.is_none_or(|v| v == 0), "mmap_size={mmap_size:?}");
+        assert_eq!(autocheckpoint, 1000);
+        assert_eq!(size_limit, 16_777_216);
+
+        // Write some rows so the -wal file grows, then verify tidy_wal truncates it back to 0.
+        db.call(|conn| {
+            for i in 0..50 {
+                crate::settings::set(conn, &format!("wal_test_{i}"), &"x".repeat(256))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let wal_path = dir.join("ebp.sqlite3-wal");
+        let before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            before > 0,
+            "writes should create WAL frames before tidy_wal"
+        );
+
+        let cp = db.call(|conn| tidy_wal(conn)).await.unwrap();
+        assert_eq!(cp.busy, 0);
+        let after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(after, 0, "tidy_wal must truncate the -wal file back to 0");
+
+        // Safe on in-memory databases too (not in WAL mode).
+        let mem = memory_db();
+        let mem_cp = mem.call(|conn| tidy_wal(conn)).await.unwrap();
+        assert_eq!(mem_cp.busy, 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
