@@ -544,30 +544,30 @@ impl BarkdClient {
 
     // -- Receiving ----------------------------------------------------------
 
-    /// Fresh Ark receive address.
-    // Shape pinned by docs/barkd-openapi.json (CI-checked); live-confirm in the signet drill.
+    /// Fresh Ark receive address (`POST /wallet/addresses/next` -> `{"address": ...}`).
     pub async fn ark_address(&self) -> Result<String, WalletError> {
         let v: Json = self.post(PATH_ADDRESS_NEXT, &serde_json::json!({})).await?;
-        flex::str_field(&v, &["address", "ark_address"]).ok_or_else(|| {
-            WalletError::Rejected(
-                "barkd address response had no address field (VERIFY: field shape)".to_string(),
-            )
-        })
+        v.get("address")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                WalletError::Rejected("barkd address response had no address field".to_string())
+            })
     }
 
     /// A fresh on-chain address of the server wallet, for the emergency exit's
     /// fee money only (the merchant sends it from their own wallet). Never
     /// shown to a customer: EBP takes no on-chain payments.
-    // Shape pinned by docs/barkd-openapi.json (CI-checked); live-confirm in the signet drill.
     pub async fn onchain_address(&self) -> Result<String, WalletError> {
         let v: Json = self
             .post(PATH_ONCHAIN_ADDRESS_NEXT, &serde_json::json!({}))
             .await?;
-        flex::str_field(&v, &["address", "onchain_address", "bitcoin_address"]).ok_or_else(|| {
-            WalletError::Rejected(
-                "barkd address response had no address field (VERIFY: field shape)".to_string(),
-            )
-        })
+        v.get("address")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                WalletError::Rejected("barkd address response had no address field".to_string())
+            })
     }
 
     /// Fresh receive address for an invoice (Ark only: EBP takes no on-chain payments).
@@ -581,32 +581,28 @@ impl BarkdClient {
     /// On-chain and off-chain balances, tracked separately: the on-chain
     /// part backs the emergency-exit reserve.
     /// Off-chain spendable balance from `/wallet/balance`.
-    /// VERIFIED against live barkd 0.8.0 (signet): the response is a flat
-    /// per-state map — {"spendable_sat":0,"needs_refresh_sat":0,
-    /// "claimable_lightning_receive_sat":0,"pending_in_round_sat":0,...}.
-    /// There is NO aggregate on-chain field: the on-chain side comes from
-    /// `/onchain/balance` (see [`Self::onchain_balance`]).
+    /// Flat per-state map (`spendable_sat`, `needs_refresh_sat`,
+    /// `claimable_lightning_receive_sat`, `pending_in_round_sat`,
+    /// `pending_board_sat`). There is NO aggregate on-chain field: the
+    /// on-chain side comes from `/onchain/balance` (see [`Self::onchain_balance`]).
     pub async fn balances(&self) -> Result<Balances, WalletError> {
         let v: Json = self.get(PATH_BALANCE).await?;
-        let spendable = flex::i64_field(&v, &["spendable_sat", "spendable"]).ok_or_else(|| {
-            WalletError::Rejected(
-                "barkd balance had no spendable_sat field (VERIFIED shape)".to_string(),
-            )
-        })?;
-        let claimable = flex::i64_field(&v, &["claimable_lightning_receive_sat"]).unwrap_or(0);
-        // The on-chain side does not exist on this endpoint in barkd 0.8.0;
+        let spendable = v
+            .get("spendable_sat")
+            .and_then(Json::as_i64)
+            .ok_or_else(|| {
+                WalletError::Rejected("barkd balance had no spendable_sat field".to_string())
+            })?;
+        let sat = |k: &str| v.get(k).and_then(Json::as_i64).unwrap_or(0);
+        // The on-chain side does not exist on this endpoint;
         // use [`Self::onchain_balance`]. Report 0 here to keep callers honest.
         Ok(Balances {
             onchain_sats: 0,
             offchain_sats: spendable,
-            claimable_lightning_sats: claimable,
-            needs_refresh_sats: flex::i64_field(&v, &["needs_refresh_sat"]).unwrap_or(0),
-            pending_in_round_sats: flex::i64_field(&v, &["pending_in_round_sat"])
-                .unwrap_or(0)
-                .max(0),
-            pending_board_sats: flex::i64_field(&v, &["pending_board_sat"])
-                .unwrap_or(0)
-                .max(0),
+            claimable_lightning_sats: sat("claimable_lightning_receive_sat"),
+            needs_refresh_sats: sat("needs_refresh_sat"),
+            pending_in_round_sats: sat("pending_in_round_sat").max(0),
+            pending_board_sats: sat("pending_board_sat").max(0),
         })
     }
 
@@ -633,27 +629,19 @@ impl BarkdClient {
     }
 
     /// Spendable and pending VTXOs with per-VTXO expiry data.
-    /// VERIFIED against live barkd 0.8.0 (signet): /wallet/vtxos returns a
-    /// FLAT top-level array — no spendable/pending envelope. Entry shape:
-    /// {"id","amount_sat","policy_type","user_pubkey","server_pubkey",
-    ///  "expiry_height","exit_delta","chain_anchor","exit_depth",
-    ///  "state":{"type":"locked"|"spendable"|...,"movement_id":...}}.
-    /// Spendability is state.type == "spendable" ONLY: a freshly boarded
-    /// VTXO is "locked" while its board movement is pending, and
-    /// /wallet/balance counts it under pending_board_sat, not spendable_sat.
+    /// `/wallet/vtxos` returns a flat top-level array. Entry shape:
+    /// `{"id","amount_sat","policy_type","user_pubkey","server_pubkey",
+    ///   "expiry_height","exit_delta","chain_anchor","exit_depth",
+    ///   "state":{"type":"locked"|"spendable"|...,"movement_id":...}}`.
+    /// Spendability is `state.type == "spendable"` ONLY: a freshly boarded
+    /// VTXO is `"locked"` while its board movement is pending, and
+    /// `/wallet/balance` counts it under `pending_board_sat`, not `spendable_sat`.
     pub async fn vtxos(&self) -> Result<VtxoSet, WalletError> {
         let v: Json = self.get(PATH_VTXOS).await?;
-        // VERIFIED: barkd 0.8.0 sends a flat array; keep the object envelope
-        // only as a defensive fallback for other builds.
-        let items: Vec<Json> = if let Json::Array(items) = &v {
-            items.clone()
-        } else {
-            flex::array_field(&v, &["spendable", "spendable_vtxos", "vtxos"]).ok_or_else(|| {
-                WalletError::Rejected(
-                    "barkd vtxo list was neither a flat array nor an object with a vtxo array"
-                        .to_string(),
-                )
-            })?
+        let Json::Array(items) = v else {
+            return Err(WalletError::Rejected(
+                "barkd vtxo list was not a JSON array".to_string(),
+            ));
         };
         let mut spendable = Vec::new();
         let mut pending = Vec::new();
@@ -662,7 +650,7 @@ impl BarkdClient {
                 .pointer("/state/type")
                 .and_then(Json::as_str)
                 .map(str::to_string);
-            // barkd 0.8.0 names the amount `amount_sat`; the serde alias on
+            // barkd names the amount `amount_sat`; the serde alias on
             // Vtxo.amount_sats covers it — no manual injection needed.
             // One coin we cannot read must not stop the others from being
             // renewed (that would let every coin run towards expiry). It is
@@ -722,19 +710,17 @@ impl BarkdClient {
         Ok(out)
     }
 
-    /// The current chain tip, for converting VTXO expiry heights to
-    /// wall-clock times.
-    // Shape pinned by docs/barkd-openapi.json for /bitcoin/tip (checked in CI by scripts/check_barkd_contract.py); live-confirm in the signet drill.
+    /// The current chain tip (`GET /bitcoin/tip` -> `{"tip_height": ...}`),
+    /// for converting VTXO expiry heights to wall-clock times.
     pub async fn bitcoin_tip(&self) -> Result<Tip, WalletError> {
         let v: Json = self.get(PATH_BITCOIN_TIP).await?;
-        let height = flex::i64_field(&v, &["tip_height", "height", "block_height", "tip"])
-            .ok_or_else(|| {
-                WalletError::Rejected("barkd tip had no height (VERIFY: field shape)".to_string())
-            })?;
+        let height = v
+            .get("tip_height")
+            .and_then(Json::as_i64)
+            .ok_or_else(|| WalletError::Rejected("barkd tip had no tip_height".to_string()))?;
         Ok(Tip {
             height,
-            timestamp: flex::i64_field(&v, &["timestamp", "time"])
-                .unwrap_or_else(crate::util::now_unix),
+            timestamp: crate::util::now_unix(),
         })
     }
 
@@ -937,7 +923,9 @@ impl BarkdClient {
     /// The server's exit delta in blocks (`vtxo_exit_delta` in ark-info).
     pub async fn exit_delta_blocks(&self) -> Result<Option<i64>, WalletError> {
         let v: Json = self.get(PATH_ARK_INFO).await?;
-        Ok(flex::i64_field(&v, &["vtxo_exit_delta"]).filter(|n| *n >= 0))
+        Ok(v.get("vtxo_exit_delta")
+            .and_then(Json::as_i64)
+            .filter(|n| *n >= 0))
     }
 
     // -- Lightning ----------------------------------------------------------
@@ -968,15 +956,19 @@ impl BarkdClient {
             body["expiry_secs"] = serde_json::json!(secs);
         }
         let v: Json = self.post(PATH_LN_INVOICE, &body).await?;
-        let bolt11 = flex::str_field(&v, &["invoice", "payment_request", "bolt11", "ln_invoice"])
+        let bolt11 = v
+            .get("invoice")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
             .ok_or_else(|| {
-            WalletError::Rejected(
-                "barkd lightning invoice had no bolt11 field (VERIFY: field shape)".to_string(),
-            )
-        })?;
+                WalletError::Rejected("barkd lightning invoice had no invoice field".to_string())
+            })?;
         Ok(LightningInvoice {
             bolt11,
-            identifier: flex::str_field(&v, &["identifier", "id"]),
+            identifier: v
+                .get("identifier")
+                .and_then(Json::as_str)
+                .map(str::to_owned),
         })
     }
 
@@ -992,11 +984,12 @@ impl BarkdClient {
     }
 
     /// The Bitcoin network of the wallet's Ark server (`network` in
-    /// ark-info), lowercased. Mainnet answers `"bitcoin"` (captured from
-    /// `ark.second.tech` with barkd 0.8.0 on 12 Nov 2026), signet `"signet"`.
+    /// ark-info), lowercased. Mainnet answers `"bitcoin"`, signet `"signet"`.
     pub async fn ark_network(&self) -> Result<Option<String>, WalletError> {
         let v: Json = self.get(PATH_ARK_INFO).await?;
-        Ok(flex::str_field(&v, &["network"]).map(|n| n.to_lowercase()))
+        Ok(v.get("network")
+            .and_then(Json::as_str)
+            .map(str::to_lowercase))
     }
 
     /// The Ark server's public key (`server_pubkey` in ark-info), hex. The
@@ -1004,19 +997,17 @@ impl BarkdClient {
     /// server (see `payout::ark_server_tag`).
     pub async fn ark_server_pubkey(&self) -> Result<Option<String>, WalletError> {
         let v: Json = self.get(PATH_ARK_INFO).await?;
-        Ok(flex::str_field(&v, &["server_pubkey"]).map(|k| k.trim().to_lowercase()))
+        Ok(v.get("server_pubkey")
+            .and_then(Json::as_str)
+            .map(|k| k.trim().to_lowercase()))
     }
 
-    /// Whether the wallet is connected to its ASP (health endpoint).
-    // Shape pinned by docs/barkd-openapi.json (CI-checked); live-confirm in the signet drill.
+    /// Whether the wallet is connected to its ASP (`GET /wallet/connected`).
     pub async fn connected(&self) -> Result<ConnectedStatus, WalletError> {
         let v: Json = self.get(PATH_CONNECTED).await?;
         Ok(ConnectedStatus {
-            connected: v
-                .get("connected")
-                .and_then(Json::as_bool)
-                .or_else(|| v.get("asp_connected").and_then(Json::as_bool)),
-            asp_url: flex::str_field(&v, &["asp_url", "url", "server"]),
+            connected: v.get("connected").and_then(Json::as_bool),
+            asp_url: v.get("asp_url").and_then(Json::as_str).map(str::to_owned),
         })
     }
 }
@@ -1631,7 +1622,11 @@ pub fn parse_next_round(v: &Json) -> Option<i64> {
 }
 
 pub fn parse_ark_terms(v: &Json) -> ArkTerms {
-    let lifetime = flex::i64_field(v, &["vtxo_lifetime", "vtxo_expiry_delta"]).filter(|n| *n > 0);
+    let lifetime = v
+        .get("vtxo_lifetime")
+        .or_else(|| v.get("vtxo_expiry_delta"))
+        .and_then(Json::as_i64)
+        .filter(|n| *n > 0);
     let refresh = v.get("fees").and_then(|f| f.get("refresh"));
     let base_fee = refresh
         .and_then(|r| r.get("base_fee_sat"))
@@ -1711,38 +1706,22 @@ impl ConnectedStatus {
     }
 }
 
-// Shape pinned by docs/barkd-openapi.json for /onchain/balance (checked in CI by scripts/check_barkd_contract.py); live-confirm in the signet drill. Confirmed coins are what the exit reserve may count, so a
-// response we cannot read confirmed funds from is an error, never a silent
-// zero (a silent zero would refuse every sweep).
+/// Confirmed on-chain balance from `GET /onchain/balance`. Only confirmed/trusted
+/// fields (`trusted_spendable_sat`, or `confirmed_sat`) count toward the exit
+/// reserve; a response missing both fails closed rather than returning zero or
+/// counting unconfirmed funds.
 fn parse_onchain_balance(v: Json) -> Result<OnchainBalance, WalletError> {
-    if let Some(n) = v.as_i64() {
-        return Ok(OnchainBalance {
-            confirmed_sats: n,
-            unconfirmed_sats: 0,
-        });
-    }
-    let confirmed_sats = flex::i64_field(
-        &v,
-        &[
-            "trusted_spendable_sat",
-            "confirmed_sat",
-            "total_sat",
-            "spendable",
-        ],
-    )
-    .ok_or_else(|| {
-        WalletError::Rejected(
-            "barkd on-chain balance had no confirmed field (VERIFY: field shape)".to_string(),
-        )
-    })?;
-    // VERIFIED: barkd 0.8.0 /onchain/balance exposes total_sat,
-    // trusted_spendable_sat, immature_sat, trusted_pending_sat,
-    // untrusted_pending_sat, confirmed_sat. "Unconfirmed" = everything not
-    // yet trusted-spendable.
-    let unconfirmed_sats = match (
-        flex::i64_field(&v, &["trusted_spendable_sat"]),
-        flex::i64_field(&v, &["total_sat"]),
-    ) {
+    let trusted = v.get("trusted_spendable_sat").and_then(Json::as_i64);
+    let confirmed_sats = trusted
+        .or_else(|| v.get("confirmed_sat").and_then(Json::as_i64))
+        .ok_or_else(|| {
+            WalletError::Rejected(
+                "barkd on-chain balance had no trusted_spendable_sat or confirmed_sat field"
+                    .to_string(),
+            )
+        })?;
+    // "Unconfirmed" = everything in total_sat not yet trusted-spendable.
+    let unconfirmed_sats = match (trusted, v.get("total_sat").and_then(Json::as_i64)) {
         (Some(trusted), Some(total)) => (total - trusted).max(0),
         _ => 0,
     };
@@ -1752,75 +1731,21 @@ fn parse_onchain_balance(v: Json) -> Result<OnchainBalance, WalletError> {
     })
 }
 
-// Shape pinned by docs/barkd-openapi.json for /history (checked in CI by scripts/check_barkd_contract.py); live-confirm in the signet drill; the list key and the cursor key are our best-effort model.
+/// Parse `GET /history`, which barkd returns as a bare JSON array of movements.
 fn parse_history_page(v: Json) -> Result<HistoryPage, WalletError> {
-    let items = flex::array_field(&v, &["history", "payments", "entries", "movements"])
-        .ok_or_else(|| {
-            WalletError::Rejected("barkd history had no list (VERIFY: field shape)".to_string())
-        })?;
+    let Json::Array(items) = v else {
+        return Err(WalletError::Rejected(
+            "barkd history was not a JSON array".to_string(),
+        ));
+    };
     let entries = items
         .into_iter()
         .map(|item| {
-            serde_json::from_value::<HistoryEntry>(item).map_err(|e| {
-                WalletError::Rejected(format!(
-                    "unparseable history entry: {e} (VERIFY: field shape)"
-                ))
-            })
+            serde_json::from_value::<HistoryEntry>(item)
+                .map_err(|e| WalletError::Rejected(format!("unparseable history entry: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(HistoryPage { entries })
-}
-
-/// Best-effort field extraction for endpoints whose response schema is not
-/// confirmed live yet. The pinned OpenAPI does define most of them (see
-/// scripts/check_barkd_contract.py); the tolerant aliases stay until the
-/// signet drill proves the real daemon matches, then they can be tightened.
-mod flex {
-    use super::Json;
-
-    /// First integer found under any of `keys`, at the top level or one
-    /// object level deep.
-    pub(crate) fn i64_field(v: &Json, keys: &[&str]) -> Option<i64> {
-        for key in keys {
-            if let Some(n) = v.get(*key).and_then(Json::as_i64) {
-                return Some(n);
-            }
-        }
-        if let Some(map) = v.as_object() {
-            for field in map.values() {
-                for key in keys {
-                    if let Some(n) = field.get(*key).and_then(Json::as_i64) {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// First string found under any of `keys` at the top level.
-    pub(crate) fn str_field(v: &Json, keys: &[&str]) -> Option<String> {
-        for key in keys {
-            if let Some(s) = v.get(*key).and_then(Json::as_str) {
-                return Some(s.to_string());
-            }
-        }
-        None
-    }
-
-    /// The response's list: a bare array, or the first array found under
-    /// any of `keys`.
-    pub(crate) fn array_field(v: &Json, keys: &[&str]) -> Option<Vec<Json>> {
-        if let Some(items) = v.as_array() {
-            return Some(items.clone());
-        }
-        for key in keys {
-            if let Some(items) = v.get(*key).and_then(Json::as_array) {
-                return Some(items.clone());
-            }
-        }
-        None
-    }
 }
 
 type Job = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
@@ -2945,7 +2870,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_bridge_maps_history_to_wallet_payments() {
-        let page = r#"{"payments": [{"address": "ark1qinv", "amount_sats": 1000, "vtxo_id": "v1", "detected_at": 42, "status": "successful", "subsystem": {"name": "lightning", "kind": "receive"}}]}"#;
+        let page = r#"[{"address": "ark1qinv", "amount_sats": 1000, "vtxo_id": "v1", "detected_at": 42, "status": "successful", "subsystem": {"name": "lightning", "kind": "receive"}}]"#;
         let (base, _) = mock::spawn(move |_| (200, page.to_string()));
         let wallet = BarkdWallet::new(BarkdConfig::new(base, "test-token")).unwrap();
         // Called from inside a tokio context on purpose: the bridge must
@@ -2955,6 +2880,53 @@ mod tests {
         assert_eq!(payments[0].address, "ark1qinv");
         assert_eq!(payments[0].amount_sats, 1000);
         assert!(matches!(payments[0].rail, Rail::Ark));
+    }
+
+    #[tokio::test]
+    async fn rejects_pre_09_guessed_and_nested_wallet_shapes() {
+        // Nested object must never satisfy a top-level balance read.
+        let (base, _) = mock::spawn(|_| (200, r#"{"nested": {"spendable_sat": 999}}"#.to_string()));
+        assert!(matches!(
+            client(&base).balances().await,
+            Err(WalletError::Rejected(_))
+        ));
+
+        // Legacy wrapper objects are refused for /wallet/vtxos and /history.
+        let (base, _) = mock::spawn(|_| (200, r#"{"vtxos": []}"#.to_string()));
+        assert!(matches!(
+            client(&base).vtxos().await,
+            Err(WalletError::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_history_page(serde_json::json!({"history": []})),
+            Err(WalletError::Rejected(_))
+        ));
+
+        // Unconfirmed-only or bare-integer on-chain balances fail closed.
+        assert!(matches!(
+            parse_onchain_balance(serde_json::json!(50_000)),
+            Err(WalletError::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_onchain_balance(serde_json::json!({"total_sat": 50_000})),
+            Err(WalletError::Rejected(_))
+        ));
+        let confirmed =
+            parse_onchain_balance(serde_json::json!({"confirmed_sat": 12_000})).unwrap();
+        assert_eq!(confirmed.confirmed_sats, 12_000);
+        assert_eq!(confirmed.unconfirmed_sats, 0);
+
+        // Legacy field aliases for tip and lightning invoice fail closed.
+        let (base, _) = mock::spawn(|_| (200, r#"{"height": 800}"#.to_string()));
+        assert!(matches!(
+            client(&base).bitcoin_tip().await,
+            Err(WalletError::Rejected(_))
+        ));
+        let (base, _) = mock::spawn(|_| (200, r#"{"bolt11": "lnbc1..."}"#.to_string()));
+        assert!(matches!(
+            client(&base).ln_invoice(1000, "test").await,
+            Err(WalletError::Rejected(_))
+        ));
     }
 
     #[tokio::test]
@@ -3068,12 +3040,10 @@ mod ark_terms_tests {
                 round_interval_secs: Some(3600),
             }
         );
-        let net = flex::str_field(&v, &["network"]).unwrap();
-        assert!(is_mainnet_network(&net));
+        let net = v["network"].as_str().unwrap();
+        assert!(is_mainnet_network(net));
         let signet: Json = serde_json::from_str(SIGNET).unwrap();
-        assert!(!is_mainnet_network(
-            &flex::str_field(&signet, &["network"]).unwrap()
-        ));
+        assert!(!is_mainnet_network(signet["network"].as_str().unwrap()));
         assert!(!is_mainnet_network("regtest"));
     }
 

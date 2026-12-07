@@ -2478,11 +2478,11 @@ mod tests {
                     (
                         200,
                         format!(
-                            r#"{{"history": [{{"intended_balance_sat": -50000, "status": "successful", "subsystem": {{"kind": "send"}}, "sent_to": [{{"destination": {{"type": "ark", "value": "{JOURNAL_ARK}"}}, "amount_sat": 50000}}], "time": {{"completed_at": "{now}"}}}}]}}"#
+                            r#"[{{"intended_balance_sat": -50000, "status": "successful", "subsystem": {{"kind": "send"}}, "sent_to": [{{"destination": {{"type": "ark", "value": "{JOURNAL_ARK}"}}, "amount_sat": 50000}}], "time": {{"completed_at": "{now}"}}}}]"#
                         ),
                     )
                 } else {
-                    (200, r#"{"history": []}"#.to_string())
+                    (200, "[]".to_string())
                 }
             }
             _ => (404, "{}".to_string()),
@@ -2782,7 +2782,7 @@ mod tests {
 
     #[tokio::test]
     async fn not_sent_is_never_concluded_without_proof_from_the_wallet() {
-        let empty = r#"{"history": []}"#;
+        let empty = "[]";
         // Proof: rounds readable and empty, no trace in the history.
         assert_eq!(
             old_onchain_attempt_settles_to((200, "[]"), empty).await,
@@ -2814,7 +2814,7 @@ mod tests {
         assert_eq!(
             old_onchain_attempt_settles_to(
                 (200, "[]"),
-                r#"{"history": [{"intended_balance_sat": -50000, "status": "pending", "sent_to": [{"destination": {"type": "bitcoin", "value": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"}, "amount_sat": 50000}]}]}"#
+                r#"[{"intended_balance_sat": -50000, "status": "pending", "sent_to": [{"destination": {"type": "bitcoin", "value": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"}, "amount_sat": 50000}]}]"#
             )
             .await,
             "unknown"
@@ -3874,7 +3874,6 @@ mod tests {
         SettlementEngine,
         Arc<std::sync::Mutex<Vec<crate::wallet::barkd::mock::Recorded>>>,
     ) {
-        let now = crate::util::now_unix();
         let (base, recorded) = mock::spawn(move |req| match req.route() {
             "/api/v1/wallet/vtxos" => (
                 200,
@@ -3882,7 +3881,7 @@ mod tests {
                     r#"[{{"id": "v1", "amount_sat": 1000, "expiry_height": {expiry_height}, "state": {{"type": "spendable"}}}}]"#
                 ),
             ),
-            "/api/v1/bitcoin/tip" => (200, format!(r#"{{"height": 800, "timestamp": {now}}}"#)),
+            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
             "/api/v1/onchain/balance" => (
                 200,
                 r#"{"total_sat": 15000, "trusted_spendable_sat": 15000, "confirmed_sat": 15000}"#
@@ -4002,7 +4001,6 @@ mod tests {
     /// (144-block coins, refresh free below 288 blocks) and a wallet that
     /// reports `needs_refresh` sats.
     fn signet_engine(expiry_height: u64, with_terms: bool, needs_refresh: i64) -> SettlementEngine {
-        let now = crate::util::now_unix();
         let (base, _recorded) = mock::spawn(move |req| match req.route() {
             "/api/v1/wallet/vtxos" => (
                 200,
@@ -4018,7 +4016,7 @@ mod tests {
                     {"expiry_blocks_threshold":1008,"ppm":4000}]}}}"#
                     .to_string(),
             ),
-            "/api/v1/bitcoin/tip" => (200, format!(r#"{{"height": 800, "timestamp": {now}}}"#)),
+            "/api/v1/bitcoin/tip" => (200, r#"{"tip_height": 800}"#.to_string()),
             "/api/v1/onchain/balance" => (
                 200,
                 r#"{"total_sat": 15000, "trusted_spendable_sat": 15000, "confirmed_sat": 15000}"#

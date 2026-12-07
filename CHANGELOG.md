@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Stricter, smaller wallet client (`src/wallet/barkd.rs`):** removed the pre-0.9 `flex::*` fallback guesses (which searched nested JSON objects and legacy alias names) now that every `barkd` endpoint is pinned and verified against the `barkd 0.9.0` OpenAPI spec. Unknown or malformed wallet responses now fail closed instead of silently reading a guessed field, and `/wallet/vtxos` + `/history` parse their bare JSON arrays directly without cloning. **Not breaking for barkd 0.9.0, no database change.**
 - **Lower idle CPU when wallet notifications are healthy:** while `barkd`'s push notifications are answering cleanly and no customer invoice is currently open (`pending` or `underpaid`), the payment watcher stretches its safety-net poll interval 3× (e.g. 10s → 30s), cutting idle CPU and wallet history traffic by ~3× on small VPSs. Incoming payments still wake the watcher immediately on notification, and any open invoice, notification hiccup, or failed tick keeps the normal interval. **Not breaking, no database change.**
 - **Faster pages and leaner database on small VPSs:**
   - **One database snapshot for Home status (`GET /api/v1/admin/status`):** batched the 12 separate SQLite calls (and 4 separate scans of `payments`) into a single database round-trip before asking `barkd`, reducing lock contention and speeding up Home refreshes.
