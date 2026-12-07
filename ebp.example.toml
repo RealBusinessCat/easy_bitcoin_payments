@@ -33,17 +33,17 @@ default_currency = "EUR"
 
 # The Bitcoin price comes from public price sources, asked every ten minutes
 # in the background; the median is used. By default that is five sources
-# (mempool, blockchain, coingecko, kraken, coinbase), so there is nothing to
+# (mempool, blockchain, kraken, coinbase, bullbitcoin), so there is nothing to
 # configure except how long each one gets to answer (seconds).
 rates_timeout_secs = 4
 
-# Optional: choose the sources yourself. Names: mempool, blockchain, coingecko,
-# kraken, coinbase, bullbitcoin (Bull Bitcoin is only asked when it is named
-# here). The same choice from the environment is EBP_RATES_SOURCES, a comma
-# separated list such as "bullbitcoin,mempool", and it wins over this file.
-# Use at least two: a price is only set from nothing when two sources agree, and
-# the server warns at startup if fewer are listed. An empty list or an unknown
-# name stops the server at startup.
+# Optional: choose the sources yourself. Names: mempool, blockchain, kraken,
+# coinbase, bullbitcoin (Bull Bitcoin quotes USD, EUR, CAD and AUD; the other
+# four quote all seven currencies). The same choice from the environment is
+# EBP_RATES_SOURCES, a comma separated list such as "bullbitcoin,mempool", and
+# it wins over this file. At least two sources are required for resiliency; a
+# list with fewer than two, an empty entry, an unknown name or a duplicate name
+# stops the server at startup.
 # rates_sources = ["mempool", "bullbitcoin"]
 
 # The till sends all of its money on to settlement_destination once it holds the

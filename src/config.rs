@@ -960,17 +960,35 @@ mod rates_sources_tests {
 
     #[test]
     fn a_bad_list_stops_the_server_and_says_why() {
-        for bad in ["", " ", "mempool,nope", "mempool,,kraken", "kraken,kraken"] {
+        for bad in [
+            "",
+            " ",
+            "mempool",
+            "mempool,coingecko",
+            "mempool,nope",
+            "mempool,,kraken",
+            "kraken,kraken",
+        ] {
             let mut c = Config::default();
             let err = c.apply_env(env(bad)).unwrap_err().to_string();
             assert!(err.contains("EBP_RATES_SOURCES"), "{bad:?}: {err}");
             assert!(err.contains(bad.trim()), "{bad:?}: {err}");
         }
         let mut c = Config::default();
+        let err = c.apply_env(env("mempool")).unwrap_err().to_string();
+        assert!(err.contains("at least 2"), "{err}");
+        let mut c = Config::default();
         let err = c.apply_env(env("mempool,nope")).unwrap_err().to_string();
         assert!(err.contains("\"nope\" is not a price source"), "{err}");
 
-        for bad in ["[]", "[\"\"]", "[\"nope\"]", "[\"kraken\", \"kraken\"]"] {
+        for bad in [
+            "[]",
+            "[\"\"]",
+            "[\"mempool\"]",
+            "[\"coingecko\", \"mempool\"]",
+            "[\"nope\"]",
+            "[\"kraken\", \"kraken\"]",
+        ] {
             let file: FileConfig = toml::from_str(&format!("rates_sources = {bad}")).unwrap();
             let err = Config::default().apply_file(file).unwrap_err().to_string();
             assert!(err.contains("rates_sources"), "{bad}: {err}");

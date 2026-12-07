@@ -359,9 +359,6 @@ impl RateService {
             sources = %kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(","),
             "Bitcoin price sources"
         );
-        if let Some(warning) = too_few_sources_warning(sources.len()) {
-            tracing::warn!("{warning}");
-        }
         tokio::spawn(async move {
             if let Ok(Some(json)) = db.call(|c| crate::settings::get(c, SETTINGS_KEY)).await {
                 self.load_json(&json);
@@ -412,13 +409,12 @@ impl RateService {
     }
 }
 
-/// The public sources. Most answer for all [`CURRENCIES`] in one request;
+/// The public sources. Four answer for all [`CURRENCIES`] in one request;
 /// Bull Bitcoin is asked once per currency in [`BULL_CURRENCIES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     MempoolSpace,
     BlockchainInfo,
-    CoinGecko,
     Kraken,
     Coinbase,
     BullBitcoin,
@@ -429,17 +425,17 @@ pub enum SourceKind {
 /// those are never asked of it.
 pub const BULL_CURRENCIES: [&str; 4] = ["USD", "EUR", "CAD", "AUD"];
 
-/// The sources used when none are chosen: the same five as ever. Bull Bitcoin
-/// is available (see [`SourceKind::from_config_name`]) but not part of this set.
+/// The five default sources asked every round when none are chosen.
 pub const DEFAULT_SOURCE_KINDS: [SourceKind; 5] = [
     SourceKind::MempoolSpace,
     SourceKind::BlockchainInfo,
-    SourceKind::CoinGecko,
     SourceKind::Kraken,
     SourceKind::Coinbase,
+    SourceKind::BullBitcoin,
 ];
 
-/// A price is only set from nothing when at least this many sources agree.
+/// At least this many sources must be configured (and must agree before a
+/// price is set from nothing).
 pub const MIN_SOURCES: usize = 2;
 
 /// A source and the address to ask.
@@ -467,8 +463,9 @@ pub fn sources_for(kinds: &[SourceKind]) -> Vec<Source> {
 
 /// Read a chosen list of sources, such as `bullbitcoin,mempool`. Names are
 /// not case sensitive and spaces around them are ignored. `Err` is a plain
-/// sentence saying what is wrong: an empty list or entry, a name that is not
-/// a source, or a source named twice (it would count twice in the median).
+/// sentence saying what is wrong: an empty list or entry, fewer than
+/// [`MIN_SOURCES`] sources, a name that is not a source, or a source named
+/// twice (it would count twice in the median).
 pub fn parse_source_list(raw: &str) -> Result<Vec<SourceKind>, String> {
     parse_source_names(raw.split(','))
 }
@@ -484,7 +481,7 @@ where
         let name = name.as_ref().trim();
         if name.is_empty() {
             return Err(format!(
-                "a source name is empty (choose from: {})",
+                "a source name is empty (choose at least {MIN_SOURCES} from: {})",
                 SourceKind::choices()
             ));
         }
@@ -501,31 +498,25 @@ where
     }
     if kinds.is_empty() {
         return Err(format!(
-            "the list is empty; name at least one source (choose from: {})",
+            "the list is empty; name at least {MIN_SOURCES} sources (choose from: {})",
+            SourceKind::choices()
+        ));
+    }
+    if kinds.len() < MIN_SOURCES {
+        return Err(format!(
+            "name at least {MIN_SOURCES} price sources for resiliency (got {}; choose from: {})",
+            kinds.len(),
             SourceKind::choices()
         ));
     }
     Ok(kinds)
 }
 
-/// What to tell the owner at startup when too few sources are chosen, or
-/// `None` when there are enough.
-pub fn too_few_sources_warning(count: usize) -> Option<String> {
-    (count < MIN_SOURCES).then(|| {
-        format!(
-            "{count} Bitcoin price source(s) configured; at least {MIN_SOURCES} are needed to set \
-             a price from nothing (first start, or after an hour without one), so dollar amounts \
-             may stay unavailable, and a single source is not cross-checked"
-        )
-    })
-}
-
 impl SourceKind {
     /// Every source, in the order [`SourceKind::choices`] lists them.
-    pub const ALL: [SourceKind; 6] = [
+    pub const ALL: [SourceKind; 5] = [
         Self::MempoolSpace,
         Self::BlockchainInfo,
-        Self::CoinGecko,
         Self::Kraken,
         Self::Coinbase,
         Self::BullBitcoin,
@@ -536,7 +527,6 @@ impl SourceKind {
         match self {
             Self::MempoolSpace => "mempool",
             Self::BlockchainInfo => "blockchain",
-            Self::CoinGecko => "coingecko",
             Self::Kraken => "kraken",
             Self::Coinbase => "coinbase",
             Self::BullBitcoin => "bullbitcoin",
@@ -565,7 +555,6 @@ impl SourceKind {
         match self {
             Self::MempoolSpace => "mempool.space",
             Self::BlockchainInfo => "blockchain.info",
-            Self::CoinGecko => "coingecko",
             Self::Kraken => "kraken",
             Self::Coinbase => "coinbase",
             Self::BullBitcoin => "bullbitcoin",
@@ -576,14 +565,6 @@ impl SourceKind {
         match self {
             Self::MempoolSpace => "https://mempool.space/api/v1/prices".to_string(),
             Self::BlockchainInfo => "https://blockchain.info/ticker".to_string(),
-            Self::CoinGecko => format!(
-                "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies={}",
-                CURRENCIES
-                    .iter()
-                    .map(|c| c.to_lowercase())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
             Self::Kraken => format!(
                 "https://api.kraken.com/0/public/Ticker?pair={}",
                 CURRENCIES
@@ -612,11 +593,6 @@ impl SourceKind {
                 Self::BlockchainInfo => body
                     .get(currency)
                     .and_then(|v| v.get("last"))
-                    .and_then(Value::as_f64),
-                // {"bitcoin": {"usd": 65432.1, "eur": 60111.0}}
-                Self::CoinGecko => body
-                    .get("bitcoin")
-                    .and_then(|v| v.get(currency.to_lowercase()))
                     .and_then(Value::as_f64),
                 // {"error": [], "result": {"XXBTZUSD": {"c": ["65432.1", "0.01"], ...}, ...}}
                 Self::Kraken => body
@@ -962,11 +938,6 @@ mod tests {
         assert_eq!(p.get("USD"), Some(&65_432.1));
         assert_eq!(p.get("CHF"), Some(&58_000.0));
 
-        let gecko = json!({"bitcoin": {"usd": 65_432.1, "eur": 60_111.0}});
-        let p = SourceKind::CoinGecko.parse(&gecko);
-        assert_eq!(p.get("USD"), Some(&65_432.1));
-        assert_eq!(p.get("EUR"), Some(&60_111.0));
-
         let kraken = json!({"error": [], "result": {
             "XXBTZUSD": {"c": ["65432.10", "0.5"]},
             "XXBTZEUR": {"c": ["60111.00", "0.5"]},
@@ -1006,6 +977,21 @@ mod tests {
         assert_eq!(p.get("USD"), Some(&44_971.14));
         let p = SourceKind::BullBitcoin.parse(&bull_answer("AUD", 6_608_818, 6_867_600));
         assert_eq!(p.get("AUD"), Some(&68_676.0));
+
+        // Exact precision bounds (0 and 8) and explicit JSON-RPC `"error": null` are accepted.
+        let mut max_prec = bull_answer("CAD", 1, 8_912_345_678_900);
+        max_prec["error"] = json!(null);
+        max_prec["result"]["element"]["precision"] = json!(8);
+        assert_eq!(
+            SourceKind::BullBitcoin.parse(&max_prec).get("CAD"),
+            Some(&89_123.456789)
+        );
+        let mut zero_prec = bull_answer("USD", 1, 95_000);
+        zero_prec["result"]["element"]["precision"] = json!(0);
+        assert_eq!(
+            SourceKind::BullBitcoin.parse(&zero_prec).get("USD"),
+            Some(&95_000.0)
+        );
     }
 
     #[test]
@@ -1046,14 +1032,7 @@ mod tests {
 
     #[test]
     fn junk_answers_give_no_prices() {
-        for kind in [
-            SourceKind::MempoolSpace,
-            SourceKind::BlockchainInfo,
-            SourceKind::CoinGecko,
-            SourceKind::Kraken,
-            SourceKind::Coinbase,
-            SourceKind::BullBitcoin,
-        ] {
+        for kind in SourceKind::ALL {
             assert!(kind.parse(&json!({})).is_empty());
             assert!(kind.parse(&json!([1, 2, 3])).is_empty());
             assert!(kind.parse(&json!("html error page")).is_empty());
@@ -1265,7 +1244,11 @@ mod tests {
                 "/broken",
                 get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "oops") }),
             )
-            .route("/junk", get(|| async { "<html>not json</html>" }))
+            .route(
+                "/junk",
+                get(|| async { "<html>not json</html>" })
+                    .post(|| async { "<html>not json</html>" }),
+            )
             .route("/bull", post(bull_rpc))
             .route("/bull-down", post(bull_rpc_one_currency));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1297,7 +1280,7 @@ mod tests {
                 url: format!("{base}/broken"),
             },
             Source {
-                kind: SourceKind::CoinGecko,
+                kind: SourceKind::BullBitcoin,
                 url: format!("{base}/junk"),
             },
             Source {
@@ -1576,27 +1559,31 @@ mod tests {
     }
 
     #[test]
-    fn the_default_sources_are_the_usual_five_without_bull_bitcoin() {
+    fn the_default_sources_are_the_five_including_bull_bitcoin() {
         let names: Vec<_> = default_sources().iter().map(|s| s.kind.name()).collect();
         assert_eq!(
             names,
             vec![
                 "mempool.space",
                 "blockchain.info",
-                "coingecko",
                 "kraken",
-                "coinbase"
+                "coinbase",
+                "bullbitcoin"
             ]
         );
         assert_eq!(DEFAULT_SOURCE_KINDS.len(), 5);
-        assert!(!DEFAULT_SOURCE_KINDS.contains(&SourceKind::BullBitcoin));
-        // Nothing has been spawned: the admin status counts the default set.
-        assert_eq!(RateService::new().sources_total(), 5);
+        assert!(DEFAULT_SOURCE_KINDS.contains(&SourceKind::BullBitcoin));
+        // Nothing has been spawned: the admin status counts the default set;
+        // once configured, it reports the configured count.
+        let service = RateService::new();
+        assert_eq!(service.sources_total(), 5);
+        service.source_total.store(2, Ordering::Relaxed);
+        assert_eq!(service.sources_total(), 2);
     }
 
     #[test]
     fn every_source_can_be_chosen_by_name_and_round_trips() {
-        assert_eq!(SourceKind::ALL.len(), 6);
+        assert_eq!(SourceKind::ALL.len(), 5);
         for kind in SourceKind::ALL {
             assert_eq!(SourceKind::from_config_name(kind.config_name()), Some(kind));
             assert_eq!(SourceKind::from_config_name(kind.name()), Some(kind));
@@ -1606,8 +1593,9 @@ mod tests {
         }
         assert_eq!(
             SourceKind::choices(),
-            "mempool, blockchain, coingecko, kraken, coinbase, bullbitcoin"
+            "mempool, blockchain, kraken, coinbase, bullbitcoin"
         );
+        assert_eq!(SourceKind::from_config_name("coingecko"), None);
         assert_eq!(SourceKind::from_config_name("nope"), None);
     }
 
@@ -1625,21 +1613,16 @@ mod tests {
                 SourceKind::Coinbase
             ]
         );
-        // One source is accepted here (the server warns about it).
         assert_eq!(
-            parse_source_list("mempool").unwrap(),
-            vec![SourceKind::MempoolSpace]
-        );
-        assert_eq!(
-            parse_source_names(["coingecko", "bullbitcoin"]).unwrap(),
-            vec![SourceKind::CoinGecko, SourceKind::BullBitcoin]
+            parse_source_names(["blockchain", "bullbitcoin"]).unwrap(),
+            vec![SourceKind::BlockchainInfo, SourceKind::BullBitcoin]
         );
         let all = SourceKind::choices().replace(", ", ",");
         assert_eq!(parse_source_list(&all).unwrap(), SourceKind::ALL.to_vec());
     }
 
     #[test]
-    fn an_empty_unknown_or_repeated_choice_is_refused_in_plain_words() {
+    fn an_empty_short_unknown_or_repeated_choice_is_refused_in_plain_words() {
         for empty in ["", "   ", ",", "mempool,", ",mempool", "mempool,,kraken"] {
             let why = parse_source_list(empty).unwrap_err();
             assert!(why.contains("empty"), "{empty:?}: {why}");
@@ -1647,6 +1630,15 @@ mod tests {
         assert!(parse_source_names(Vec::<&str>::new())
             .unwrap_err()
             .contains("list is empty"));
+        for one in ["mempool", "bullbitcoin"] {
+            let why = parse_source_list(one).unwrap_err();
+            assert!(why.contains("at least 2"), "{one:?}: {why}");
+            assert!(why.contains("bullbitcoin"), "the choices are listed: {why}");
+        }
+        let why = parse_source_names(["kraken"]).unwrap_err();
+        assert!(why.contains("at least 2"), "{why}");
+        let why = parse_source_list("mempool,coingecko").unwrap_err();
+        assert!(why.contains("\"coingecko\" is not a price source"), "{why}");
         let why = parse_source_list("mempool,binance").unwrap_err();
         assert!(why.contains("\"binance\" is not a price source"), "{why}");
         assert!(why.contains("bullbitcoin"), "the choices are listed: {why}");
@@ -1654,15 +1646,6 @@ mod tests {
         assert!(why.contains("listed twice"), "{why}");
         let why = parse_source_list("mempool,mempool.space").unwrap_err();
         assert!(why.contains("listed twice"), "{why}");
-    }
-
-    #[test]
-    fn fewer_than_two_sources_get_a_warning() {
-        assert!(too_few_sources_warning(1).is_some());
-        assert!(too_few_sources_warning(0).is_some());
-        assert!(too_few_sources_warning(2).is_none());
-        assert!(too_few_sources_warning(5).is_none());
-        assert!(too_few_sources_warning(1).unwrap().contains("at least 2"));
     }
 
     #[test]
@@ -1689,5 +1672,134 @@ mod tests {
         assert_eq!(report.answered, vec!["bullbitcoin"]);
         assert!(report.updated.is_empty());
         assert_eq!(service.usd_per_btc(), None);
+    }
+
+    // --- fuzz: broken external answers and config lists never crash ---
+
+    fn random_bull_json(rng: &mut crate::fuzz::Rng, depth: u32) -> Value {
+        const KEYS: [&str; 12] = [
+            "jsonrpc",
+            "id",
+            "error",
+            "result",
+            "element",
+            "fromCurrency",
+            "toCurrency",
+            "price",
+            "indexPrice",
+            "precision",
+            "code",
+            "message",
+        ];
+        let leaf = |rng: &mut crate::fuzz::Rng| -> Value {
+            match rng.below(9) {
+                0 => Value::Null,
+                1 => Value::Bool(rng.below(2) == 0),
+                2 => Value::from(rng.below(15)),
+                3 => Value::from(-(rng.below(1_000_000) as i64)),
+                4 => Value::from(rng.below(10_000_000_000) as i64),
+                5 => Value::from(rng.next() as i64),
+                6 => Value::from(
+                    ["BTC", "USD", "EUR", "CAD", "AUD", "GBP", "CHF", "JPY", ""]
+                        [rng.below(9) as usize],
+                ),
+                7 => Value::from("4497114"),
+                _ => Value::from(String::from_utf8_lossy(&rng.bytes(12)).to_string()),
+            }
+        };
+        if depth == 0 {
+            return leaf(rng);
+        }
+        match rng.below(4) {
+            0 => {
+                let n = rng.below(4);
+                Value::Array((0..n).map(|_| random_bull_json(rng, depth - 1)).collect())
+            }
+            1 | 2 => {
+                let mut m = serde_json::Map::new();
+                for _ in 0..rng.below(7) {
+                    let k = KEYS[rng.below(KEYS.len() as u64) as usize];
+                    m.insert(k.to_string(), random_bull_json(rng, depth - 1));
+                }
+                Value::Object(m)
+            }
+            _ => leaf(rng),
+        }
+    }
+
+    #[test]
+    fn fuzz_broken_bull_bitcoin_answers_never_crash_and_only_yield_positive_known_currencies() {
+        let base = serde_json::to_vec(&bull_answer("USD", 4_380_587, 4_497_114)).unwrap();
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0xB011_0B7C, case);
+            let value = if case % 4 == 0 {
+                let mutated = rng.mutate(&base);
+                serde_json::from_slice(&mutated).unwrap_or(Value::Null)
+            } else {
+                random_bull_json(&mut rng, 4)
+            };
+            let parsed = parse_bull_bitcoin(&value);
+            assert!(
+                parsed.len() <= 1,
+                "case {case}: expected at most one quote from {value}"
+            );
+            for (currency, rate) in parsed {
+                assert!(
+                    BULL_CURRENCIES.contains(&currency.as_str()),
+                    "case {case}: unexpected currency {currency:?} from {value}"
+                );
+                assert!(
+                    rate.is_finite() && rate > 0.0,
+                    "case {case}: non-positive or non-finite rate {rate} from {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_source_list_parsing_always_requires_at_least_two_unique_sources() {
+        const TOKENS: [&str; 10] = [
+            "mempool",
+            "mempool.space",
+            "blockchain",
+            "blockchain.info",
+            "kraken",
+            "coinbase",
+            "bullbitcoin",
+            "coingecko",
+            "",
+            " ",
+        ];
+        for case in 0..crate::fuzz::cases(5_000) {
+            let mut rng = crate::fuzz::Rng::for_case(0x50C5_1157, case);
+            let raw = if case % 2 == 0 {
+                let mutated = rng.mutate(b"mempool,bullbitcoin,kraken");
+                String::from_utf8_lossy(&mutated).into_owned()
+            } else {
+                let n = rng.below(7) as usize;
+                (0..n)
+                    .map(|_| {
+                        if rng.below(5) == 0 {
+                            String::from_utf8_lossy(&rng.bytes(8)).into_owned()
+                        } else {
+                            TOKENS[rng.below(TOKENS.len() as u64) as usize].to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            if let Ok(kinds) = parse_source_list(&raw) {
+                assert!(
+                    kinds.len() >= MIN_SOURCES,
+                    "case {case}: accepted fewer than {MIN_SOURCES} sources from {raw:?}: {kinds:?}"
+                );
+                for (i, kind) in kinds.iter().enumerate() {
+                    assert!(
+                        !kinds[i + 1..].contains(kind),
+                        "case {case}: accepted duplicate {kind:?} from {raw:?}"
+                    );
+                }
+            }
+        }
     }
 }

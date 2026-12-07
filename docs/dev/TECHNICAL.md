@@ -285,7 +285,7 @@ variables. See [`ebp.example.toml`](../../ebp.example.toml) for every key.
 | `EBP_LIGHTNING_RECEIVE_ENABLED` | `true` | LN invoice per checkout invoice |
 | `EBP_MODE` | `test` | The setup page's default network: `test` (signet, play money) or `live` (mainnet, real money, experimental). The owner chooses on the setup page; once the wallet exists that choice is saved (`server_mode` setting) and always wins over `EBP_MODE`, because a wallet belongs to one network for good. |
 | `EBP_RATES_TIMEOUT_SECS` | `4` | How long each Bitcoin-price source gets to answer. The price is fetched in the background (see "The Bitcoin price" below), so this never slows a page down |
-| `EBP_RATES_SOURCES` | unset (the usual five) | Which Bitcoin-price sources to ask, as a comma separated list: `mempool`, `blockchain`, `coingecko`, `kraken`, `coinbase`, `bullbitcoin` (not case sensitive; `rates_sources = ["mempool", "bullbitcoin"]` in the config file). Unset means mempool.space, blockchain.info, CoinGecko, Kraken and Coinbase, as before; Bull Bitcoin is only asked when named. An empty list, an unknown name or a name twice stops the server at startup and says which. With fewer than two sources the server logs a warning: a price is only set from nothing when two agree. See "The Bitcoin price" below |
+| `EBP_RATES_SOURCES` | unset (the default five) | Which Bitcoin-price sources to ask, as a comma separated list: `mempool`, `blockchain`, `kraken`, `coinbase`, `bullbitcoin` (not case sensitive; `rates_sources = ["mempool", "bullbitcoin"]` in the config file). Unset means mempool.space, blockchain.info, Kraken, Coinbase and Bull Bitcoin. At least two sources are required for resiliency; fewer than two, an empty list, an unknown name or a name twice stops the server at startup and says why. See "The Bitcoin price" below |
 | `EBP_MAX_EXPIRY_MINUTES` | `1440` | Upper bound on invoice lifetime |
 | `EBP_WEBHOOK_TIMEOUT_SECS` | `10` | Webhook delivery timeout |
 | `EBP_WEBHOOK_ALLOW_PRIVATE` | unset | `1` lets webhook URLs target loopback/private addresses, and turns off the connection-time check that a website name points at a public address (local dev, or a shop on your own private network; env-only, not in the TOML) |
@@ -328,7 +328,7 @@ Starting, stopping and claiming a withdrawal, and any exit already in progress, 
 ### The Bitcoin price
 
 One price, one path (`src/rates.rs`). A background task asks five public sources
-(mempool.space, blockchain.info, CoinGecko, Kraken, Coinbase) at once every 10
+(mempool.space, blockchain.info, Kraken, Coinbase, Bull Bitcoin) at once every 10
 minutes, 4 seconds each, for USD, EUR, GBP, CHF, CAD, AUD and JPY, takes the median per
 currency, and stores it in memory and in the `settings` table (`btc_price`) so a restart
 keeps it. Everything else only reads the stored value, so no page or API call ever waits on
@@ -337,13 +337,15 @@ a currency into sats (an order can be a little cheaper or more expensive than th
 price: accepted, in exchange for never failing because of a price site).
 
 Which sources are asked can be chosen with `EBP_RATES_SOURCES` (see the settings table above).
-The default is the five named here. `bullbitcoin` is an extra, opt-in source: Bull Bitcoin's
-public `getRate` call (`POST https://www.bullbitcoin.com/api/price`, JSON-RPC, one request per
+The default is all five named here; at least two sources must be configured so startup fails
+closed instead of running on a single source. `bullbitcoin` uses Bull Bitcoin's public
+`getRate` call (`POST https://www.bullbitcoin.com/api/price`, JSON-RPC, one request per
 currency; it quotes USD, EUR, CAD and AUD only, and the market `indexPrice` is used, not the
-quote with Bull's own spread). Currencies a chosen source does not quote only have the other
-sources' answers, so with a short list a currency may have fewer than two and not be set from
-nothing; one already stored is still kept up to date (within 5% of the last price). A list with
-fewer than two sources logs a warning at startup.
+quote with Bull's own spread). The other four sources quote all seven currencies, so GBP, CHF
+and JPY still have four sources by default. If you choose a custom two-source list that
+includes `bullbitcoin`, currencies Bull Bitcoin does not quote only have the other source's
+answer and cannot be set from nothing (one already stored is still kept up to date within 5%
+of the last price).
 
 - Any sources failing is fine; none answering keeps the last good price.
 - A new price more than 25% from one under an hour old waits for the next round.
