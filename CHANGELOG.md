@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Cleaner module layout ahead of the v0.5 security audit (no behaviour change):** separated inline test suites and the first-run setup security gate out of the largest Rust files (`src/wallet/settlement.rs` 5,023 → 1,978 lines, `src/routes/setup.rs` 2,569 → 1,899 lines with `setup/gate.rs`, `src/invoice.rs` 1,901 → 1,007 lines, and `src/passkey.rs` 1,704 → 808 lines). Pure refactor: no API, money-rule, or database change.
 - **Stricter, smaller wallet client (`src/wallet/barkd.rs`):** removed the pre-0.9 `flex::*` fallback guesses (which searched nested JSON objects and legacy alias names) now that every `barkd` endpoint is pinned and verified against the `barkd 0.9.0` OpenAPI spec. Unknown or malformed wallet responses now fail closed instead of silently reading a guessed field, and `/wallet/vtxos` + `/history` parse their bare JSON arrays directly without cloning. **Not breaking for barkd 0.9.0, no database change.**
 - **Lower idle CPU when wallet notifications are healthy:** while `barkd`'s push notifications are answering cleanly and no customer invoice is currently open (`pending` or `underpaid`), the payment watcher stretches its safety-net poll interval 3× (e.g. 10s → 30s), cutting idle CPU and wallet history traffic by ~3× on small VPSs. Incoming payments still wake the watcher immediately on notification, and any open invoice, notification hiccup, or failed tick keeps the normal interval. **Not breaking, no database change.**
 - **Faster pages and leaner database on small VPSs:**
